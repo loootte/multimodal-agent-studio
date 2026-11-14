@@ -149,7 +149,7 @@ def preview(fields, ctx):
 | `api.tool` | 只读的工具简介：`name`、`title`、`run_label`、`rating`、`label`、`min_age`、`local_only` |
 | `api.catalog()` | → 表单目录（工具 `catalog()` 的结果，已过宿主守卫） |
 | `api.preview(fields)` | → `{prompt, summary, fields, used_defaults, rating}`；拒绝时抛错，`error.code` / `error.field` |
-| `api.run({fields, count, aspect_ratio, backend, privacy, seed?})` | 在当前会话里出图（`count` 1–20）；宿主自己加分级确认标记、强制只能本机、拼对话里的标签，然后关面板 |
+| `api.run({fields, count, aspect_ratio, backend, privacy, seed?, character?, inline?})` | 在当前会话里出图（`count` 1–20）；宿主自己加分级确认标记、强制只能本机、拼对话里的标签。`inline: true` 时面板保持打开，返回 `{images:[{data_url}]}`（宿主页面去取图，面板自己不取）；否则关掉面板，返回是否已提交。`character` 只给角色图：宿主把检查过的表单文字写进 PNG 的 `mas.character`，不写拼好的提示词 |
 | `api.confirm(text)` | → true / false，宿主弹的确认框 |
 | `api.notify(text)` | 在对话框底部显示一行宿主提示 |
 | `api.close()` | 关面板 |

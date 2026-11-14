@@ -558,6 +558,7 @@ dialog select { font: inherit; padding: 0.35rem; }
 .tool-panels { display: flex; flex-direction: column; gap: 0.3rem; }
 .tool-panels:empty { display: none; }
 #tool-panel { max-width: 44rem; width: 92vw; }
+#tool-panel.tool-panel-split { width: min(72rem, calc(100vw - 2rem)); max-width: min(72rem, calc(100vw - 2rem)); }
 .tool-panel-frame { border: 0; width: 100%; height: 24rem; display: block; }
 
 /* 数据出站时间线（#57）：拦下的行高亮，失败的行弱提示。 */
