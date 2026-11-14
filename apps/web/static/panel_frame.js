@@ -59,8 +59,12 @@
       close: () => call("close"),
       handle: Object.freeze({ is: (value) => HANDLE.test(String(value || "")) }),
     });
-    mountFn(document.getElementById("mas-panel-root"), api);
-    const report = () => host.postMessage({ mas: "panel-size", height: document.documentElement.scrollHeight }, "*");
+    const root = document.getElementById("mas-panel-root");
+    mountFn(root, api);
+    const report = () => {
+      const layout = root && root.dataset.layout === "split" ? "split" : "";
+      host.postMessage({ mas: "panel-size", height: document.documentElement.scrollHeight, layout }, "*");
+    };
     if (window.ResizeObserver) new ResizeObserver(report).observe(document.body);
     report();
   }

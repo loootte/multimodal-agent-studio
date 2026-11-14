@@ -197,8 +197,60 @@ async function runFormTool(tool, body, label) {
   if (state.sending) return false;
   if (!tool) return false;
   if (!state.currentId) await createSession(false);
-  await runTurn(`/api/sessions/${state.currentId}/tools/${encodeURIComponent(tool)}/run`, body, label, []);
-  return true;
+  const inline = Boolean(body && body.inline === true);
+  const found = [];
+  const seen = new Set();
+  let failure = "";
+  const emit = (event) => {
+    onEvent(event);
+    if (!event || typeof event !== "object") return;
+    if (event.type === "run.failed") failure = String(event.message || "出图失败。");
+    if (!inline || event.type !== "artifact") return;
+    const id = typeof event.artifact_id === "string" ? event.artifact_id : "";
+    const url = sessionArtifactUrl(event.url);
+    if (!id || seen.has(id) || !url) return;
+    seen.add(id);
+    found.push(url);
+  };
+  const outcome = await runTurn(
+    `/api/sessions/${state.currentId}/tools/${encodeURIComponent(tool)}/run`,
+    body,
+    label,
+    [],
+    inline ? emit : undefined,
+  );
+  if (!inline) return true;
+  if (!outcome || outcome.ok === false) throw new Error((outcome && outcome.failure) || failure || "出图没有开始。");
+  const images = [];
+  for (const url of found) {
+    try {
+      const dataUrl = await artifactDataUrl(url);
+      if (dataUrl) images.push({ data_url: dataUrl });
+    } catch (_error) {
+      /* 这一张没取到，继续取后面的。 */
+    }
+  }
+  if (!images.length && (failure || (outcome && outcome.failure))) throw new Error(failure || outcome.failure);
+  return { images };
+}
+
+function sessionArtifactUrl(url) {
+  if (typeof url !== "string" || !url.startsWith("/sessions/") || url.includes("..")) return "";
+  if (url.includes("\\") || url.includes("?") || url.includes("#")) return "";
+  return url;
+}
+
+async function artifactDataUrl(url) {
+  const response = await fetch(url);
+  if (!response.ok) return "";
+  const blob = await response.blob();
+  if (blob.type && !blob.type.startsWith("image/") && blob.type !== "application/octet-stream") return "";
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(reader.error || new Error("读图片失败。"));
+    reader.readAsDataURL(blob);
+  });
 }
 // #101：对话唤起的工具面板（tool.panel 事件）里点「出图」。url 由 panels.js 按 句柄 拼好，只认当前会话。
 async function runToolDraft(sessionId, url, body, label) {
@@ -251,7 +303,10 @@ function noteBuild(response) {
 
 window.MASHost = Object.freeze({ runFormTool, runToolDraft, busy: () => Boolean(state.sending) });
 
-async function runTurn(url, body, userText, attachments) {
+async function runTurn(url, body, userText, attachments, emit) {
+  const onRunEvent = typeof emit === "function" ? emit : onEvent;
+  let posted = false;
+  let failure = "";
   state.stopped = false;
   state.sending = true;
   state.session.messages.push({
@@ -282,19 +337,22 @@ async function runTurn(url, body, userText, attachments) {
     });
     if (!response.ok || !response.body) {
       const problem = await response.json().catch(() => ({}));
-      showNote(problem.message || "发送失败。");
+      failure = problem.message || "发送失败。";
+      showNote(failure);
     } else {
-      await readSse(response, onEvent);
+      posted = true;
+      await readSse(response, onRunEvent);
     }
   } catch (error) {
-    showNote("连不上本机聊天服务。");
+    failure = "连不上本机聊天服务。";
+    showNote(failure);
   }
   state.sending = false;
   try {
     await reloadSession();
     if (state.session.running && state.session.run_id && !state.stopped) {
       resetAssistantForReplay();
-      await subscribe(state.session.run_id);
+      await subscribe(state.session.run_id, onRunEvent);
       await reloadSession();
     }
     await loadSessions();
@@ -302,7 +360,9 @@ async function runTurn(url, body, userText, attachments) {
     showNote("会话没有刷新成功。");
   }
   render();
-  input.focus();
+  const panel = document.querySelector("#tool-panel");
+  if (!panel || panel.open !== true) input.focus();
+  return { ok: posted, failure };
 }
 
 async function stopRun() {
@@ -316,10 +376,10 @@ async function stopRun() {
   }
 }
 
-async function subscribe(runId) {
+async function subscribe(runId, emit) {
   const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`);
   if (!response.ok || !response.body) return;
-  await readSse(response, onEvent);
+  await readSse(response, typeof emit === "function" ? emit : onEvent);
 }
 
 function onEvent(event) {
