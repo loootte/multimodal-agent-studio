@@ -33,8 +33,8 @@
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
   const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
-  // 面板 op。不含 commit_version（宿主专用），也不含以后才由宿主实现的 assets。
-  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes", "set_active", "save_version"]);
+  // 面板 op。不含 commit_version（宿主专用）。assets 在白名单里，由宿主直接回答。
+  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes", "set_active", "save_version", "assets"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");

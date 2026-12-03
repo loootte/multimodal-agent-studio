@@ -526,6 +526,28 @@ def _get_json(url: str, token: str, timeout: float = 4.0):
         return json.loads(response.read().decode("utf-8"))
 
 
+def read_object_info(base: str, token: str = "") -> dict:
+    """读 ComfyUI /object_info。assets 和测试连接共用这一份客户端，不另写 HTTP。"""
+    _ensure_poc()
+    import comfy_client
+
+    client = comfy_client.ComfyClient(str(base or "").rstrip("/"), token=token or None)
+    try:
+        return client.object_info()
+    finally:
+        client.close()
+
+
+def workflow_class_types(path: str) -> list[str]:
+    """工作流里用到的 class_type。读不到文件时抛出 OSError / ValueError。"""
+    with open(_resolve(path), encoding="utf-8") as handle:
+        graph = json.load(handle)
+    return sorted({
+        node.get("class_type") for node in graph.values()
+        if isinstance(node, dict) and isinstance(node.get("class_type"), str) and node.get("class_type")
+    })
+
+
 def test_connection(store: ToolConfigStore, name: str) -> dict:
     if name != "comfyui":
         return {"ok": False, "code": "not_testable", "message": "这个工具没有测试连接。"}
@@ -541,8 +563,8 @@ def test_connection(store: ToolConfigStore, name: str) -> dict:
         reason = getattr(exc, "reason", None) or exc
         return {"ok": False, "code": "unreachable", "base_url": base, "message": f"连不上 ComfyUI（{base}）：{reason}"}
     try:
-        info = _get_json(base + "/object_info", token, timeout=15.0)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+        info = read_object_info(base, token)
+    except Exception as exc:
         return {"ok": False, "code": "unreachable", "base_url": base, "message": f"ComfyUI 能连上，但读不到节点列表：{exc}"}
     known = set(info) if isinstance(info, dict) else set()
     missing, checked = {}, []
@@ -551,13 +573,11 @@ def test_connection(store: ToolConfigStore, name: str) -> dict:
         if not workflow:
             continue
         try:
-            with open(_resolve(str(workflow)), encoding="utf-8") as handle:
-                graph = json.load(handle)
+            classes = workflow_class_types(str(workflow))
         except (OSError, ValueError):
             missing[kind] = ["(模板读不了)"]
             continue
         checked.append(kind)
-        classes = sorted({node.get("class_type") for node in graph.values() if isinstance(node, dict) and node.get("class_type")})
         lack = [item for item in classes if item not in known]
         if lack:
             missing[kind] = lack

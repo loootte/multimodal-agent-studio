@@ -64,9 +64,88 @@ def public_comfy_message(exc: comfy_poc.ComfyFailure) -> str:
     return exc.message
 
 
+# 版本种子上限是 JavaScript 安全整数。不要用角色表单的 2**31-1。
+GENERATION_SEED_MAX = 2**53 - 1
+_GENERATION_KEYS = {"version_id", "model", "lora", "steps", "latent", "seed"}
+
+
+def normalize_generation(value):
+    """检查宿主内部的 generation。合格返回规范化副本，否则 (None, 错误说明)。"""
+    if not isinstance(value, dict):
+        return None, "generation 要是对象。"
+    if set(value) - _GENERATION_KEYS:
+        return None, "generation 里有不能写的字段。"
+    version_id = value.get("version_id")
+    if not isinstance(version_id, str) or not version_id or len(version_id) > 80 or "/" in version_id or "\\" in version_id:
+        return None, "version_id 不合格。"
+    model = value.get("model")
+    if not isinstance(model, dict) or set(model) - {"mode", "kind", "name"}:
+        return None, "model 不合格。"
+    mode = model.get("mode")
+    if mode == "inherit":
+        model = {"mode": "inherit"}
+    elif mode == "set":
+        kind = model.get("kind")
+        name = model.get("name")
+        if kind not in ("unet", "checkpoint") or not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            return None, "模型名不合格。"
+        model = {"mode": "set", "kind": kind, "name": name}
+    else:
+        return None, "model.mode 不合格。"
+    lora = value.get("lora")
+    if not isinstance(lora, dict) or set(lora) - {"mode", "name", "strength"}:
+        return None, "lora 不合格。"
+    lora_mode = lora.get("mode")
+    if lora_mode == "inherit":
+        lora = {"mode": "inherit"}
+    elif lora_mode == "off":
+        if "name" in lora:
+            return None, "关闭 LoRA 时不要带名字。"
+        lora = {"mode": "off"}
+    elif lora_mode == "set":
+        name = lora.get("name")
+        strength = lora.get("strength")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            return None, "LoRA 名不合格。"
+        if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= float(strength) <= 10:
+            return None, "LoRA 强度不合格。"
+        lora = {"mode": "set", "name": name, "strength": float(strength)}
+    else:
+        return None, "lora.mode 不合格。"
+    steps = value.get("steps", None)
+    if "steps" not in value:
+        steps = None
+    if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 200):
+        return None, "steps 要是 1 到 200 的整数，或空。"
+    latent = value.get("latent")
+    if not isinstance(latent, dict) or set(latent) - {"width", "height"}:
+        return None, "latent 不合格。"
+    width, height = latent.get("width"), latent.get("height")
+    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+        return None, "latent 的宽高要是整数。"
+    if not 64 <= width <= 8192 or not 64 <= height <= 8192:
+        return None, "latent 的宽高超出范围。"
+    seed = value.get("seed", None)
+    if "seed" not in value:
+        seed = None
+    if seed is not None and (
+        isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > GENERATION_SEED_MAX
+    ):
+        return None, "种子超出范围。"
+    return {
+        "version_id": version_id,
+        "model": model,
+        "lora": lora,
+        "steps": steps,
+        "latent": {"width": width, "height": height},
+        "seed": seed,
+    }, None
+
+
 def unexpected(tool: str, arguments: dict) -> dict | None:
     allowed = {
-        "generate_image": {"prompt", "aspect_ratio", "seed", "style"},
+        # generation 只给宿主内部的关键帧覆盖，不进模型契约（tool.json 不加这个键）。
+        "generate_image": {"prompt", "aspect_ratio", "seed", "style", "generation"},
         "generate_video": {"prompt", "duration_sec", "aspect_ratio", "image_ref", "fps", "motion"},
     }[tool]
     extra = sorted(set(arguments) - allowed)
@@ -113,13 +192,27 @@ def parse_style(tool: str, arguments: dict, styles: dict[str, str]) -> tuple[str
     return style, None
 
 
-def values_match(tool: str, workflow: dict, fields: dict, prompt: str, aspect: str, seed: int, frames: int | None = None) -> dict | None:
+def values_match(
+    tool: str,
+    workflow: dict,
+    fields: dict,
+    prompt: str,
+    aspect: str,
+    seed: int,
+    frames: int | None = None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict | None:
+    """width / height 为 None 时仍对照画幅桶。传入整数时期望值就是覆盖后的宽高。"""
     if template_fill.read_back(workflow, fields, "positive_prompt") != prompt:
         return tool_error(tool, "internal_error", "填进模板的提示词和参数不一致。")
     size = fields["aspects"][aspect]
-    if template_fill.read_back(workflow, fields, "width") != int(size["width"]):
+    expect_width = int(size["width"]) if width is None else int(width)
+    expect_height = int(size["height"]) if height is None else int(height)
+    if template_fill.read_back(workflow, fields, "width") != expect_width:
         return tool_error(tool, "internal_error", "填进模板的宽度和画幅不一致。")
-    if template_fill.read_back(workflow, fields, "height") != int(size["height"]):
+    if template_fill.read_back(workflow, fields, "height") != expect_height:
         return tool_error(tool, "internal_error", "填进模板的高度和画幅不一致。")
     if template_fill.read_back(workflow, fields, "seed") != seed:
         return tool_error(tool, "internal_error", "填进模板的 seed 和参数不一致。")

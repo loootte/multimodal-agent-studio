@@ -2122,6 +2122,14 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
             raise RequestError(400, "invalid_parameter", "这次只能出 1 张。")
         privacy = "local"
         backend = "local"
+    generation = composed.get("generation") if local_resource and isinstance(composed.get("generation"), dict) else None
+    if generation is not None:
+        snapped = _library_call(pack, app, "read_version", {"version_id": generation["version_id"]})
+        if not isinstance(snapped, dict) or snapped.get("ok") is False or not _version_matches(composed["prompt"], generation, snapped):
+            raise RequestError(400, "library_conflict", "库里的这一版和刚读到的不一致。")
+        latent = generation.get("latent") or {}
+        if isinstance(latent.get("width"), int) and isinstance(latent.get("height"), int):
+            aspect = _nearest_aspect(latent["width"], latent["height"])
     character = _form_character(name, body, seed, count)
     if character is not None and seed is None:
         seed = character["seed"]
@@ -2157,6 +2165,10 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
         plan["privacy"] = "local"
         plan["backend"] = "local"
         plan["count"] = 1
+        plan["tool"] = name
+        if generation is not None:
+            plan["generation"] = generation
+            plan["version_id"] = generation["version_id"]
     threading.Thread(target=_character_run, args=(app, session_id, run.message_id, run, plan), daemon=True).start()
     return run
 
@@ -2259,9 +2271,213 @@ def start_tool_draft(app, session_id: str, name: str, handle: str, body) -> Run:
     return run
 
 
+def _nearest_aspect(width: int, height: int) -> str:
+    """只用来满足画幅枚举，不决定像素。1024×1280 的最近桶是 1:1。"""
+    import math
+
+    ratio = width / height
+    best = min(_ASPECTS, key=lambda name: abs(math.log(ratio) - math.log(_ASPECT_RATIO[name])))
+    return best
+
+
+_ASPECT_RATIO = {"1:1": 1.0, "16:9": 16 / 9, "9:16": 9 / 16}
+
+
+def _library_call(pack, app, op: str, body: dict) -> dict:
+    """宿主自己调沙箱 library()。不 import 已安装的 tool.py，也不读 library.json。"""
+    from services.tools import sandbox
+
+    ctx = module_tools._ctx(pack, _tool_config(app, pack.name))
+    result = sandbox.run(pack, {"op": op, "body": body}, ctx, pack.effective(), function="library")
+    return result if isinstance(result, dict) else {}
+
+
+def _version_matches(prompt: str, generation: dict, snapped: dict) -> bool:
+    if snapped.get("prompt") != prompt:
+        return False
+    for key in ("model", "lora", "steps", "latent", "seed"):
+        if snapped.get(key) != generation.get(key):
+            return False
+    return True
+
+
+def _keyframe_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | None:
+    """comfy_image 出图失败时映射 reason。没有 version_id 的路径不改事件。"""
+    if not isinstance(plan, dict) or not plan.get("version_id"):
+        return _run_reason(plan, error, cancelled=cancelled)
+    if cancelled:
+        return "cancelled"
+    error = error if isinstance(error, dict) else {}
+    reason = error.get("reason")
+    if isinstance(reason, str) and reason in _RUN_REASONS:
+        return reason
+    message = str(error.get("message") or "")
+    code = str(error.get("code") or "")
+    if "等待超时" in message:
+        return "comfy_timeout"
+    if "工作流不存在" in message:
+        return "workflow_missing"
+    if code == "template_error":
+        return "template_rejected"
+    if "连不上" in message:
+        return "comfy_unreachable"
+    if code == "comfyui_error":
+        return "comfy_rejected"
+    return "template_rejected"
+
+
+def _keyframe_preflight(app, plan) -> dict | None:
+    """生成前做和测试连接一样的 class_type 检查。没有 generation 时不请求 ComfyUI。"""
+    if not isinstance(plan, dict) or not plan.get("version_id"):
+        return None
+    try:
+        import tool_config
+
+        values = app.tools.effective("comfyui")
+        base = str(values.get("base_url") or "").rstrip("/")
+        token = str(values.get("auth_token") or "")
+        info = tool_config.read_object_info(base, token)
+        workflow = values.get("image_workflow")
+        classes = tool_config.workflow_class_types(str(workflow)) if workflow else []
+    except Exception:
+        return {"code": "comfyui_error", "message": "连不上本机 ComfyUI。", "reason": "comfy_unreachable"}
+    known = set(info) if isinstance(info, dict) else set()
+    missing = [name for name in classes if name not in known]
+    if missing:
+        return {"code": "comfyui_error", "message": "工作流里的节点在本机 ComfyUI 上没有。", "reason": "missing_nodes"}
+    return None
+
+
+def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -> None:
+    """出图结束（成功、失败、取消、提交前拒绝）后由宿主填写版本。复制源只限这一次的新工件。"""
+    if not plan.get("version_id"):
+        return
+    pack = module_tools.get(plan.get("tool") or "")
+    if pack is None:
+        return
+    generation = plan.get("generation") if isinstance(plan.get("generation"), dict) else {}
+    expect = {
+        "prompt": plan.get("prompt") or "",
+        "model": generation.get("model"),
+        "lora": generation.get("lora"),
+        "steps": generation.get("steps"),
+        "latent": generation.get("latent"),
+        "seed": generation.get("seed"),
+    }
+    raw = getattr(run, "_last_image_result", None)
+    raw = raw if isinstance(raw, dict) else {}
+    resolved = raw.get("seed")
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0:
+        resolved = None
+    body = {
+        "version_id": plan["version_id"],
+        "expect": expect,
+        "status": "generated" if status == "completed" else "cancelled" if status == "cancelled" else "failed",
+        "reason": None,
+        "resolved_seed": resolved if status == "completed" else None,
+        "image": None,
+    }
+    if status == "cancelled":
+        body["reason"] = "cancelled"
+        body["resolved_seed"] = None
+    elif status != "completed":
+        error = (last or {}).get("error") if isinstance(last, dict) else {}
+        body["reason"] = _keyframe_fail_reason(plan, error if isinstance(error, dict) else {}, cancelled=False)
+    else:
+        copied = _copy_keyframe_blob(pack, session_id, raw, generation)
+        if isinstance(copied, str):
+            body["status"] = "failed"
+            body["reason"] = "blob_copy_failed" if copied == "data_dir_unavailable" else copied
+            body["resolved_seed"] = None
+            body["image"] = None
+        else:
+            copied["prompt_id"] = run.prompt_id
+            body["image"] = copied
+            body["resolved_seed"] = resolved
+    _library_call(pack, app, "commit_version", body)
+
+
+def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
+    """file_for → 哈希 → 临时文件 fsync → os.replace 成 blobs/<sha256>.png。失败返回 reason。"""
+    import hashlib
+    import tempfile
+
+    from services.tools import sandbox
+
+    artifact_id = str(raw.get("artifact_id") or "")
+    if not artifact_id.startswith("art_"):
+        return "blob_copy_failed"
+    try:
+        source = image_run.artifact_store().file_for(session_id, artifact_id)
+    except Exception:
+        return "blob_copy_failed"
+    if not source or not os.path.isfile(source):
+        return "blob_copy_failed"
+    try:
+        size = os.path.getsize(source)
+    except OSError:
+        return "blob_copy_failed"
+    if size > 8 * 1024 * 1024:
+        return "image_too_large"
+    root = sandbox.pack_data_dir(pack.name)
+    if not root:
+        return "data_dir_unavailable"
+    blob_dir = os.path.join(root, "blobs")
+    try:
+        os.makedirs(blob_dir, exist_ok=True)
+        digest = hashlib.sha256()
+        fd, tmp = tempfile.mkstemp(prefix="blob-", suffix=".part", dir=blob_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                with open(source, "rb") as incoming:
+                    while True:
+                        chunk = incoming.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            sha = digest.hexdigest()
+            dest = os.path.join(blob_dir, sha + ".png")
+            os.replace(tmp, dest)
+            tmp = ""
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+    except OSError:
+        return "blob_copy_failed"
+    check = hashlib.sha256()
+    with open(dest, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            check.update(chunk)
+    if check.hexdigest() != sha:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return "hash_mismatch"
+    latent = generation.get("latent") if isinstance(generation.get("latent"), dict) else {}
+    width = latent.get("width") if isinstance(latent.get("width"), int) else raw.get("width")
+    height = latent.get("height") if isinstance(latent.get("height"), int) else raw.get("height")
+    return {
+        "blob": f"blobs/{sha}.png",
+        "sha256": sha,
+        "width": int(width or 0),
+        "height": int(height or 0),
+        "artifact_id": artifact_id,
+        "session_id": session_id,
+        "prompt_id": None,
+    }
+
+
 def _character_run(app, session_id, message_id, run, plan) -> None:
     started = time.monotonic()
     status = "failed"
+    last = None
     telemetry.bind(run.run_id, owner="web")
     egress.attach(run.run_id, session_id=session_id, listener=_egress_listener(app, session_id, message_id, run),
                   local_bodies=lambda: app.sessions.local_bodies(session_id))
@@ -2269,7 +2485,7 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         local_resource = plan.get("local_resource") is True
         if local_resource:
             # 提示词只作为 generate() 的内部参数。不 add_content，不 _bind_image，因此没有 image_prompt 句柄。
-            # 本 PR 还不把 generation 放进 arguments。
+            # comfy_image 时下面把 generation 放进 arguments；版本种子不进 arguments["seed"]。
             handle, source = "", "local"
         elif plan.get("handle"):
             handle, source = plan["handle"], "local"  # #101：面板里编辑过的本地草稿，句柄不变
@@ -2279,20 +2495,29 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         else:
             handle, source = _stage(run, plan["prompt"], "chat", plan.get("rating")), "chat"
         run._image_plan = {"count": plan["count"], "items": []}
-        last = None
         template = plan.get("character") if isinstance(plan.get("character"), dict) else None
-        for index in range(plan["count"]):
+        preflight = _keyframe_preflight(app, plan)
+        if preflight is not None:
+            last = {"ok": False, "error": preflight}
+        for index in range(plan["count"] if preflight is None else 0):
             if run.cancel.is_set():
                 break
             arguments = {"aspect_ratio": plan["aspect"]}
             planned = None
-            if plan["seed"] is not None:
-                planned = plan["seed"] + index
-                arguments["seed"] = planned
             if local_resource:
                 arguments["prompt"] = plan["prompt"]
+                generation = plan.get("generation")
+                if isinstance(generation, dict):
+                    # 版本种子只在 generation.seed 里，不放进 api.run / arguments["seed"]。
+                    arguments["generation"] = generation
+                elif plan["seed"] is not None:
+                    planned = plan["seed"]
+                    arguments["seed"] = planned
                 bound = {"type": "tool_call", "name": "generate_image", "arguments": arguments}
             else:
+                if plan["seed"] is not None:
+                    planned = plan["seed"] + index
+                    arguments["seed"] = planned
                 arguments["content_handle"] = handle
                 tool_call = {"name": "generate_image", "arguments": arguments}
                 if source == "local":
@@ -2307,13 +2532,15 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
                 break
         done = int(getattr(run, "_images_done", 0) or 0)
         if run.cancel.is_set():
+            status = "cancelled"
+            _commit_keyframe(app, session_id, run, plan, last, status)
             _fail(app, session_id, message_id, run,
                   GatewayError("cancelled", HUMAN["cancelled"], reason=_run_reason(plan, None, cancelled=True)),
                   app.sessions.message_text(session_id, message_id))
-            status = "cancelled"
         elif done >= plan["count"]:
-            _complete(app, session_id, message_id, run, plan.get("done_text") or f"已生成 {done} 张角色图。")
             status = "completed"
+            _commit_keyframe(app, session_id, run, plan, last, status)
+            _complete(app, session_id, message_id, run, plan.get("done_text") or f"已生成 {done} 张角色图。")
         else:
             error = (last or {}).get("error") or {}
             message = str(error.get("message") or "生成失败。")
@@ -2321,10 +2548,18 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
                 message += " 建议：" + str(error["hint"])
             if done:
                 message = f"已生成 {done}/{plan['count']} 张，后面的失败了：" + message
+            status = "failed"
+            _commit_keyframe(app, session_id, run, plan, last, status)
+            reason = _keyframe_fail_reason(plan, error, cancelled=False)
             _fail(app, session_id, message_id, run,
-                  GatewayError(str(error.get("code") or "comfyui_error"), message, reason=_run_reason(plan, error)),
+                  GatewayError(str(error.get("code") or "comfyui_error"), message, reason=reason),
                   app.sessions.message_text(session_id, message_id))
     except Exception as exc:
+        status = "failed"
+        try:
+            _commit_keyframe(app, session_id, run, plan, last, status)
+        except Exception:
+            pass
         _fail(app, session_id, message_id, run, GatewayError("provider_error", HUMAN["provider_error"]),
               app.sessions.message_text(session_id, message_id))
         print(f"character run failed {type(exc).__name__}", file=sys.stderr)
@@ -2533,6 +2768,8 @@ def _generate_bound(app, session_id, message_id, run, handle, bound, source, bac
         }
     with egress.note(local_derived=source == "local", handle=handle, tool="generate_image"):
         result = _run_image(app, session_id, message_id, run, bound_args)
+    if isinstance(result, dict):
+        run._last_image_result = result
     public = _public_generate_result(result, handle)
     _note_image(run, source, backend, explicit_backend, public)
     public["prompt_source"] = source
@@ -2627,6 +2864,9 @@ def _public_generate_result(result: dict, handle: str) -> dict:
         hint = error.get("hint") or _HINTS.get(code)
         if hint:
             public["error"]["hint"] = str(hint)
+        reason = error.get("reason")
+        if isinstance(reason, str) and reason:
+            public["error"]["reason"] = reason
         if handle:
             public["content_handle"] = handle
         return public

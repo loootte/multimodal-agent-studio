@@ -64,17 +64,17 @@ my_tool/
 
 调用形式是 `library({"op", "body", "revision"}, ctx)`。面板经 `api.library(op, body)` 发到 `POST /api/tools/<name>/library`。这条路由写在现有 `server._dispatch` 里，桌面令牌仍只在进路由前检查一次。路由自己记 `telemetry.record("web.request", ..., op=op)`，不记 body，不记提示词。
 
-路由只在工具同时具备生效的 `permissions.ui`、`permissions.write_files`，并且沙箱能调用 `library` 时存在，否则 404。宿主不 import 已安装的 `tool.py`。面板 op 白名单不含 `commit_version`：这种请求 400 `host_only`，不起沙箱。`assets` 以后由宿主直接回答，不进工具。
+路由只在工具同时具备生效的 `permissions.ui`、`permissions.write_files`，并且沙箱能调用 `library` 时存在，否则 404。宿主不 import 已安装的 `tool.py`。面板 op 白名单不含 `commit_version`：这种请求 400 `host_only`，不起沙箱。`assets` 由宿主直接回答，同样不起沙箱，不进工具。
 
 ### `local_resource`
 
-`run()` 可以返回 `local_resource: true`。`compose()` 看到这个布尔值就附在结果上，不看 `comfy_image`。其它未知键（包括 `generation`）仍然丢掉；本步不转发 `generation`。
+`run()` 可以返回 `local_resource: true`。`compose()` 看到这个布尔值就附在结果上，不看 `comfy_image`。其它未知键仍然丢掉。`generation` 只在 `comfy_image` 为真时校验并附上，见下一节。
 
 对话里模型调用这种工具时，宿主返回 `panel_only`，响应里没有 `prompt`，不 `_stage`，不 `add_content`。表单出图则强制 `privacy=local`、`backend=local`、`count=1`：`backend=remote` 在 `start_form_tool` 里直接 400 `local_prompt_remote_refused`（不看 `remote_local_prompt` 的 confirm 开关）；`count` 不是 1 则 400 `invalid_parameter`。传来的 `privacy=chat` 改成 `local`，不因此 400。提示词只作为内部 `generate()` 参数，跳过 `add_content` 和 `_bind_image`。聊天记录固定写成 `{title}出图（1 张，本机 ComfyUI）`，不含提示词，也不含「本地提示词」四字。
 
 ### `comfy_image`
 
-`ui.panel` 可以多一个可选布尔键 `comfy_image`。不写这个键时当作 `false`。`true` 和 `false` 都合法；其它类型是 `invalid_manifest`。它不改变上面的 `local_resource` 处理。以后只有它为 `true` 时，宿主才把 `generation` 交给 `generate()`。
+`ui.panel` 可以多一个可选布尔键 `comfy_image`。不写这个键时当作 `false`。`true` 和 `false` 都合法；其它类型是 `invalid_manifest`。它不改变 `local_resource` 的处理。只有它为 `true` 时，`compose()` 才校验并附上 `generation`，宿主再把它交给 `generate()`。没有 `generation` 时，提交给 ComfyUI 的工作流与今天逐字节相同。
 
 ## 安装
 

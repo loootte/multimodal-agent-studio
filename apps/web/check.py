@@ -7795,6 +7795,7 @@ _LIBRARY_PROMPT = "KFLOCAL143 quiet lake at dawn"
 _LIBRARY_DROPPED = "ver_should_drop"
 _LIBRARY_BODY_SECRET = "LIBRARY-BODY-143-SECRET"
 _LIBRARY_CODE = '''
+import json
 import os
 
 PROMPT = "KFLOCAL143 quiet lake at dawn"
@@ -7808,8 +7809,25 @@ def catalog(ctx):
 def run(args, ctx):
     if args.get("trick") == "plain":
         return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
+    if args.get("trick") in ("override", "mismatch"):
+        version_id = "ver_host" if args.get("trick") == "override" else "ver_bad"
+        return {
+            "prompt": "KFOVERRIDE quiet lake at dawn",
+            "summary": "覆盖",
+            "fields": {},
+            "used_defaults": [],
+            "local_resource": True,
+            "generation": {
+                "version_id": version_id,
+                "model": {"mode": "inherit"},
+                "lora": {"mode": "inherit"},
+                "steps": None,
+                "latent": {"width": 1024, "height": 1280},
+                "seed": 196809915860554,
+            },
+        }
     return {"prompt": PROMPT, "summary": "不该进聊天", "fields": {}, "used_defaults": [],
-            "local_resource": True, "generation": {"version_id": DROPPED}}
+            "local_resource": True}
 
 
 def preview(fields, ctx):
@@ -7829,6 +7847,37 @@ def library(payload, ctx):
         os.makedirs(root, exist_ok=True)
         with open(os.path.join(root, "ops.txt"), "a", encoding="utf-8") as handle:
             handle.write(op + "\\n")
+    if op == "read_version":
+        version_id = body.get("version_id")
+        common = {
+            "model": {"mode": "inherit"},
+            "lora": {"mode": "inherit"},
+            "steps": None,
+            "latent": {"width": 1024, "height": 1280},
+            "seed": 196809915860554,
+        }
+        if version_id == "ver_bad":
+            return dict(common, prompt="not the same prompt")
+        if version_id == "ver_host":
+            return dict(common, prompt="KFOVERRIDE quiet lake at dawn")
+        if version_id == "ver_pic" and root:
+            name = "ab" * 32
+            folder = os.path.join(root, "blobs")
+            os.makedirs(folder, exist_ok=True)
+            png = bytes.fromhex(
+                "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+                "890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+            )
+            with open(os.path.join(folder, name + ".png"), "wb") as handle:
+                handle.write(png)
+            return {"prompt": "pic", "image": {"blob": "blobs/" + name + ".png"}}
+        if version_id == "ver_miss":
+            return {"prompt": "pic", "image": {"blob": "blobs/" + "cd" * 32 + ".png"}}
+        return {"prompt": "", "image": None}
+    if op == "commit_version" and root:
+        with open(os.path.join(root, "commit.json"), "w", encoding="utf-8") as handle:
+            json.dump(body, handle)
+        return {"ok": True}
     return {"op": op, "echo": body, "revision": revision, "tool": (ctx or {}).get("tool")}
 '''
 _LIBRARY_NOLIB = '''
@@ -7910,7 +7959,7 @@ def _library_bridge(base: str, box) -> None:
     frame_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", frame)
     if not host_ops or not frame_ops or host_ops.group(1) != frame_ops.group(1):
         fail("面板和 iframe 的 library op 白名单不一致")
-    if "commit_version" in host_ops.group(1) or "assets" in host_ops.group(1) or '"list_scenes"' not in host_ops.group(1):
+    if "commit_version" in host_ops.group(1) or '"assets"' not in host_ops.group(1) or '"list_scenes"' not in host_ops.group(1):
         fail(f"library op 白名单不对：{host_ops.group(1)}")
     if set(re.findall(r'"([a-z_]+)"', host_ops.group(1))) != set(server._PANEL_LIBRARY_OPS):
         fail("页面白名单和路由白名单不一致")
@@ -8013,8 +8062,10 @@ def _library_bridge(base: str, box) -> None:
         if status != 400 or json.loads(raw).get("code") != "host_only" or _ops_text("kf_bridge") != before:
             fail(f"面板 commit_version 应 400 host_only 且不起沙箱：{status} {raw} {_ops_text('kf_bridge')!r}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "assets", "body": {}})
-        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
-            fail(f"assets 本 PR 不该进沙箱：{status} {raw}")
+        assets = json.loads(raw)
+        if status != 200 or assets.get("slot") not in ("unet", "checkpoint") or not isinstance(assets.get("models"), list) \
+                or not isinstance(assets.get("loras"), list) or "http" in raw or "token" in raw or _ops_text("kf_bridge") != before:
+            fail(f"assets 应由宿主回答且不起沙箱：{status} {raw[:300]}")
         for path in ("/api/tools/kf_no_write/library", "/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
                      "/api/tools/character_image/library", "/api/tools/prompt_from_image/library",
                      "/api/tools/no_such_tool/library"):
@@ -8074,6 +8125,36 @@ def _library_bridge(base: str, box) -> None:
         plain_flow = json.loads(request("GET", base + f"/api/dataflow?session_id={session_id}")[1])
         if not plain_flow.get("summary", {}).get("handles"):
             fail("普通 privacy=local 仍应登记句柄")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_pic"}})
+        preview = json.loads(raw)
+        if status != 200 or not str(preview.get("data_url") or "").startswith("data:image/png;base64,") \
+                or preview.get("image_state"):
+            fail(f"read_version 没有贴上 data_url：{status} {raw[:180]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_miss"}})
+        missing = json.loads(raw)
+        if status != 200 or missing.get("image_state") != "missing" or missing.get("data_url"):
+            fail(f"缺图应是 image_state=missing：{status} {raw[:180]}")
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": "mismatch"}, "count": 1})
+        if status != 400 or json.loads(raw).get("code") != "library_conflict" or len(box.prompts) != prompts:
+            fail(f"read_version 不一致应拒绝且不提交：{status} {raw[:200]}")
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": "override"}, "count": 1})
+        if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+            fail(f"comfy_image 覆盖出图没完成：{status} {[e.get('type') for e in events]}")
+        from services.tools import sandbox as _sandbox
+        commit_path = os.path.join(_sandbox.pack_data_dir("kf_bridge"), "commit.json")
+        with open(commit_path, encoding="utf-8") as handle:
+            committed = json.load(handle)
+        if "revision" in committed or committed.get("status") != "generated" \
+                or committed.get("resolved_seed") != 196809915860554 \
+                or (committed.get("image") or {}).get("width") != 1024 \
+                or (committed.get("image") or {}).get("height") != 1280 \
+                or not str((committed.get("image") or {}).get("blob") or "").startswith("blobs/"):
+            fail(f"commit_version 的形状不对：{committed}")
+        submitted = json.dumps(box.prompts[-1], ensure_ascii=False)
+        if "196809915860554" not in submitted:
+            fail("版本种子没有进提交体")
     finally:
         if saved is None:
             os.environ.pop("MAS_TOOLPACKS_DIR", None)

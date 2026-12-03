@@ -5,6 +5,9 @@
   "height": {"node": "6", "input": "height"},
   "seed": {"node": "7", "input": "seed"},
   "steps": {"node": "7", "input": "steps"},
+  "unet_name": {"node": "1", "input": "unet_name"},
+  "lora_name": {"node": "12", "input": "lora_name"},
+  "lora_strength_model": {"node": "12", "input": "strength_model"},
   "aspects": {
     "1:1": {"width": 1024, "height": 1024},
     "16:9": {"width": 1344, "height": 768},

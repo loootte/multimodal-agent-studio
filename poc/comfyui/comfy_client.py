@@ -331,6 +331,13 @@ class ComfyClient:
         self._ws_dead = threading.Event()
         self._ws_dead_reported = False
 
+    def object_info(self) -> dict:
+        """GET /object_info。和提交用同一个客户端，不另写一套 HTTP。"""
+        result = self._request_json(self.base + "/object_info", None, timeout=15)
+        if not isinstance(result, dict):
+            raise ComfyFailure("ComfyUI 的节点列表不是对象。")
+        return result
+
     def submit(self, prompt: dict) -> str:
         """提交工作流并立刻返回 prompt_id。不在这里等待采样结束。"""
         self._ensure_listener()
@@ -716,6 +723,19 @@ class ComfyClient:
         except json.JSONDecodeError as exc:
             raise ComfyFailure(f"ComfyUI 返回的不是 JSON：{url}", body[:2000]) from exc
         return parsed
+
+
+def listed_names(info: dict, class_type: str, field: str) -> list[str]:
+    """从 /object_info 取出某个输入的文件名列表。格式是 [名字列表, 选项]。"""
+    node = info.get(class_type) if isinstance(info, dict) else None
+    if not isinstance(node, dict):
+        return []
+    required = node.get("input") if isinstance(node.get("input"), dict) else {}
+    required = required.get("required") if isinstance(required.get("required"), dict) else {}
+    spec = required.get(field)
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        return [item for item in spec[0] if isinstance(item, str) and item and "/" not in item and "\\" not in item]
+    return []
 
 
 def upload(base: str, path: str) -> str:

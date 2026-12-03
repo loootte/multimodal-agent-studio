@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -71,13 +72,16 @@ _MAX_BODY = 1_000_000
 _LIBRARY_BODY_MAX = 256 * 1024
 _LIBRARY_RESPONSE_MAX = 1024 * 1024
 _LIBRARY_DATA_URL_MAX = 12 * 1024 * 1024
-# 面板可以调用的 op。commit_version 只能由宿主以后自己调沙箱；assets 以后由宿主直接回答，本路由不实现。
+# 面板可以调用的 op。commit_version 不在这里：面板请求 400 host_only，不起沙箱。
+# assets 由宿主直接回答，同样不起沙箱。
 _PANEL_LIBRARY_OPS = frozenset({
     "list_scenes", "read_scene", "read_keyframe", "read_version",
     "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes",
     "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes",
-    "set_active", "save_version",
+    "set_active", "save_version", "assets",
 })
+_BLOB_NAME = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
+_PNG_MAX = 8 * 1024 * 1024
 
 
 def _static_build() -> str:
@@ -1240,6 +1244,9 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
     if op == "commit_version":
         _send_json(handler, 400, {"code": "host_only", "message": "这个操作只能由宿主调用。"})
         return
+    if op == "assets":
+        _send_json(handler, *_library_assets(app))
+        return
     if not isinstance(op, str) or op not in _PANEL_LIBRARY_OPS:
         _send_json(handler, 400, {"code": "invalid_parameter", "message": "不认识的操作。"})
         return
@@ -1266,8 +1273,82 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         return
     ctx = module_tools._ctx(pack, chat_run._tool_config(app, name))
     result = sandbox.run(pack, {"op": op, "body": raw_body, "revision": revision}, ctx, pack.effective(), function="library")
+    if op == "read_version" and isinstance(result, dict) and result.get("ok") is not False and not (
+        isinstance(result.get("error"), dict) and result.get("error")
+    ):
+        result = _attach_version_preview(pack.name, result)
     status, view = _library_http_result(result)
     _send_json(handler, status, view)
+
+
+def _library_assets(app) -> tuple[int, dict]:
+    """宿主直接回答模型/LoRA 文件名。不进沙箱，响应里没有地址、令牌和工作流路径。"""
+    import comfy_client
+
+    try:
+        values = app.tools.effective("comfyui")
+        base = str(values.get("base_url") or "").rstrip("/")
+        token = str(values.get("auth_token") or "")
+        info = tool_config.read_object_info(base, token)
+        fields_path = values.get("image_fields")
+        slot = "unet"
+        if fields_path:
+            with open(tool_config._resolve(str(fields_path)), encoding="utf-8") as handle:
+                fields = json.load(handle)
+            if isinstance(fields, dict) and "unet_name" not in fields and "ckpt_name" in fields:
+                slot = "checkpoint"
+    except Exception:
+        return 400, {"code": "comfy_unreachable", "message": "列不出模型，生成时将无法覆盖模型或 LoRA。"}
+    if slot == "checkpoint":
+        models = comfy_client.listed_names(info, "CheckpointLoaderSimple", "ckpt_name")
+    else:
+        models = comfy_client.listed_names(info, "UNETLoader", "unet_name")
+    loras = comfy_client.listed_names(info, "LoraLoader", "lora_name")
+    truncated = len(models) > 2000 or len(loras) > 2000
+    return 200, {"slot": slot, "models": models[:2000], "loras": loras[:2000], "truncated": truncated}
+
+
+def _blob_path(name: str, rel) -> str | None:
+    """只接受 blobs/<64 位小写 hex>.png，realpath 之后仍在这个工具的数据目录里。"""
+    from services.tools import sandbox
+
+    if not isinstance(rel, str) or not _BLOB_NAME.fullmatch(rel):
+        return None
+    root = sandbox.pack_data_dir(name)
+    if not root:
+        return None
+    root_real = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(root_real, rel))
+    if path != root_real and not path.startswith(root_real + os.sep):
+        return None
+    return path
+
+
+def _attach_version_preview(name: str, result: dict) -> dict:
+    """read_version 的 data_url 由宿主贴上。沙箱 stdout 只带 blob 键。超过 8 MiB 不编码。"""
+    out = dict(result)
+    out.pop("data_url", None)
+    image = out.get("image") if isinstance(out.get("image"), dict) else None
+    rel = image.get("blob") if isinstance(image, dict) else None
+    if not rel:
+        out["image_state"] = "none"
+        return out
+    path = _blob_path(name, rel)
+    if path is None or not os.path.isfile(path):
+        out["image_state"] = "missing"
+        return out
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        out["image_state"] = "missing"
+        return out
+    if size > _PNG_MAX:
+        out["image_state"] = "too_large"
+        return out
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    out["data_url"] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    return out
 
 
 def _form_tool_route(handler: BaseHTTPRequestHandler, app, method: str, name: str, action: str) -> None:

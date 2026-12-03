@@ -155,6 +155,7 @@ def self_check() -> None:
     _check_mcp(specs)
     _check_mcp_client()
     _check_library_bridge()
+    _check_keyframe_workflow()
     _check_tool_policy()
     _check_video_whitelist()
     artifacts.self_check()
@@ -234,6 +235,90 @@ def _check_library_bridge() -> None:
             comfy_poc.fail(f"在 FUNCTIONS 里但不在 runner 元组里的名字应是 NoCall：{missed}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def _check_keyframe_workflow() -> None:
+    """没有 generation 时提交体与今天逐字节相同；有 generation 时可以写 1024×1280 和非默认 LoRA 强度。"""
+    import comfy_client
+    import comfy_poc
+    import template_fill
+    from services.tools.registry import call_tool
+
+    with open(os.path.join(os.path.dirname(__file__), "..", "..", "toolpacks", "builtin", "generate_image", "tool.json"), encoding="utf-8") as handle:
+        published = json.load(handle)
+    if "generation" in (published.get("parameters") or {}).get("properties") or {}:
+        comfy_poc.fail("generate_image 的模型参数里出现了 generation")
+    captured = []
+    real_submit = comfy_client.ComfyClient.submit
+    real_info = comfy_client.ComfyClient.object_info
+
+    def submit(self, prompt):
+        captured.append(json.loads(json.dumps(prompt)))
+        raise comfy_poc.ComfyFailure("测试到此停止，不连接 ComfyUI。")
+
+    def info(self):
+        return {
+            "UNETLoader": {"input": {"required": {"unet_name": [["unet-a.safetensors"], {}]}}},
+            "LoraLoader": {"input": {"required": {"lora_name": [["lora-a.safetensors"], {}]}}},
+        }
+
+    comfy_client.ComfyClient.submit = submit
+    comfy_client.ComfyClient.object_info = info
+    try:
+        config = comfy_poc.load_config()
+        template, fields, _timeout = template_fill.load_job(config, "image")
+        reference = template_fill.copy_template(template)
+        template_fill.fill_common(reference, fields, "a red teapot", "1:1", 7, None)
+        steps = int((comfy_poc.run_defaults(config).get("steps") or 0))
+        if steps > 0 and "steps" in fields:
+            comfy_poc.apply_steps(reference, fields, steps)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 7})
+        if len(captured) != 1 or json.dumps(captured[0], ensure_ascii=False) != json.dumps(reference, ensure_ascii=False):
+            comfy_poc.fail("没有 generation 时提交体和今天不一致")
+        generation = {
+            "version_id": "ver_bytes",
+            "model": {"mode": "set", "kind": "unet", "name": "unet-a.safetensors"},
+            "lora": {"mode": "set", "name": "lora-a.safetensors", "strength": 0.55},
+            "steps": 4,
+            "latent": {"width": 1024, "height": 1280},
+            "seed": 196809915860554,
+        }
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": generation})
+        if len(captured) != 1:
+            comfy_poc.fail(f"带 generation 的提交没有发生：{len(captured)}")
+        sent = captured[0]
+        if template_fill.read_back(sent, fields, "width") != 1024 or template_fill.read_back(sent, fields, "height") != 1280:
+            comfy_poc.fail("1024×1280 没有写进提交体")
+        if template_fill.read_back(sent, fields, "seed") != 196809915860554:
+            comfy_poc.fail("大于 2**31-1 的版本种子没有写进提交体")
+        if template_fill.read_back(sent, fields, "lora_strength_model") == 0.18:
+            comfy_poc.fail("strength_model 仍是模板的 0.18")
+        if sent["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
+            comfy_poc.fail("strength_clip 被改了")
+        if template_fill.read_back(sent, fields, "unet_name") != "unet-a.safetensors":
+            comfy_poc.fail("unet 没有按 /object_info 里的名字写入")
+        off = dict(generation, lora={"mode": "off"}, model={"mode": "inherit"}, seed=3, steps=None)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": off})
+        if len(captured) != 1:
+            comfy_poc.fail("关闭 LoRA 没有提交")
+        closed = captured[0]
+        if template_fill.read_back(closed, fields, "lora_strength_model") != 0:
+            comfy_poc.fail("lora.mode=off 没有把 strength_model 写成 0")
+        if template_fill.read_back(closed, fields, "lora_name") != template_fill.read_back(template, fields, "lora_name"):
+            comfy_poc.fail("lora.mode=off 改了 lora_name")
+        if closed["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
+            comfy_poc.fail("lora.mode=off 改了 strength_clip")
+        captured.clear()
+        too_big = dict(generation, seed=2**53)
+        blocked = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": too_big})
+        if captured or (blocked.get("error") or {}).get("reason") != "seed_out_of_range":
+            comfy_poc.fail(f"超过 2**53-1 的种子仍被提交：{blocked} {len(captured)}")
+    finally:
+        comfy_client.ComfyClient.submit = real_submit
+        comfy_client.ComfyClient.object_info = real_info
 
 
 def _check_tool_policy() -> None:
