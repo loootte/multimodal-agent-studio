@@ -367,9 +367,9 @@ def _ui_problems(ui, kind, perms=None) -> list[str]:
 def _panel_problems(panel) -> list[str]:
     if panel is None:
         return []
-    if not isinstance(panel, dict) or set(panel) - {"script", "style", "title", "mount", "launcher", "local_draft"} \
+    if not isinstance(panel, dict) or set(panel) - {"script", "style", "title", "mount", "launcher", "local_draft", "comfy_image"} \
             or "script" not in panel:
-        return ["ui.panel 只能有 script（必填）、style、title、mount、launcher、local_draft。"]
+        return ["ui.panel 只能有 script（必填）、style、title、mount、launcher、local_draft、comfy_image。"]
     out = []
     for key, suffix in (("script", ".js"), ("style", ".css")):
         if key in panel and (not isinstance(panel[key], str) or not PANEL_FILE.match(panel[key])
@@ -383,6 +383,9 @@ def _panel_problems(panel) -> list[str]:
         out.append(f"ui.panel.launcher 只能是 {'、'.join(PANEL_LAUNCHERS)}。")
     if "local_draft" in panel and not isinstance(panel["local_draft"], bool):
         out.append("ui.panel.local_draft 必须是 true/false。")
+    # comfy_image 可选。缺省当作 false；只有 true/false 合法，不要求必须写。
+    if "comfy_image" in panel and not isinstance(panel["comfy_image"], bool):
+        out.append("ui.panel.comfy_image 必须是 true/false。")
     return out
 
 

@@ -154,6 +154,7 @@ def self_check() -> None:
             comfy_poc.fail("失败结果不应表示成功，也不应带 workflow。")
     _check_mcp(specs)
     _check_mcp_client()
+    _check_library_bridge()
     _check_tool_policy()
     _check_video_whitelist()
     artifacts.self_check()
@@ -187,6 +188,52 @@ def _check_mcp(specs: list[dict]) -> None:
     missing = handle({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
     if not missing or missing.get("error", {}).get("code") != -32601:
         comfy_poc.fail(f"未知 MCP 方法没有拒绝：{missing}")
+
+
+def _check_library_bridge() -> None:
+    """library 要同时过 FUNCTIONS 和 runner 的 getattr 元组。现有的 mcp 断言不能代替这三条。"""
+    import shutil
+    import tempfile
+
+    from services.tools import sandbox
+    from services.tools.packs import Pack
+
+    if "library" not in sandbox.FUNCTIONS or "mcp" not in sandbox.FUNCTIONS:
+        comfy_poc.fail(f"沙箱 FUNCTIONS 不对：{sandbox.FUNCTIONS}")
+    folder = tempfile.mkdtemp(prefix="mas-library-fn-")
+    try:
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    return {'reached': 'library', 'op': (payload or {}).get('op'),\n"
+                "            'revision': (payload or {}).get('revision'), 'tool': (ctx or {}).get('tool')}\n"
+                "def side_door(payload, ctx):\n"
+                "    return {'reached': 'side_door'}\n"
+                "def call(arguments, config):\n"
+                "    return {'ok': True}\n"
+            )
+        pack = Pack({"name": "library_probe", "entry": {"kind": "module", "module": "tool.py"}}, folder, False)
+        reached = sandbox.run(
+            pack, {"op": "list_scenes", "body": {}, "revision": 3}, {"tool": "library_probe"}, set(), function="library",
+        )
+        if reached.get("reached") != "library" or reached.get("op") != "list_scenes" \
+                or reached.get("revision") != 3 or reached.get("tool") != "library_probe":
+            comfy_poc.fail(f"library() 没有按两参数被调用：{reached}")
+        blocked = sandbox.run(pack, {}, {}, set(), function="no_such_fn")
+        message = str((blocked.get("error") or {}).get("message") or "")
+        if blocked.get("ok") is not False or "不能调用 no_such_fn" not in message or "没有 no_such_fn" in message:
+            comfy_poc.fail(f"FUNCTIONS 外的名字应由父进程拒绝：{blocked}")
+        saved = sandbox.FUNCTIONS
+        sandbox.FUNCTIONS = tuple(saved) + ("side_door",)
+        try:
+            missed = sandbox.run(pack, {"op": "x"}, {"tool": "library_probe"}, set(), function="side_door")
+        finally:
+            sandbox.FUNCTIONS = saved
+        missed_message = str((missed.get("error") or {}).get("message") or "")
+        if missed.get("reached") == "side_door" or "没有 side_door()" not in missed_message or "不能调用" in missed_message:
+            comfy_poc.fail(f"在 FUNCTIONS 里但不在 runner 元组里的名字应是 NoCall：{missed}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _check_tool_policy() -> None:

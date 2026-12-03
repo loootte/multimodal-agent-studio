@@ -40,7 +40,7 @@ _CONTEXT_LIMIT = 128000
 
 
 class GatewayError(Exception):
-    def __init__(self, code: str, message: str, retryable: bool | None = None):
+    def __init__(self, code: str, message: str, retryable: bool | None = None, *, reason: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
@@ -48,6 +48,7 @@ class GatewayError(Exception):
             self.retryable = bool(RETRYABLE.get(code, False))
         else:
             self.retryable = bool(retryable)
+        self.reason = reason if isinstance(reason, str) and reason else None
 
 
 class OpenAIAdapter:

@@ -3897,7 +3897,7 @@ def _image_cases(base: str, provider, directory: str, app=None) -> None:
         _resources_case(base, provider, directory)
         _character_cases(base, provider, comfy.box, directory)
         _pack_character_cases(base, provider, comfy.box, directory)
-        _tool_ui_cases(base)
+        _tool_ui_cases(base, box=comfy.box)
         provider.mode = "ok"
     finally:
         comfy.shutdown()
@@ -7553,7 +7553,9 @@ def _desktop_token_unit() -> dict:
 
 # ---------- 工具自带的网页面板（ui.panel） ----------
 
-_PANEL_STATIC_WORDS = re.compile(r"character|char-|定制角色|sendCharacter")
+# 宿主可以转发通用的 character 对象（角色面板交给 api.run 的资料）。
+# 具体的角色定制（旧接口名、样式前缀、中文产品名）仍不能写进 apps/web/static。
+_PANEL_STATIC_WORDS = re.compile(r"char-|定制角色|sendCharacter")
 
 
 def _raw_get(base: str, path: str, method: str = "GET"):
@@ -7593,6 +7595,17 @@ def _panel_manifest_units() -> None:
         manifest["ui"]["panel"].update(patch)
         if not packs.validate_manifest(manifest):
             fail(f"坏面板声明 {patch} 没被拒绝")
+    for flag in (True, False):
+        manifest = json.loads(json.dumps(good))
+        manifest["ui"]["panel"]["comfy_image"] = flag
+        if packs.validate_manifest(manifest):
+            fail(f"comfy_image={flag} 应是合法的可选布尔键：{packs.validate_manifest(manifest)}")
+    if "comfy_image" in good["ui"]["panel"]:
+        fail("缺省清单不该被改成必须声明 comfy_image")
+    bad_flag = json.loads(json.dumps(good))
+    bad_flag["ui"]["panel"]["comfy_image"] = "yes"
+    if not any("comfy_image" in item for item in packs.validate_manifest(bad_flag)):
+        fail("comfy_image 不是布尔值时没有被拒绝")
 
 
 def _panel_symlink_escape() -> None:
@@ -7778,13 +7791,306 @@ def _panel_installed(base: str) -> None:
     print("tool ui installed permission ok")
 
 
-def _tool_ui_cases(base: str, case: str | None = None) -> None:
+_LIBRARY_PROMPT = "KFLOCAL143 quiet lake at dawn"
+_LIBRARY_DROPPED = "ver_should_drop"
+_LIBRARY_BODY_SECRET = "LIBRARY-BODY-143-SECRET"
+_LIBRARY_CODE = '''
+import os
+
+PROMPT = "KFLOCAL143 quiet lake at dawn"
+DROPPED = "ver_should_drop"
+
+
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def run(args, ctx):
+    if args.get("trick") == "plain":
+        return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
+    return {"prompt": PROMPT, "summary": "不该进聊天", "fields": {}, "used_defaults": [],
+            "local_resource": True, "generation": {"version_id": DROPPED}}
+
+
+def preview(fields, ctx):
+    return run(fields, ctx)
+
+
+def library(payload, ctx):
+    op = ""
+    body = {}
+    revision = None
+    if isinstance(payload, dict):
+        op = payload.get("op") if isinstance(payload.get("op"), str) else ""
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        revision = payload.get("revision")
+    root = os.environ.get("MAS_TOOLPACK_DATA")
+    if root:
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "ops.txt"), "a", encoding="utf-8") as handle:
+            handle.write(op + "\\n")
+    return {"op": op, "echo": body, "revision": revision, "tool": (ctx or {}).get("tool")}
+'''
+_LIBRARY_NOLIB = '''
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def run(args, ctx):
+    return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
+
+
+def preview(fields, ctx):
+    return run(fields, ctx)
+'''
+
+
+def _library_manifest(name: str, *, ui: bool = True, write_files: bool = True, comfy_image=None) -> dict:
+    manifest = _naive_manifest(name, "general")
+    manifest["ui"]["title"] = "关键帧夹具"
+    perms = {}
+    if ui:
+        perms["ui"] = True
+        panel = {"script": "ui/panel.js", "title": "关键帧夹具", "mount": "dialog"}
+        if comfy_image is not None:
+            panel["comfy_image"] = comfy_image
+        manifest["ui"]["panel"] = panel
+    if write_files:
+        perms["write_files"] = True
+    manifest["permissions"] = perms
+    return manifest
+
+
+def _install_library_tool(parent: str, name: str, code: str, **kwargs) -> None:
+    packs = _packs_module()
+    manifest = _library_manifest(name, **kwargs)
+    folder = _naive_tool(name, "general", parent, manifest=manifest, code=code)
+    if manifest["permissions"].get("ui"):
+        ui = os.path.join(folder, "ui")
+        os.makedirs(ui, exist_ok=True)
+        with open(os.path.join(ui, "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function (el, api) { void api; });\n")
+    info = packs.inspect(folder)
+    if info["problems"]:
+        fail(f"库夹具 {name} 不合格：{info['problems']}")
+    packs.install(folder, info["accept"])
+
+
+def _ops_text(name: str) -> str:
+    from services.tools import sandbox
+
+    root = sandbox.pack_data_dir(name)
+    if not root:
+        return ""
+    path = os.path.join(root, "ops.txt")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _library_bridge(base: str, box) -> None:
+    """面板 library 路由、local_resource 出图和模型路径。不放宽沙箱回环，也不把提示词交回模型。"""
+    import chat_run
+    import module_tools
+    from services.gateway import GatewayError
+
+    if box is None:
+        fail("library 桥检查需要假的 ComfyUI")
+    box.set_mode("ok")
+    static = os.path.join(WEB_DIR, "static")
+    host = open(os.path.join(static, "panels.js"), encoding="utf-8").read()
+    frame = open(os.path.join(static, "panel_frame.js"), encoding="utf-8").read()
+    script = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    frame_calls = re.search(r"FRAME_CALLS = new Set\(\[([^\]]*)\]\)", host)
+    if not frame_calls or '"library"' not in frame_calls.group(1) or "commit_version" in frame_calls.group(1) \
+            or "draft" in frame_calls.group(1):
+        fail(f"FRAME_CALLS 应增加 library，且不含 commit_version：{frame_calls.group(1) if frame_calls else ''}")
+    host_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", host)
+    frame_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", frame)
+    if not host_ops or not frame_ops or host_ops.group(1) != frame_ops.group(1):
+        fail("面板和 iframe 的 library op 白名单不一致")
+    if "commit_version" in host_ops.group(1) or "assets" in host_ops.group(1) or '"list_scenes"' not in host_ops.group(1):
+        fail(f"library op 白名单不对：{host_ops.group(1)}")
+    if set(re.findall(r'"([a-z_]+)"', host_ops.group(1))) != set(server._PANEL_LIBRARY_OPS):
+        fail("页面白名单和路由白名单不一致")
+    if "event.reason" not in script or "RUN_FAILED_REASON" not in script or "种子超出范围。" not in script:
+        fail("runFormTool 没有按 reason 显示中文")
+    big = "x" * (server._LIBRARY_RESPONSE_MAX + 50)
+    over, over_body = server._library_http_result({"note": big})
+    under, under_body = server._library_http_result({"data_url": "data:image/png;base64," + big[: server._LIBRARY_RESPONSE_MAX]})
+    if over != 400 or over_body.get("code") != "response_too_large" or under != 200 or "data_url" not in under_body:
+        fail(f"library 响应上限不对：{over} {over_body} {under}")
+    sid = "s_" + "ab" * 16
+    mid = "m_" + "cd" * 16
+
+    class _Sessions:
+        added = False
+
+        def message_text(self, *_args):
+            return "原文"
+
+        def update_message(self, *_args, **kwargs):
+            self.saved = kwargs
+
+        def refresh_memory(self, *_args):
+            return None
+
+        def local_bodies(self, *_args):
+            return []
+
+        def add_content(self, *_args, **_kwargs):
+            self.added = True
+            return {"handle": "c_" + "e" * 32}
+
+    class _Tools:
+        @staticmethod
+        def effective(_name):
+            return {}
+
+    class _Stub:
+        sessions = _Sessions()
+        tools = _Tools()
+
+    stub = _Stub()
+    run = chat_run.Run(sid, mid)
+    chat_run._fail(stub, sid, mid, run, GatewayError("comfyui_error", "生成失败。", reason="seed_out_of_range"), "原文")
+    failed = run.events[-1]
+    if failed.get("type") != "run.failed" or failed.get("reason") != "seed_out_of_range" or failed.get("message") != "生成失败。":
+        fail(f"run.failed 没有带上 reason：{failed}")
+    if "reason" in (stub.sessions.saved.get("error") or {}):
+        fail("聊天记录里的 error 不该改成带 reason")
+    chat_run._fail(stub, sid, mid, run, GatewayError("comfyui_error", "生成失败。"), "原文")
+    if "reason" in run.events[-1]:
+        fail("没有 reason 的失败事件不该多一个字段")
+
+    root = tempfile.mkdtemp(prefix="mas-library-bridge-")
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+    try:
+        src = os.path.join(root, "src")
+        os.makedirs(src)
+        _install_library_tool(src, "kf_bridge", _LIBRARY_CODE, comfy_image=True)
+        _install_library_tool(src, "kf_no_write", _LIBRARY_CODE, write_files=False, comfy_image=False)
+        _install_library_tool(src, "kf_no_ui", _LIBRARY_CODE, ui=False)
+        _install_library_tool(src, "kf_no_fn", _LIBRARY_NOLIB, comfy_image=False)
+        pack = module_tools.get("kf_bridge")
+        if pack is None or pack.builtin:
+            fail("库夹具没有装成已安装的 module 工具")
+        composed = module_tools.compose(pack, {}, {})
+        if composed.get("local_resource") is not True or "generation" in composed or composed.get("prompt") != _LIBRARY_PROMPT:
+            fail(f"compose 没有只附上 local_resource：{composed}")
+        plain = module_tools.compose(pack, {"trick": "plain"}, {})
+        if "local_resource" in plain or "generation" in plain or "plain coat" not in plain.get("prompt", ""):
+            fail(f"普通工具的未知键不该被留下：{plain}")
+        model_run = chat_run.Run(sid, mid)
+        model = chat_run._execute_module_tool(stub, sid, model_run, "kf_bridge", {})
+        blob = json.dumps(model, ensure_ascii=False)
+        if model.get("ok") is not False or (model.get("error") or {}).get("code") != "panel_only" \
+                or "prompt" in model or _LIBRARY_PROMPT in blob or "content_handle" in model \
+                or getattr(model_run, "_staged", None) or stub.sessions.added:
+            fail(f"模型调用 local_resource 应是 panel_only 且不带提示词：{model}")
+        staged = chat_run._execute_module_tool(stub, sid, chat_run.Run(sid, mid), "kf_bridge", {"trick": "plain"})
+        if staged.get("ok") is not True or "prompt" not in staged or not staged.get("content_handle"):
+            fail(f"非 local_resource 的模型调用仍应返回提示词和句柄：{staged}")
+        secret_body = {"revision": 4, "note": _LIBRARY_BODY_SECRET}
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "list_scenes", "body": secret_body})
+        listed = json.loads(raw)
+        if status != 200 or listed.get("op") != "list_scenes" or listed.get("revision") != 4 \
+                or (listed.get("echo") or {}).get("note") != _LIBRARY_BODY_SECRET or listed.get("tool") != "kf_bridge":
+            fail(f"library 没有进到夹具：{status} {raw[:400]}")
+        if _ops_text("kf_bridge") != "list_scenes\n":
+            fail(f"沙箱没有记下 list_scenes：{_ops_text('kf_bridge')!r}")
+        status, telem = request("GET", base + "/api/telemetry?limit=30")
+        events = json.loads(telem).get("events") or []
+        hit = [item for item in events if item.get("kind") == "web.request" and item.get("path") == "/api/tools/kf_bridge/library"]
+        if status != 200 or not hit or hit[-1].get("op") != "list_scenes" or hit[-1].get("method") != "POST":
+            fail(f"library 路由没有记下带 op 的 web.request：{hit[-1] if hit else events[-3:]}")
+        if _LIBRARY_BODY_SECRET in json.dumps(hit, ensure_ascii=False) or "body" in hit[-1]:
+            fail("library 遥测记下了请求体")
+        before = _ops_text("kf_bridge")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "commit_version", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "host_only" or _ops_text("kf_bridge") != before:
+            fail(f"面板 commit_version 应 400 host_only 且不起沙箱：{status} {raw} {_ops_text('kf_bridge')!r}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "assets", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+            fail(f"assets 本 PR 不该进沙箱：{status} {raw}")
+        for path in ("/api/tools/kf_no_write/library", "/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
+                     "/api/tools/character_image/library", "/api/tools/prompt_from_image/library",
+                     "/api/tools/no_such_tool/library"):
+            if request("POST", base + path, {"op": "list_scenes", "body": {}})[0] != 404:
+                fail(f"{path} 应是 404")
+        if request("GET", base + "/api/tools/kf_bridge/library")[0] != 405:
+            fail("library 只接受 POST")
+        huge = json.dumps({"op": "list_scenes", "body": {"note": "y" * (server._LIBRARY_BODY_MAX + 20)}}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", site_port(base), timeout=5)
+        try:
+            conn.request("POST", "/api/tools/kf_bridge/library", body=huge, headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = json.loads(response.read().decode("utf-8"))
+            if response.status != 400 or payload.get("code") != "payload_too_large" or _ops_text("kf_bridge") != before:
+                fail(f"过大的 library 请求应 400 且不起沙箱：{response.status} {payload}")
+        finally:
+            conn.close()
+        status, headers, frame_raw = _raw_get(base, "/api/tools/kf_bridge/ui/frame")
+        csp = headers.get("content-security-policy", "")
+        if status != 200 or b"library" not in frame_raw or b"host_only" not in frame_raw \
+                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp:
+            fail(f"面板 iframe 的 library 桥或 CSP 不对：{status} {csp}")
+        session_id = _fresh_session(base)
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {}, "count": 1, "privacy": "chat"})
+        if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+            fail(f"local_resource 出图没完成：{status} {[e.get('type') for e in events]}")
+        stored = json.loads(request("GET", base + f"/api/sessions/{session_id}")[1])
+        user_text = next(item.get("text") for item in stored["messages"] if item.get("role") == "user")
+        visible = json.dumps(stored, ensure_ascii=False)
+        if user_text != "关键帧夹具出图（1 张，本机 ComfyUI）" \
+                or _LIBRARY_PROMPT in visible or "不该进聊天" in visible or _LIBRARY_DROPPED in visible:
+            fail(f"local_resource 的聊天文案不对，或提示词进了会话：{user_text}")
+        submitted = json.dumps(box.prompts[-1], ensure_ascii=False)
+        if _LIBRARY_PROMPT not in submitted or _LIBRARY_DROPPED in submitted:
+            fail("提示词没有只作为内部 generate() 参数")
+        flow = json.loads(request("GET", base + f"/api/dataflow?session_id={session_id}")[1])
+        if flow.get("summary", {}).get("handles"):
+            fail(f"local_resource 不该 add_content：{flow.get('summary')}")
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {}, "count": 2, "backend": "local"})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or events or len(box.prompts) != prompts:
+            fail(f"count 不是 1 应直接 400：{status} {raw[:200]} {len(events)}")
+        status, raw, events = _tool_form(
+            base, session_id, "kf_bridge", {"fields": {}, "count": 1, "backend": "remote", "privacy": "chat"},
+        )
+        if status != 400 or json.loads(raw).get("code") != "local_prompt_remote_refused" or events or len(box.prompts) != prompts:
+            fail(f"remote 应在 start_form_tool 直接拒绝：{status} {raw[:200]}")
+        status, raw, events = _tool_form(
+            base, session_id, "kf_bridge", {"fields": {"trick": "plain"}, "count": 2, "privacy": "local"},
+        )
+        if status != 200 or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 2:
+            fail(f"非 local_resource 仍应能出多张：{status} {[e.get('type') for e in events]} {len(box.prompts) - prompts}")
+        plain_visible = request("GET", base + f"/api/sessions/{session_id}")[1]
+        if "本地提示词" not in plain_visible:
+            fail("普通表单的本地提示词文案被改掉了")
+        plain_flow = json.loads(request("GET", base + f"/api/dataflow?session_id={session_id}")[1])
+        if not plain_flow.get("summary", {}).get("handles"):
+            fail("普通 privacy=local 仍应登记句柄")
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("library bridge ok")
+
+
+def _tool_ui_cases(base: str, case: str | None = None, box=None) -> None:
     cases = {
         "path_escape": lambda: _panel_path_escape(base),
         "undeclared": lambda: _panel_undeclared(base),
         "static_clean": lambda: _panel_static_clean(base),
         "installed_permission": lambda: _panel_installed(base),
         "panel_catalog": lambda: _panel_catalog(base),
+        "library_bridge": lambda: _library_bridge(base, box),
     }
     if case is not None:
         cases[case]()

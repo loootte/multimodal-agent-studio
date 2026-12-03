@@ -67,6 +67,17 @@ _STATIC = {
     "app.css": "text/css; charset=utf-8",
 }
 _MAX_BODY = 1_000_000
+# 面板 library：请求 256 KiB；不带 data_url 的响应 1 MiB；带了一张预览时 HTTP 体硬上限 12 MiB。
+_LIBRARY_BODY_MAX = 256 * 1024
+_LIBRARY_RESPONSE_MAX = 1024 * 1024
+_LIBRARY_DATA_URL_MAX = 12 * 1024 * 1024
+# 面板可以调用的 op。commit_version 只能由宿主以后自己调沙箱；assets 以后由宿主直接回答，本路由不实现。
+_PANEL_LIBRARY_OPS = frozenset({
+    "list_scenes", "read_scene", "read_keyframe", "read_version",
+    "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes",
+    "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes",
+    "set_active", "save_version",
+})
 
 
 def _static_build() -> str:
@@ -940,6 +951,9 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
             if len(parts) > 1 and parts[1] == "ui":  # 工具自带的网页面板（ui.panel）
                 _tool_panel_route(handler, method, name, parts[2:])
                 return
+            if len(parts) > 1 and parts[1] == "library" and parts[2:] == []:
+                _tool_library_route(handler, app, method, name)
+                return
             if name not in tool_config.declarations():  # 工具名或后端名
                 _send_json(handler, 404, {"code": "not_found", "message": "没有这个工具。"})
                 return
@@ -1157,6 +1171,103 @@ def _tool_panel_route(handler: BaseHTTPRequestHandler, method: str, name: str, r
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.end_headers()
     handler.wfile.write(raw)
+
+
+def _library_pack(name: str):
+    """已安装的 module 工具，且生效权限里同时有 ui 和 write_files，沙箱也允许 library。
+    不 import tool.py。内置工具不走这条路由。"""
+    pack = module_tools.get(name)
+    if pack is None or pack.builtin:
+        return None
+    if "ui" not in pack.effective() or "write_files" not in pack.effective():
+        return None
+    from services.tools import sandbox
+
+    if "library" not in sandbox.FUNCTIONS:
+        return None
+    return pack
+
+
+def _content_length(handler: BaseHTTPRequestHandler) -> int:
+    try:
+        return int(handler.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _library_http_result(result: dict) -> tuple[int, dict]:
+    """沙箱结果变成 HTTP。没有 library() 时当作路由不存在。不把工具名和正文写进日志。"""
+    if not isinstance(result, dict):
+        return 400, {"code": "tool_error", "message": "工具没有返回对象。"}
+    error = result.get("error") if result.get("ok") is False and isinstance(result.get("error"), dict) else None
+    if error is None and isinstance(result.get("error"), dict) and result.get("ok") is not True:
+        error = result.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        code = str(error.get("code") or "tool_error")
+        message = str(error.get("message") or "工具运行出错。")
+        if code == "tool_error" and "没有 library()" in message:
+            return 404, {"code": "not_found", "message": "没有这个接口。"}
+        status = 403 if code == "permission_denied" else 400
+        return status, {"code": code, "message": message[:500]}
+    raw = json.dumps(result, ensure_ascii=False).encode("utf-8")
+    has_data = isinstance(result.get("data_url"), str) and bool(result.get("data_url"))
+    limit = _LIBRARY_DATA_URL_MAX if has_data else _LIBRARY_RESPONSE_MAX
+    if len(raw) > limit:
+        return 400, {"code": "response_too_large", "message": "结果太大。"}
+    return 200, result
+
+
+def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name: str) -> None:
+    """POST /api/tools/<name>/library。写在 _dispatch 里，桌面令牌仍只在进路由前检查一次。
+    自己记 web.request，只带 op，不带 body。宿主不 import 已安装的 tool.py。"""
+    pack = _library_pack(name)
+    if pack is None:
+        _send_json(handler, 404, {"code": "not_found", "message": "没有这个接口。"})
+        return
+    if method != "POST":
+        _send_json(handler, 405, {"code": "method_not_allowed", "message": "只能 POST。"})
+        return
+    length = _content_length(handler)
+    if length < 0 or length > _LIBRARY_BODY_MAX:
+        raise chat_run.RequestError(400, "payload_too_large", "library 请求太大。")
+    body = _read_json(handler, max_body=_LIBRARY_BODY_MAX)
+    op = body.get("op")
+    op_field = op if isinstance(op, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", op) else ""
+    telemetry.record(
+        "web.request", trace_id="lib_" + uuid.uuid4().hex, method="POST",
+        path=f"/api/tools/{name}/library", op=op_field,
+    )
+    if op == "commit_version":
+        _send_json(handler, 400, {"code": "host_only", "message": "这个操作只能由宿主调用。"})
+        return
+    if not isinstance(op, str) or op not in _PANEL_LIBRARY_OPS:
+        _send_json(handler, 400, {"code": "invalid_parameter", "message": "不认识的操作。"})
+        return
+    raw_body = body.get("body", {})
+    if not isinstance(raw_body, dict):
+        _send_json(handler, 400, {"code": "invalid_parameter", "message": "body 要是对象。"})
+        return
+    if "revision" in body:
+        revision = body.get("revision")
+    elif "revision" in raw_body:
+        revision = raw_body.get("revision")
+    else:
+        revision = None
+    from services.tools import packs as tool_packs
+    from services.tools import sandbox
+
+    problem = tool_packs.gate(pack)
+    if problem:
+        error = problem.get("error") if isinstance(problem.get("error"), dict) else {}
+        _send_json(handler, 403, {
+            "code": str(error.get("code") or "permission_denied"),
+            "message": str(error.get("message") or "工具不可用。"),
+        })
+        return
+    ctx = module_tools._ctx(pack, chat_run._tool_config(app, name))
+    result = sandbox.run(pack, {"op": op, "body": raw_body, "revision": revision}, ctx, pack.effective(), function="library")
+    status, view = _library_http_result(result)
+    _send_json(handler, status, view)
 
 
 def _form_tool_route(handler: BaseHTTPRequestHandler, app, method: str, name: str, action: str) -> None:

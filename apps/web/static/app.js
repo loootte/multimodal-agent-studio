@@ -9,6 +9,26 @@ const state = {
   pending: [],
 };
 
+// run.failed 带了 reason 时，内联出图抛给面板的是这里的中文；没有 reason 仍用 event.message。
+const RUN_FAILED_REASON = {
+  comfy_unreachable: "连不上本机 ComfyUI。",
+  workflow_missing: "找不到文生图工作流，请检查 ComfyUI 工具配置。",
+  missing_nodes: "工作流里的节点在本机 ComfyUI 上没有。",
+  comfy_rejected: "本机 ComfyUI 拒绝了这次生成。",
+  comfy_timeout: "等待本机 ComfyUI 超时。",
+  cancelled: "已取消。",
+  template_rejected: "工作流模板和字段对不上。",
+  model_not_listed: "模型不在本机列表里。",
+  lora_not_listed: "LoRA 不在本机列表里。",
+  model_slot_mismatch: "模型槽和当前工作流对不上。",
+  lora_slot_missing: "当前工作流没有 LoRA 槽。",
+  blob_copy_failed: "图片没有写入本机库。",
+  seed_out_of_range: "种子超出范围。",
+  hash_mismatch: "图片校验失败。",
+  immutable_mismatch: "这一版的提示词或参数已经对不上，请重新生成。",
+  image_too_large: "图片太大。",
+};
+
 const MODALITY_LABELS = {
   text: "文字",
   image: "图片",
@@ -204,7 +224,10 @@ async function runFormTool(tool, body, label) {
   const emit = (event) => {
     onEvent(event);
     if (!event || typeof event !== "object") return;
-    if (event.type === "run.failed") failure = String(event.message || "出图失败。");
+    if (event.type === "run.failed") {
+      const reason = event.reason && RUN_FAILED_REASON[event.reason];
+      failure = reason ? String(reason) : String(event.message || "出图失败。");
+    }
     if (!inline || event.type !== "artifact") return;
     const id = typeof event.artifact_id === "string" ? event.artifact_id : "";
     const url = sessionArtifactUrl(event.url);

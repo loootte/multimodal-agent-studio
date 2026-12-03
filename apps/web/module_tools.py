@@ -257,7 +257,9 @@ def _values(values) -> dict:
 
 
 def compose(pack, values, cfg: dict | None = None, *, phase: str = "run") -> dict:
-    """preview / run：宿主先查输入，再调工具代码，再查输出。返回 {prompt, summary, fields, used_defaults, rating}。"""
+    """preview / run：宿主先查输入，再调工具代码，再查输出。返回 {prompt, summary, fields, used_defaults, rating}。
+    run() 带了 local_resource: true 时，这个布尔值总是附上，不看 ui.panel.comfy_image。
+    generation 本步不校验、不附上。其它未知键照旧丢掉。"""
     cfg = config(pack) if cfg is None else cfg
     values = _values(values)
     try:
@@ -274,10 +276,13 @@ def compose(pack, values, cfg: dict | None = None, *, phase: str = "run") -> dic
     result = content_guard.check_output(pack.manifest, result)
     used = result.get("used_defaults")
     fields = result.get("fields")
-    return {"prompt": result["prompt"], "summary": str(result.get("summary") or "")[:2000],
-            "fields": fields if isinstance(fields, dict) else {},
-            "used_defaults": [str(x) for x in used] if isinstance(used, list) else [],
-            "rating": result["rating"]}
+    out = {"prompt": result["prompt"], "summary": str(result.get("summary") or "")[:2000],
+           "fields": fields if isinstance(fields, dict) else {},
+           "used_defaults": [str(x) for x in used] if isinstance(used, list) else [],
+           "rating": result["rating"]}
+    if result.get("local_resource") is True:
+        out["local_resource"] = True
+    return out
 
 
 def check_config(name: str, merged: dict) -> dict | None:

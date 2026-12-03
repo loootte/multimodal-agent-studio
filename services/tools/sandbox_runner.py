@@ -3,6 +3,7 @@
 协议（一行一个 JSON，UTF-8）：
 - 父进程 → 子进程第一行：{"module", "pack_dir", "arguments", "config", "permissions", "write_roots", "deny_roots", "scratch", "function"}。
   function 默认 call(arguments, config)；#86 表单工具（entry.kind=module）是 catalog(ctx) / preview(fields, ctx) / run(args, ctx)。
+  library(payload, ctx) 也是这两个参数（payload 含 op、body、revision），不要改成三个参数。mcp 不走这一支。
   config 里的密钥是父进程显式注入的；子进程的环境变量只有白名单，拿不到用户 shell 里的密钥。
 - 子进程 → 父进程：
   {"t": "egress", "host": ..., "port": ...}   要出网（或查域名）之前问一次，父进程回 {"allow": bool}；
@@ -173,7 +174,9 @@ def main() -> None:
     try:
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
-        call = getattr(module, function, None) if function in ("call", "catalog", "preview", "run") else None
+        # mcp 不在这个元组里。名字在父进程 FUNCTIONS 里、却不在这里时，回 NoCall。
+        module_calls = ("call", "catalog", "preview", "run", "library")
+        call = getattr(module, function, None) if function in module_calls else None
         if not callable(call):
             _send({"t": "error", "error": "NoCall", "violations": violations})
             return

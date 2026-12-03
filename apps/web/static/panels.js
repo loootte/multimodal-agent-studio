@@ -10,6 +10,7 @@
 //                         inline:true 时不关面板，返回 {images:[{data_url}]}；否则关掉面板，返回是否已提交。
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
+//   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。op 白名单不含 commit_version。
 //   api.close()           关掉面板
 //   api.handle.is(value)  value 是不是本地内容句柄（面板只会见到句柄，拿不到本地内容本身）
 //   api.draft             只给内置、声明了 ui.panel.local_draft、并且是从对话里（tool.panel 事件）打开的面板：
@@ -31,7 +32,9 @@
   const FIELD = /^[a-z][a-z0-9_]{0,47}$/;
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
-  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close"]);
+  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
+  // 面板 op。不含 commit_version（宿主专用），也不含以后才由宿主实现的 assets。
+  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes", "set_active", "save_version"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");
@@ -188,6 +191,21 @@
         const result = await window.MASHost.runFormTool(tool.name, payload, label);
         if (!inline) return Boolean(result);
         return result && Array.isArray(result.images) ? { images: result.images } : { images: [] };
+      },
+      library(op, body) {
+        const name = typeof op === "string" ? op : "";
+        if (name === "commit_version") {
+          const error = new Error("这个操作只能由宿主调用。");
+          error.code = "host_only";
+          throw error;
+        }
+        if (!LIBRARY_OPS.has(name)) {
+          const error = new Error("不认识的操作。");
+          error.code = "invalid_parameter";
+          throw error;
+        }
+        const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        return call("POST", `${base}/library`, { op: name, body: payload });
       },
       confirm: (text) => window.confirm(String(text || "").slice(0, 1000)),
       notify: (text) => say(text),

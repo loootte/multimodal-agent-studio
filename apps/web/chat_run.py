@@ -51,7 +51,38 @@ from services.runtime.budget import Budget
 from services.runtime.loop import run as runtime_run
 from services.runtime.skills import catalog_suffix
 from services.runtime import agents
-from services.runtime import disclose as disclose_mod
+try:
+    from services.runtime import disclose as disclose_mod
+except ImportError:
+    class _DiscloseMissing:
+        """基线树引用了尚未入库的 disclose。没有该模块时不打开本地正文，完成消息按原文返回。"""
+
+        ACK_FULL = "disclose_full"
+        TOOL = "disclose_local_text"
+        MODES = ("redacted", "full")
+        PURPOSES = ("answer",)
+
+        @staticmethod
+        def reverse(text, _alias):
+            return text or ""
+
+        @staticmethod
+        def apply(_text, _mode):
+            return "", {}
+
+        @staticmethod
+        def allowed_texts(_result):
+            return []
+
+        @staticmethod
+        def public_result(**_kwargs):
+            return {
+                "ok": False,
+                "tool": "disclose_local_text",
+                "error": {"code": "tool_error", "message": "这个功能还不可用。"},
+            }
+
+    disclose_mod = _DiscloseMissing()
 from services.runtime import injection
 from store import StoreError, new_id
 
@@ -530,11 +561,13 @@ def submit_confirm(app, run_id: str, allowed, acknowledge=None) -> dict:
 
 
 def _run_bodies(app, session_id, run):
-    """对话通道用的本地正文索引：每次检查时减去本轮已确认披露的文本。"""
-    return egress.LiveBodies(lambda: egress.exempt_bodies(
-        schedule_api.egress_bodies(app, session_id),
-        getattr(run, "_disclosed_texts", None),
-    ))
+    """对话通道用的本地正文索引。disclose 模块不在这棵树里时，和原来的出口检查一样。"""
+    bodies = schedule_api.egress_bodies(app, session_id)
+    exempt = getattr(egress, "exempt_bodies", None)
+    live = getattr(egress, "LiveBodies", None)
+    if exempt is None or live is None:
+        return bodies
+    return live(lambda: exempt(bodies, getattr(run, "_disclosed_texts", None)))
 
 
 def add_attachment(app, session_id: str, encoded, media_type, name="") -> dict:
@@ -1600,6 +1633,27 @@ def _complete(app, session_id, message_id, run, text: str) -> None:
     })
 
 
+# local_resource 出图失败时 run.failed 可以带的 reason。聊天记录里的 message 仍用原来的 message，不改。
+_RUN_REASONS = frozenset({
+    "comfy_unreachable", "workflow_missing", "missing_nodes", "comfy_rejected", "comfy_timeout",
+    "cancelled", "template_rejected", "model_not_listed", "lora_not_listed", "model_slot_mismatch",
+    "lora_slot_missing", "blob_copy_failed", "seed_out_of_range", "hash_mismatch",
+    "immutable_mismatch", "image_too_large",
+})
+
+
+def _run_reason(plan, error: dict | None, *, cancelled: bool = False) -> str | None:
+    """只有 local_resource 这条路径给 run.failed 加 reason。角色面板的事件形状保持原样。"""
+    if not isinstance(plan, dict) or plan.get("local_resource") is not True:
+        return None
+    if cancelled:
+        return "cancelled"
+    reason = error.get("reason") if isinstance(error, dict) else None
+    if isinstance(reason, str) and reason in _RUN_REASONS:
+        return reason
+    return None
+
+
 def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, text: str) -> None:
     state = "cancelled" if error.code == "cancelled" else "failed"
     _push_image_config(app, session_id, message_id, run)
@@ -1612,7 +1666,7 @@ def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, 
         error={"code": error.code, "message": error.message, "retryable": retryable},
     )
     app.sessions.refresh_memory(session_id)
-    run.push({
+    event = {
         "type": EVENT_RUN_FAILED,
         "code": error.code,
         "message": error.message,
@@ -1620,7 +1674,11 @@ def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, 
         "text": text,
         "message_id": message_id,
         "run_id": run.run_id,
-    })
+    }
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and reason:
+        event["reason"] = reason
+    run.push(event)
 
 
 def _finish_image(app, session_id: str, message_id: str, run: Run, text: str, tool_call: dict) -> str:
@@ -1897,6 +1955,10 @@ def _execute_module_tool(app, session_id, run, name, arguments) -> dict:
         composed = module_tools.compose(pack, args, _tool_config(app, name))
     except content_guard.GuardError as exc:
         return {"ok": False, "tool": name, "executed": False, "error": exc.public()}
+    if composed.get("local_resource") is True:
+        # 库里的提示词不回给模型：不带 prompt，不 _stage，不 add_content。与 comfy_image 无关。
+        return {"ok": False, "tool": name, "executed": False,
+                "error": {"code": "panel_only", "message": "这个工具只在侧栏面板里生成，不会返回已保存的提示词。"}}
     rating = composed["rating"]
     handle = _stage(run, composed["prompt"], source, rating if rated else None)
     print(f"module tool {name} {run.run_id} {handle} {source} {len(composed['prompt'])} {rating}", file=sys.stderr)
@@ -2050,13 +2112,25 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
         composed = module_tools.compose(pack, body.get("fields") or {}, _tool_config(app, name))
     except content_guard.GuardError as exc:
         raise RequestError(400, exc.code, exc.message) from exc
+    # local_resource：缺省仍按上面解析。remote 直接拒绝，不进可以改成 confirm 的第三方路径；
+    # count 不是 1 也不收成一张。privacy 即使传来 chat 也改成 local，不因此 400。
+    local_resource = composed.get("local_resource") is True
+    if local_resource:
+        if backend == "remote":
+            raise RequestError(400, "local_prompt_remote_refused", "这次出图只能用本机 ComfyUI，不能发给第三方。")
+        if count != 1:
+            raise RequestError(400, "invalid_parameter", "这次只能出 1 张。")
+        privacy = "local"
+        backend = "local"
     character = _form_character(name, body, seed, count)
     if character is not None and seed is None:
         seed = character["seed"]
     title = module_tools.describe(pack)["title"]
     where = "本机 ComfyUI" if backend == "local" else "第三方出图"
     mode = f"{info['label']}，" if rated else ""
-    if privacy == "local" or rated:
+    if local_resource:
+        text = f"{title}出图（1 张，本机 ComfyUI）"
+    elif privacy == "local" or rated:
         text = f"{title}出图（{mode}{'本地提示词，' if privacy == 'local' else ''}{count} 张，{where}）"
     else:
         text = f"{title}出图（{count} 张，{where}）：{composed['summary']}"
@@ -2078,6 +2152,11 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
     plan = {"prompt": composed["prompt"], "privacy": privacy, "backend": backend, "count": count,
             "aspect": aspect, "seed": seed, "explicit_backend": "backend" in body,
             "rating": content_guard.RATING_ADULT if rated else None, "character": character}
+    if local_resource:
+        plan["local_resource"] = True
+        plan["privacy"] = "local"
+        plan["backend"] = "local"
+        plan["count"] = 1
     threading.Thread(target=_character_run, args=(app, session_id, run.message_id, run, plan), daemon=True).start()
     return run
 
@@ -2187,7 +2266,12 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
     egress.attach(run.run_id, session_id=session_id, listener=_egress_listener(app, session_id, message_id, run),
                   local_bodies=lambda: app.sessions.local_bodies(session_id))
     try:
-        if plan.get("handle"):
+        local_resource = plan.get("local_resource") is True
+        if local_resource:
+            # 提示词只作为 generate() 的内部参数。不 add_content，不 _bind_image，因此没有 image_prompt 句柄。
+            # 本 PR 还不把 generation 放进 arguments。
+            handle, source = "", "local"
+        elif plan.get("handle"):
             handle, source = plan["handle"], "local"  # #101：面板里编辑过的本地草稿，句柄不变
         elif plan["privacy"] == "local":
             record = app.sessions.add_content(session_id, plan["prompt"], "image_prompt")
@@ -2200,16 +2284,21 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         for index in range(plan["count"]):
             if run.cancel.is_set():
                 break
-            arguments = {"content_handle": handle, "aspect_ratio": plan["aspect"]}
+            arguments = {"aspect_ratio": plan["aspect"]}
             planned = None
             if plan["seed"] is not None:
                 planned = plan["seed"] + index
                 arguments["seed"] = planned
-            tool_call = {"name": "generate_image", "arguments": arguments}
-            if source == "local":
-                bound = _bind_image(app, session_id, "", tool_call, False, run)
+            if local_resource:
+                arguments["prompt"] = plan["prompt"]
+                bound = {"type": "tool_call", "name": "generate_image", "arguments": arguments}
             else:
-                bound = _bind_submitted(plan["prompt"], tool_call)
+                arguments["content_handle"] = handle
+                tool_call = {"name": "generate_image", "arguments": arguments}
+                if source == "local":
+                    bound = _bind_image(app, session_id, "", tool_call, False, run)
+                else:
+                    bound = _bind_submitted(plan["prompt"], tool_call)
             image_meta = _character_image_meta(template, index, planned, getattr(run, "_last_image_seed", None))
             last = _generate_bound(app, session_id, message_id, run, handle, bound, source,
                                    plan["backend"], plan["explicit_backend"], rating=plan.get("rating"),
@@ -2218,7 +2307,8 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
                 break
         done = int(getattr(run, "_images_done", 0) or 0)
         if run.cancel.is_set():
-            _fail(app, session_id, message_id, run, GatewayError("cancelled", HUMAN["cancelled"]),
+            _fail(app, session_id, message_id, run,
+                  GatewayError("cancelled", HUMAN["cancelled"], reason=_run_reason(plan, None, cancelled=True)),
                   app.sessions.message_text(session_id, message_id))
             status = "cancelled"
         elif done >= plan["count"]:
@@ -2231,7 +2321,8 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
                 message += " 建议：" + str(error["hint"])
             if done:
                 message = f"已生成 {done}/{plan['count']} 张，后面的失败了：" + message
-            _fail(app, session_id, message_id, run, GatewayError(str(error.get("code") or "comfyui_error"), message),
+            _fail(app, session_id, message_id, run,
+                  GatewayError(str(error.get("code") or "comfyui_error"), message, reason=_run_reason(plan, error)),
                   app.sessions.message_text(session_id, message_id))
     except Exception as exc:
         _fail(app, session_id, message_id, run, GatewayError("provider_error", HUMAN["provider_error"]),
