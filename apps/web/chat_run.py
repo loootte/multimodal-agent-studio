@@ -2434,7 +2434,47 @@ def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -
                 body["resolved_seed"] = resolved
     if body["status"] != "generated" and body["reason"] not in _RUN_REASONS:
         body["reason"] = "template_rejected"
-    _library_call(pack, app, "commit_version", body)
+    _commit_library(pack, app, body)
+
+
+def _library_error_code(result) -> str:
+    """从沙箱结果里取出错误码。
+
+    职责：成功结果和没有 error 对象时返回空串。
+    参数：``result`` 是 ``library()`` 的返回值。
+    返回值：错误码，或空串。
+    副作用：无。
+    """
+    if not isinstance(result, dict):
+        return ""
+    error = result.get("error")
+    if not isinstance(error, dict):
+        return ""
+    code = error.get("code")
+    return code if isinstance(code, str) else ""
+
+
+def _commit_library(pack, app, body: dict) -> None:
+    """把版本结果交给沙箱。
+
+    职责：``image.thumb`` 能写上就写上。旧库的 ``IMAGE_KEYS`` 不认识 ``thumb`` 时会
+    ``invalid_parameter`` 且不改库；这时去掉小图再提交一次，全图生成不因此失败。
+    参数：``pack`` 是工具；``app`` 是宿主；``body`` 是 ``commit_version`` 的请求。
+    返回值：无。
+    副作用：调用沙箱 ``commit_version``。第一次被拒时，小图文件留在 ``blobs/``，
+    不删除，避免误删别的版本已经引用的同一个 sha。
+    """
+    result = _library_call(pack, app, "commit_version", body)
+    image = body.get("image")
+    if not isinstance(image, dict) or "thumb" not in image:
+        return
+    if _library_error_code(result) != "invalid_parameter":
+        return
+    slim = dict(image)
+    slim.pop("thumb", None)
+    retried = dict(body)
+    retried["image"] = slim
+    _library_call(pack, app, "commit_version", retried)
 
 
 def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
@@ -2503,7 +2543,7 @@ def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
     latent = generation.get("latent") if isinstance(generation.get("latent"), dict) else {}
     width = latent.get("width") if isinstance(latent.get("width"), int) else raw.get("width")
     height = latent.get("height") if isinstance(latent.get("height"), int) else raw.get("height")
-    return {
+    record = {
         "blob": f"blobs/{sha}.png",
         "sha256": sha,
         "width": int(width or 0),
@@ -2512,6 +2552,109 @@ def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
         "session_id": session_id,
         "prompt_id": None,
     }
+    # 小图写失败只省略 thumb。全图记录照旧，生成不因此失败。
+    thumb = _try_keyframe_thumb(blob_dir, dest)
+    if thumb is not None:
+        record["thumb"] = thumb
+    return record
+
+
+def _file_sha256(path: str) -> str | None:
+    """按块计算文件的 sha256。
+
+    职责：核对刚写好的 blob。
+    参数：``path`` 是本地文件。
+    返回值：64 位小写十六进制。读失败为 None。
+    副作用：只读该文件。
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _write_blob_bytes(blob_dir: str, payload: bytes) -> str | None:
+    """把一段字节写成 ``blobs/<sha256>.png``。
+
+    职责：和全图同一套内容寻址。临时文件 ``fsync`` 后再 ``os.replace``。
+    同名文件已在且哈希一致则复用，不覆盖别的内容。
+    参数：``blob_dir`` 是工具数据目录里的 ``blobs``；``payload`` 是要写入的字节。
+    返回值：sha256。失败为 None。
+    副作用：可能新建一个 blob 文件。哈希不一致时只删除这次新建的文件。
+    """
+    import hashlib
+    import tempfile
+
+    sha = hashlib.sha256(payload).hexdigest()
+    dest = os.path.join(blob_dir, sha + ".png")
+    if os.path.isfile(dest):
+        return sha if _file_sha256(dest) == sha else None
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="blob-", suffix=".part", dir=blob_dir)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+        tmp = ""
+    except OSError:
+        return None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if _file_sha256(dest) != sha:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return None
+    return sha
+
+
+def _try_keyframe_thumb(blob_dir: str, full_path: str) -> dict | None:
+    """在全图旁边再存一份小 PNG。
+
+    职责：记录 ``{blob, sha256, width, height}``。``blob`` 仍是 ``blobs/<sha256>.png``。
+    全图已经不超过最长边和字节上限时，小图和全图是同一个 sha。
+    参数：``blob_dir`` 是 ``blobs`` 目录；``full_path`` 是刚写好的全图。
+    返回值：小图记录。解码或写盘失败为 None。
+    副作用：可能新建一个 blob。不抛异常，不把像素写到标准输出。
+    """
+    import png_thumb
+
+    try:
+        with open(full_path, "rb") as handle:
+            raw = handle.read()
+        made = png_thumb.thumbnail_png(raw)
+        if made is None:
+            return None
+        data, width, height = made
+        if not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
+            return None
+        sha = _write_blob_bytes(blob_dir, data)
+        if not isinstance(sha, str) or len(sha) != 64:
+            return None
+        return {
+            "blob": f"blobs/{sha}.png",
+            "sha256": sha,
+            "width": width,
+            "height": height,
+        }
+    except Exception:
+        return None
 
 
 def _character_run(app, session_id, message_id, run, plan) -> None:

@@ -5,7 +5,7 @@
   const host = window.parent;
   const HANDLE = /^(c|a|art)_[0-9a-f]{32}$/;
   // 与宿主 panels.js / 路由同一份面板 op。commit_version 不在里面。
-  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "reorder_keyframes", "set_active", "save_version", "assets"]);
+  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version", "assets"]);
   const pending = new Map();
   let seq = 0;
   let info = null;
