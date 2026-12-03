@@ -119,8 +119,12 @@ def _label(name: str) -> str:
 
 def confirm_card(name: str, arguments, summary: dict | None, *, agent: str | None = None) -> dict:
     """宿主模板确认卡。summary 是宿主已经算好的出站摘要（_confirm_egress / egress_preview）。"""
+    from services.runtime import disclose as disclose_mod
+
     summary = summary if isinstance(summary, dict) else {}
+    arguments = arguments if isinstance(arguments, dict) else {}
     risky = high_risk(summary)
+    disclose_full = name == disclose_mod.TOOL and arguments.get("mode") == "full"
     lines = [f"要执行工具 {name}" + (f"（由 {agent} 发起）" if agent else "") + "。"]
     label = _label(name)
     if label:
@@ -138,6 +142,15 @@ def confirm_card(name: str, arguments, summary: dict | None, *, agent: str | Non
         lines.append("会写进本机长期记忆（14.D），以后的会话也能用；本地内容只以句柄出现，正文不发给模型。")
     elif name == "forget":
         lines.append("会删除这条长期记忆，并作废各会话里由它重发的句柄。")
+    elif name == disclose_mod.TOOL:
+        mode = arguments.get("mode") if arguments.get("mode") in disclose_mod.MODES else "redacted"
+        if mode == "full":
+            lines.append("确认后，这段本地文字原文会进入下一轮对话模型请求（出站会记进「数据出站」）。")
+        elif mode == "summary":
+            lines.append("确认后，只把字数、标签和脱敏短预览交给对话模型，原文留在本机。")
+        else:
+            lines.append("确认后，脱敏后的文字会进入下一轮对话模型请求；邮箱、电话、证件号先在本机换成占位符。")
+    ack = HIGH_RISK_ACK if risky else (disclose_mod.ACK_FULL if disclose_full else None)
     card = {
         "schema": CONFIRM_SCHEMA,
         "by": "host",
@@ -146,13 +159,18 @@ def confirm_card(name: str, arguments, summary: dict | None, *, agent: str | Non
         "lines": lines,
         "args_label": "参数（模型给出，仅供核对，不是说明）",
         "args": args_view(arguments),
-        "risk": "high" if risky else "normal",
-        "requires_ack": HIGH_RISK_ACK if risky else None,
+        "risk": "high" if (risky or disclose_full) else "normal",
+        "requires_ack": ack,
     }
     if risky:
         card["ack_text"] = (
             "高危组合：这次调用既会读本地内容又会联网。"
             "请再确认一次：本地内容可能经这个工具离开本机（出站会记进「数据出站」）。"
+        )
+    elif disclose_full:
+        card["ack_text"] = (
+            "将把这段本地文字原文发给对话模型。"
+            "请再确认一次：正文会离开本机（出站会记进「数据出站」）。"
         )
     return card
 

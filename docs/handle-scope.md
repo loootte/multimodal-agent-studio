@@ -58,7 +58,7 @@
 - `add_content` / `put_content` / `add_file`：新记录签发作用域。同一正文（或同一文件字节）再次收下时，句柄还有效就复用；
   已过期、撤销或用过，就**换一枚新句柄**（旧串作废，不复活）。
 - 用户这一句本来就要出图（例如「定时出图」收下的 `keep` 文字），宿主用 `allow_tool(…, "generate_image")` 放开；
-  只能放开 `_GRANTABLE` 里登记的工具，模型没有这个入口。
+  打开文字盲盒时同样用 `allow_tool(…, "disclose_local_text")`。只能放开 `_GRANTABLE` 里登记的工具（`generate_image`、`disclose_local_text`），模型没有这个入口。
 - 资源面板：`POST /api/resources/revoke {id}`（只限本机）撤销；清单项带 `state`、`expires_at`；
   过期或撤销的内容点「用在当前对话」会拿到新句柄。
 - 旧句柄（12.B 之前、没有 `expires_at`）：第一次被消费或再次收下时读时升级，句柄串不变，从那一刻起算 TTL（双读一期）。

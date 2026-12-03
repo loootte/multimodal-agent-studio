@@ -5,9 +5,10 @@
 //   api.tool              工具简介（name、title、rating、label、min_age、local_only、run_label），只读
 //   api.catalog()         → 表单目录（工具 catalog() 的结果，宿主守卫过）
 //   api.preview(fields)   → {prompt, summary, ...}（宿主守卫过）
-//   api.run({fields, count, aspect_ratio, backend, privacy, seed?, character?, inline?})
+//   api.run({fields, count, aspect_ratio, backend, privacy, seed?, character?, edit?, inline?})
 //                         在当前会话里出图；宿主补上分级确认、强制只能本机。
-//                         inline:true 时不关面板，返回 {images:[{data_url}]}；否则关掉面板，返回是否已提交。
+//                         inline:true 时不关面板，返回 {images:[{data_url, artifact_id?}]}；否则关掉面板，返回是否已提交。
+//                         edit 是 {action, artifact_id, region?}，原样交给这一次出图，页面不解释具体工具。
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
 //   api.close()           关掉面板
@@ -75,6 +76,25 @@
   function say(text) {
     hostNote.textContent = text ? String(text).slice(0, 500) : "";
     hostNote.hidden = !text;
+  }
+
+  function editPayload(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    if (value.action !== "redraw_region" && value.action !== "pose") return null;
+    const artifact = typeof value.artifact_id === "string" ? value.artifact_id : "";
+    if (!/^art_[0-9a-f]{32}$/.test(artifact)) return null;
+    const out = { action: value.action, artifact_id: artifact };
+    if (value.action !== "redraw_region") return out;
+    const region = value.region;
+    if (!region || typeof region !== "object" || Array.isArray(region)) return null;
+    const box = {};
+    for (const key of ["x", "y", "w", "h"]) {
+      const number = Number(region[key]);
+      if (!Number.isFinite(number)) return null;
+      box[key] = number;
+    }
+    out.region = box;
+    return out;
   }
 
   function characterPayload(value) {
@@ -175,13 +195,21 @@
           const character = characterPayload(r.character);
           if (character) payload.character = character;
         }
+        if (r.edit !== undefined) {
+          const edit = editPayload(r.edit);
+          if (!edit) throw new Error("这块改不了。");
+          payload.edit = edit;
+          payload.count = 1;
+        }
         if (inline) payload.inline = true;
         if (rated) payload.confirmed = session.confirmed === true; // 只认宿主自己弹的确认
         const where = backend === "local" ? "本机 ComfyUI" : "第三方出图";
         const mode = rated ? `${tool.label}，` : "";
-        const label = payload.privacy === "local"
-          ? `${tool.title}出图（${mode}本地提示词，${n} 张，${where}）`
-          : `${tool.title}出图（${mode}${n} 张，${where}）`;
+        const label = payload.edit
+          ? `${tool.title}${payload.edit.action === "redraw_region" ? "重画选区" : "按上一张改姿势"}（${mode}${where}）`
+          : payload.privacy === "local"
+            ? `${tool.title}出图（${mode}本地提示词，${n} 张，${where}）`
+            : `${tool.title}出图（${mode}${n} 张，${where}）`;
         if (!window.MASHost || typeof window.MASHost.runFormTool !== "function") throw new Error("页面还没准备好。");
         if (window.MASHost.busy && window.MASHost.busy()) throw new Error("这一轮还没结束，等它结束再出图。");
         if (!inline) dialog.close();

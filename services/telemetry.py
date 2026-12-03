@@ -23,6 +23,7 @@ FAILURE_CLASSES = {
     "unauthorized": "auth",
     "invalid_key": "auth",
     "rejected": "policy",
+    "user_declined": "policy",
     "busy": "policy",
     "unsupported_modality": "validation",
     "payload_too_large": "validation",

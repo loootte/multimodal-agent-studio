@@ -126,6 +126,7 @@ HANDLE_SCHEMA = "mas.handle/1"
 HANDLE_ERRORS = ("handle_not_found", "handle_expired", "handle_forbidden")
 HANDLE_STATES = ("active", "expired", "revoked", "used")
 # 每种用途默认允许哪些工具消费正文。keep 只存不用：模型拿它出图会得到 handle_forbidden。
+# disclose_local_text 不在默认集合里：打开盲盒要宿主在确认后 allow_tool 放开（15.C #107）。
 HANDLE_PURPOSE_TOOLS = {"image_prompt": ("generate_image",), "keep": ()}
 
 TERMINAL_EVENTS = (EVENT_MESSAGE_COMPLETED, EVENT_RUN_FAILED)
@@ -147,6 +148,7 @@ ERROR_CODES = (
     "local_content_encoded",
     "egress_policy_denied",
     "local_fingerprint",
+    "user_declined",
 )
 
 HUMAN = {
@@ -166,6 +168,7 @@ HUMAN = {
     "local_content_encoded": "请求里有编码过的本地内容，留在本机，没有发给模型。",
     "egress_policy_denied": "这次请求不在出站策略允许的范围里，没有发出。",
     "local_fingerprint": "请求里有本地内容的指纹，留在本机，没有发给模型。",
+    "user_declined": "你没有同意打开这段本地文字，正文没有发给模型。",
 }
 
 RETRYABLE = {
@@ -185,6 +188,7 @@ RETRYABLE = {
     "local_content_encoded": False,
     "egress_policy_denied": False,
     "local_fingerprint": False,
+    "user_declined": False,
 }
 # 14.C（#80）规划：运行时执行 todo_write / goal_set / goal_done / plan_submit 后发出。
 # planning.todo 带整份清单（items: id / text / status，counts）；planning.goal 带目标、状态和停止原因（reason / message）；

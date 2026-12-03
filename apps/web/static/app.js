@@ -210,7 +210,7 @@ async function runFormTool(tool, body, label) {
     const url = sessionArtifactUrl(event.url);
     if (!id || seen.has(id) || !url) return;
     seen.add(id);
-    found.push(url);
+    found.push({ url, artifact_id: id });
   };
   const outcome = await runTurn(
     `/api/sessions/${state.currentId}/tools/${encodeURIComponent(tool)}/run`,
@@ -222,10 +222,13 @@ async function runFormTool(tool, body, label) {
   if (!inline) return true;
   if (!outcome || outcome.ok === false) throw new Error((outcome && outcome.failure) || failure || "出图没有开始。");
   const images = [];
-  for (const url of found) {
+  for (const item of found) {
     try {
-      const dataUrl = await artifactDataUrl(url);
-      if (dataUrl) images.push({ data_url: dataUrl });
+      const dataUrl = await artifactDataUrl(item.url);
+      if (!dataUrl) continue;
+      const image = { data_url: dataUrl };
+      if (/^art_[0-9a-f]{32}$/.test(item.artifact_id)) image.artifact_id = item.artifact_id;
+      images.push(image);
     } catch (_error) {
       /* 这一张没取到，继续取后面的。 */
     }

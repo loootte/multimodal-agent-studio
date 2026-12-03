@@ -10,7 +10,7 @@
 | 内置宿主工具（`packs.HOST_TOOLS`） | 网页服务进程 | 名单 + 授权复核 |
 | 内置 Python 工具（`packs.BUILTIN_PYTHON`，代码必须是自己工具目录里的 `tool.py`） | 网页服务进程 | 名单 + 授权复核；出网走 12.A 审计和 12.C 策略 |
 
-名单写明每个内置工具真正需要的权限，例如 `retrieve_local → {read_local_content}`、`plan_images → {}`、`generate_image → {network, read_local_content, write_files}`。不在名单里的 `host` 工具或入口不是自己目录里 `tool.py` 的内置 Python 工具，清单校验直接拒绝。`packs.load_module` 对第三方包抛 `sandbox_required`，第三方代码不会被导入网页服务进程。
+名单写明每个内置工具真正需要的权限，例如 `retrieve_local → {read_local_content}`、`disclose_local_text → {read_local_content}`、`plan_images → {}`、`generate_image → {network, read_local_content, write_files}`。不在名单里的 `host` 工具或入口不是自己目录里 `tool.py` 的内置 Python 工具，清单校验直接拒绝。`packs.load_module` 对第三方包抛 `sandbox_required`，第三方代码不会被导入网页服务进程。
 
 ### 本机 ComfyUI 例外
 

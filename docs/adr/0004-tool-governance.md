@@ -28,7 +28,7 @@ toolpacks/
 services/tools/                           工具引擎
 ```
 
-- 一个工具的代码只出现在它自己的目录里。`entry.kind=host` 的内置工具（`accept_local_content`、`list_local_content`、`forget_local_content`、`retrieve_local`、`plan_images`、`stage_prompt`、`build_skill_page`）是例外：它们依赖会话、确认和句柄，实现在 `apps/web/chat_run.py`。
+- 一个工具的代码只出现在它自己的目录里。`entry.kind=host` 的内置工具（`accept_local_content`、`list_local_content`、`forget_local_content`、`retrieve_local`、`disclose_local_text`、`plan_images`、`stage_prompt`、`build_skill_page`）是例外：它们依赖会话、确认和句柄，实现在 `apps/web/chat_run.py`。
 - 内置 Python 工具（`generate_image`、`generate_video`、`lookup_demo`、`read_skill`，名单 `packs.BUILTIN_PYTHON`）的入口固定是自己目录里的 `tool.py`（`entry.module: "tool.py"`），在宿主进程里跑。清单校验拒绝名单外的名字和别的入口路径。表单工具 `character_image`（`entry.kind=module`）也是目录里的 `tool.py`。
 - 第三方包的代码同样在包目录里，只在 12.D 子进程沙箱里跑，宿主进程不 import。
 - 受众：`external`（给模型、网页和外部 MCP）的参数只来自清单的 `parameters`，属性名不能是正文、字节、路径或文件名；`tools/call` 只校验，不执行。`internal`（本机执行）的参数来自内置模块的 `tools()`，返回 `Tool`（`name`、`description`、`parameters`、`order`、`validate`、`call`）。`generate_image` 两边不同：模型给内容句柄，本机执行收画面描述，翻译留在网页宿主（`chat_run` / `image_run`）。`generate_video` 清单 `parameters=null`，不提供给模型。

@@ -24,7 +24,7 @@
 ### 固定保留
 
 - 系统指令和技能目录（在 `system` 里，压缩不碰）；
-- 每个固定工具最近一条结果：`plan_images`（计划张数）、`read_skill`（技能正文）、`accept_local_content` / `list_local_content` / `retrieve_local`（句柄）；
+- 每个固定工具最近一条结果：`plan_images`（计划张数）、`read_skill`（技能正文）、`accept_local_content` / `list_local_content` / `retrieve_local`（句柄）、`disclose_local_text`（已确认披露）；
 - 最近一条用户消息（本轮请求）和最近 `keep_tail` 条消息；
 - 摘要里的句柄清单。
 

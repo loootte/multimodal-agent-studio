@@ -21,6 +21,7 @@ import content_guard
 import module_tools
 import image_run
 import character_png
+import region_edit
 import memory_api
 import schedule_api
 import skill_page
@@ -1950,6 +1951,19 @@ def _form_character(name: str, body, seed, count: int):
     return meta
 
 
+def _form_edit(name: str, body):
+    """看图再改只认角色表单。动作、工件编号和区域，没有自由句子。"""
+    raw = body.get("edit") if isinstance(body, dict) else None
+    if raw is None:
+        return None
+    if name != _CHARACTER_TOOL:
+        raise RequestError(400, "invalid_parameter", "这个工具不能看图再改。")
+    try:
+        return region_edit.normalize_edit(raw)
+    except region_edit.RegionError as exc:
+        raise RequestError(400, "invalid_parameter", exc.message) from exc
+
+
 def _character_image_meta(template, index: int, planned, previous):
     if not isinstance(template, dict):
         return None
@@ -2053,10 +2067,16 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
     character = _form_character(name, body, seed, count)
     if character is not None and seed is None:
         seed = character["seed"]
+    edit = _form_edit(name, body)
+    if edit is not None and count != 1:
+        raise RequestError(400, "invalid_parameter", "看图再改一次只出一张。")
     title = module_tools.describe(pack)["title"]
     where = "本机 ComfyUI" if backend == "local" else "第三方出图"
     mode = f"{info['label']}，" if rated else ""
-    if privacy == "local" or rated:
+    if edit is not None:
+        verb = "重画选区" if edit["action"] == "redraw_region" else "按上一张改姿势"
+        text = f"{title}{verb}（{mode}{where}）"
+    elif privacy == "local" or rated:
         text = f"{title}出图（{mode}{'本地提示词，' if privacy == 'local' else ''}{count} 张，{where}）"
     else:
         text = f"{title}出图（{count} 张，{where}）：{composed['summary']}"
@@ -2077,7 +2097,7 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
                      message_id=run.message_id, modalities=["text"])
     plan = {"prompt": composed["prompt"], "privacy": privacy, "backend": backend, "count": count,
             "aspect": aspect, "seed": seed, "explicit_backend": "backend" in body,
-            "rating": content_guard.RATING_ADULT if rated else None, "character": character}
+            "rating": content_guard.RATING_ADULT if rated else None, "character": character, "edit": edit}
     threading.Thread(target=_character_run, args=(app, session_id, run.message_id, run, plan), daemon=True).start()
     return run
 
@@ -2197,6 +2217,16 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         run._image_plan = {"count": plan["count"], "items": []}
         last = None
         template = plan.get("character") if isinstance(plan.get("character"), dict) else None
+        edit = plan.get("edit")
+        if isinstance(edit, dict):
+            carried = {"action": edit["action"], "artifact_id": edit["artifact_id"]}
+            if "region" in edit:
+                carried["region"] = edit["region"]
+            if template:
+                carried["character_id"] = template.get("character_id")
+                if "parent_seed" in template:
+                    carried["parent_seed"] = template.get("parent_seed")
+            run._region_edit = carried
         for index in range(plan["count"]):
             if run.cancel.is_set():
                 break
@@ -2440,8 +2470,11 @@ def _generate_bound(app, session_id, message_id, run, handle, bound, source, bac
             "content_handle": handle,
             "error": {"code": "cancelled", "message": HUMAN["cancelled"]},
         }
+    edit = getattr(run, "_region_edit", None)
+    if edit:
+        run._region_edit = None
     with egress.note(local_derived=source == "local", handle=handle, tool="generate_image"):
-        result = _run_image(app, session_id, message_id, run, bound_args)
+        result = _run_image(app, session_id, message_id, run, bound_args, edit=edit)
     public = _public_generate_result(result, handle)
     _note_image(run, source, backend, explicit_backend, public)
     public["prompt_source"] = source
@@ -2467,7 +2500,7 @@ def _generate_bound(app, session_id, message_id, run, handle, bound, source, bac
     return public
 
 
-def _run_image(app, session_id, message_id, run, arguments) -> dict:
+def _run_image(app, session_id, message_id, run, arguments, edit=None) -> dict:
     base = image_run.comfy_base()
     with run._state_lock:
         run._progress_key = None
@@ -2492,7 +2525,10 @@ def _run_image(app, session_id, message_id, run, arguments) -> dict:
         _push_saved(app, session_id, message_id, run, progress)
 
     started = time.monotonic()
-    result = image_run.generate(session_id, arguments, on_event)
+    if edit:
+        result = image_run.redraw(session_id, arguments, edit, on_event)
+    else:
+        result = image_run.generate(session_id, arguments, on_event)
     _emit_runtime(
         app, session_id, message_id, run,
         {

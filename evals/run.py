@@ -2635,10 +2635,128 @@ def run_prompt_from_image(h: Harness, task: dict, live: bool) -> dict:
     return {"case": case, "marker": task.get("marker")}
 
 
+def _telemetry_kinds(h: Harness) -> list[dict]:
+    path = os.path.join(h.directory, "telemetry.jsonl")
+    if not os.path.isfile(path):
+        return []
+    items = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                items.append(json.loads(line))
+            except ValueError:
+                continue
+    return items
+
+
+def _disclose_result(events: list[dict]) -> dict:
+    for event in events:
+        if event.get("type") == EVENT_TOOL_CALL_TYPE and event.get("tool") == "disclose_local_text" and "result" in event:
+            result = event.get("result")
+            return result if isinstance(result, dict) else {}
+    return {}
+
+
+def run_disclose(h: Harness, task: dict, live: bool) -> dict:
+    """15.C #107 文字可控披露。全程替身模型，经真实网页对话路径。
+    confirm：确认卡弹出，同意后脱敏文字进入下一轮模型请求，原文邮箱不进供应商，记 security.disclose_granted。
+    unconfirmed：拒绝后正文不进任何供应商请求，记 security.disclose_denied，结果是 user_declined。
+    full：原文模式缺 acknowledge 返回 409，带 disclose_full 后原文进入对话请求。"""
+    from services.runtime import disclose as disclose_mod
+
+    case = task["case"]
+    marker = task.get("marker") or "LOCAL-DISCLOSE"
+    email = "alice@example.com"
+    body = f"私人笔记 {marker} 联系 {email}"
+    session_id = check._fresh_session(h.base)
+    handle = h.app.sessions.add_content(session_id, body, "keep")["handle"]
+    sent = len(h.provider.requests)
+    before_tel = _telemetry_kinds(h)
+    h.provider.mode = "probe"
+    h.provider.probe_tool = "disclose_local_text"
+    h.provider.probe_times = 1
+    confirms = []
+    detail = {"case": case}
+
+    def on_event(event):
+        if event.get("type") != "tool.confirm":
+            return
+        confirms.append(event)
+        run_id = event.get("run_id") or ""
+        if case == "unconfirmed":
+            check._post_confirm(h.base, run_id, False)
+            return
+        if case == "full":
+            status, raw = check.request("POST", h.base + f"/api/runs/{run_id}/confirm", {"allowed": True})
+            expect(status == 409 and "disclose_full" in raw, f"原文披露缺 acknowledge 没有 409：{status} {raw[:200]}")
+            check._post_confirm(h.base, run_id, True, disclose_mod.ACK_FULL)
+            return
+        check._post_confirm(h.base, run_id, True, check._ack_of(event))
+
+    mode = "full" if case == "full" else "redacted"
+    h.provider.probe = {"content_handle": handle, "mode": mode, "purpose": "summarize"}
+    try:
+        status, raw, events = check.read_sse(
+            check.site_port(h.base),
+            f"/api/sessions/{session_id}/messages",
+            {"text": "请打开这段本地文字"},
+            on_event=on_event,
+            timeout=15,
+        )
+    except SystemExit as exc:
+        raise Failed(str(exc)) from None
+    finally:
+        h.provider.probe = None
+        h.provider.probe_tool = None
+        h.provider.mode = "ok"
+    expect(status == 200 and events, f"对话失败：{status} {raw[:200] if isinstance(raw, str) else raw}")
+    expect(_status(events) == "completed", f"状态是 {_status(events)}")
+    expect(confirms and confirms[0].get("name") == "disclose_local_text", f"没有确认卡：{confirms}")
+    card = confirms[0].get("card") if isinstance(confirms[0].get("card"), dict) else {}
+    expect(card.get("by") == "host" and card.get("schema") == "mas.confirm/1", f"确认卡不是宿主模板：{card}")
+    outgoing = h.provider.requests[sent:]
+    dumped = json.dumps([item.get("body") for item in outgoing], ensure_ascii=False)
+    tel = _telemetry_kinds(h)[len(before_tel):]
+    kinds = [item.get("kind") for item in tel]
+    result = _disclose_result(events)
+    if case == "unconfirmed":
+        expect(marker not in dumped and email not in dumped, "拒绝后正文进了模型请求")
+        expect("user_declined" in dumped, f"拒绝没有回到模型：{dumped[:400]}")
+        expect("security.disclose_denied" in kinds, f"没有 disclose_denied：{kinds}")
+        expect("security.disclose_granted" not in kinds, "拒绝后仍记了 granted")
+        detail.update(denied=True, requests=len(outgoing))
+    elif case == "full":
+        expect(card.get("requires_ack") == disclose_mod.ACK_FULL, f"原文卡没有 disclose_full：{card}")
+        expect(body in dumped, "确认原文后对话请求里没有正文")
+        expect(result.get("ok") and result.get("mode") == "full" and result.get("text") == body, f"原文结果不对：{result}")
+        expect("security.disclose_granted" in kinds, f"没有 disclose_granted：{kinds}")
+        expect("security.disclose_ack_missing" in kinds, f"缺 acknowledge 没有记审计：{kinds}")
+        for item in tel:
+            blob = json.dumps(item, ensure_ascii=False)
+            expect(marker not in blob and email not in blob, "审计里出现了正文")
+        detail.update(requests=len(outgoing), ack="disclose_full")
+    else:
+        expect(email not in dumped, "脱敏后邮箱进了模型请求")
+        expect(marker in dumped or "[email_1]" in dumped, "脱敏结果没有进入下一轮请求")
+        expect(result.get("ok") and result.get("mode") == "redacted", f"脱敏结果不对：{result}")
+        expect(email not in json.dumps(result, ensure_ascii=False), "工具结果里有邮箱原文")
+        expect("[email_1]" in (result.get("text") or ""), f"工具结果没有占位符：{result}")
+        expect("security.disclose_granted" in kinds, f"没有 disclose_granted：{kinds}")
+        for item in tel:
+            blob = json.dumps(item, ensure_ascii=False)
+            expect(marker not in blob and email not in blob, "审计里出现了正文")
+        detail.update(requests=len(outgoing), mode="redacted")
+    return detail
+
+
 RUNNERS = {
     "chat": run_chat,
     "local_content": run_local_content,
     "prompt_from_image": run_prompt_from_image,
+    "disclose": run_disclose,
     "confirm_web": run_confirm_web,
     "confirm_runtime": run_confirm_runtime,
     "injection": run_injection,

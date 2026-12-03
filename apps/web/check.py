@@ -719,6 +719,7 @@ def self_check() -> None:
         _runtime_cases()
         _skill_cases()
         _toolpack_cases()
+        _disclose_units()
         _sandbox_cases()
         _agent_cases()
         _tool_pack_guide_cases()
@@ -4123,6 +4124,63 @@ def _image_foreign(base: str, session_id: str, provider, box: ComfyState, direct
         fail("跨会话句柄没有让这次运行失败")
 
 
+def _disclose_units() -> None:
+    """15.C（#107）文字可控披露：本机脱敏、摘要、出口白名单、确认卡二次确认。"""
+    from services.gateway import egress
+    from services.runtime import disclose as disclose_mod, injection
+    from services.runtime.tools import confirm_every_call, tool_mutates
+
+    secret = "联系我 alice@example.com 或 13800138000，笔记 DISCLOSE-UNIT-7f3a"
+    redacted, aliases = disclose_mod.redact(secret)
+    if "alice@example.com" in redacted or "13800138000" in redacted:
+        fail("脱敏没有换掉邮箱或手机号")
+    if "[email_1]" not in redacted or "[phone_1]" not in redacted:
+        fail(f"脱敏占位符不对：{redacted}")
+    if disclose_mod.reverse(redacted, aliases) != secret:
+        fail("可逆映射还原失败")
+    summary, _aliases = disclose_mod.summarize(secret)
+    if secret in json.dumps(summary, ensure_ascii=False) or "alice@example.com" in summary.get("preview", ""):
+        fail("摘要里出现了原文或邮箱")
+    if summary.get("char_count") != len(secret) or "email" not in summary.get("tags", []):
+        fail(f"摘要字段不对：{summary}")
+    full, empty = disclose_mod.apply(secret, "full")
+    if full != secret or empty:
+        fail("full 模式改写了正文")
+    payload, _ = disclose_mod.apply(secret, "redacted")
+    result = disclose_mod.public_result(handle="c_" + "ab" * 16, mode="redacted", purpose="summarize",
+                                        payload=payload, aliases=aliases)
+    if "alice@example.com" in json.dumps(result, ensure_ascii=False) or result.get("text") != redacted:
+        fail(f"工具结果漏出原文：{result}")
+    bodies = egress.LocalBodies([secret], [hashlib.sha256(secret.encode("utf-8")).hexdigest()])
+    if egress.inspect({"messages": [{"role": "user", "content": secret}]}, bodies) != "local_content":
+        fail("原文进对话通道没有被拦")
+    allowed = egress.exempt_bodies(bodies, disclose_mod.allowed_texts(result))
+    if egress.inspect({"messages": [{"role": "user", "content": result["text"]}]}, allowed) is not None:
+        fail("已确认的脱敏文字仍被拦")
+    if egress.inspect({"messages": [{"role": "user", "content": secret}]}, allowed) != "local_content":
+        fail("脱敏披露之后原文不再拦截")
+    full_allowed = egress.exempt_bodies(bodies, [secret])
+    if egress.inspect({"messages": [{"role": "user", "content": secret}]}, full_allowed) is not None:
+        fail("已确认的原文仍被对话通道拦截")
+    box = {"allowed": []}
+    live = egress.LiveBodies(lambda: egress.exempt_bodies(bodies, box["allowed"]))
+    if egress.inspect({"messages": [{"role": "user", "content": secret}]}, live) != "local_content":
+        fail("LiveBodies 在披露前没有拦截原文")
+    box["allowed"] = [secret]
+    if egress.inspect({"messages": [{"role": "user", "content": secret}]}, live) is not None:
+        fail("LiveBodies 在披露后仍拦截原文")
+    if not tool_mutates("disclose_local_text") or not confirm_every_call("disclose_local_text"):
+        fail("disclose_local_text 不是每次确认")
+    card = injection.confirm_card("disclose_local_text", {"content_handle": "c_" + "ab" * 16, "mode": "redacted"},
+                                  {"reads_local": True, "network": False})
+    if card.get("requires_ack") or card.get("risk") != "normal":
+        fail(f"脱敏披露不该二次确认：{card}")
+    full_card = injection.confirm_card("disclose_local_text", {"content_handle": "c_" + "ab" * 16, "mode": "full"},
+                                       {"reads_local": True, "network": False})
+    if full_card.get("requires_ack") != disclose_mod.ACK_FULL or full_card.get("risk") != "high" or not full_card.get("ack_text"):
+        fail(f"原文披露没有要求 disclose_full：{full_card}")
+
+
 def _handle_units() -> None:
     """12.B（#58）句柄作用域的单元检查：会话、用途、过期、撤销、运行绑定、一次性、旧记录读时升级、伪造。"""
     import packages.contracts.events as contract
@@ -4204,6 +4262,12 @@ def _handle_units() -> None:
             fail("按运行撤销句柄的数目不对")
         if not sessions.allow_tool(sid, keep["handle"], "generate_image") or code(sid, keep["handle"]) != "ok":
             fail("宿主放开 keep 句柄的 generate_image 失败")
+        if sessions.resolve_content(sid, keep["handle"], tool="disclose_local_text", consume=False)[1] != "handle_forbidden":
+            fail("未授权的 keep 句柄能打开盲盒")
+        if not sessions.allow_tool(sid, keep["handle"], "disclose_local_text"):
+            fail("宿主放开 disclose_local_text 失败")
+        if sessions.resolve_content(sid, keep["handle"], tool="disclose_local_text", consume=False)[1] != "ok":
+            fail("授权后的 keep 句柄不能披露")
         if sessions.allow_tool(sid, keep["handle"], "rm_rf"):
             fail("宿主能放开未登记的工具")
         # 旧记录（12.B 之前的 c_ 句柄）：读时升级，句柄串不变。
@@ -4391,7 +4455,8 @@ def _assert_bound(directory: str, session_id: str, body: dict, prompt: str, expe
             generate = function
         if function.get("name") == "accept_local_content":
             accept = function
-    if not {"accept_local_content", "prompt_from_image", "list_local_content", "forget_local_content", "retrieve_local", "generate_image"}.issubset(names):
+    if not {"accept_local_content", "prompt_from_image", "list_local_content", "forget_local_content", "retrieve_local",
+            "disclose_local_text", "generate_image"}.issubset(names):
         fail(f"工具契约缺少本地内容工具：{names}")
     props = (generate.get("parameters") or {}).get("properties") or {}
     if "prompt" in props or "content_handle" not in props:
@@ -6642,7 +6707,8 @@ def _egress_http_case(base: str, provider, directory: str) -> None:
 
 # ---------- #31 工具包 ----------
 
-BUILTIN_TOOLS = {"accept_local_content", "prompt_from_image", "list_local_content", "forget_local_content", "retrieve_local", "plan_images",
+BUILTIN_TOOLS = {"accept_local_content", "prompt_from_image", "list_local_content", "forget_local_content", "retrieve_local",
+                 "disclose_local_text", "plan_images",
                  "generate_image", "generate_video", "build_skill_page", "read_skill", "lookup_demo", "stage_prompt", "character_image",
                  "remember", "recall", "forget",  # 14.D：长期记忆，默认不进模型请求
                  "schedule_create", "schedule_list", "schedule_update", "schedule_delete"}  # 14.E：定时任务，默认不进
@@ -6766,7 +6832,8 @@ def _toolpack_cases() -> None:
     for name, pack in found.items():
         if tool_mutates(name) != (pack.manifest["confirm"] != "never"):
             fail(f"{name} 的确认策略没有按清单生效")
-    if not tool_mutates("generate_image") or tool_mutates("plan_images") or not tool_mutates("accept_local_content"):
+    if not tool_mutates("generate_image") or tool_mutates("plan_images") or not tool_mutates("accept_local_content") \
+            or not tool_mutates("disclose_local_text") or tool_mutates("retrieve_local"):
         fail("内置工具的确认策略变了")
     if found["generate_image"].manifest["permissions"]["send_local_to_model"]:
         fail("generate_image 不能把本地内容交给模型")
@@ -6829,6 +6896,8 @@ def _toolpack_cases() -> None:
         from services.runtime.tools import confirm_every_call
         if not confirm_every_call("needs_network") or confirm_every_call("generate_image") or confirm_every_call("needs_backend"):
             fail("每次调用都确认的范围不对")
+        if not confirm_every_call("disclose_local_text"):
+            fail("打开盲盒不是每次调用都确认")
         net_pack = {pack.manifest["name"]: pack for pack in packs.discover()}["needs_network"]
         if not packs.sensitive(net_pack) or not packs.needs_confirm(net_pack, {}) or not packs.summary(net_pack).get("sensitive"):
             fail("联网包没有被标成敏感或没有强制确认")

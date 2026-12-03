@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 import threading
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -11,6 +13,9 @@ ROOT = os.path.abspath(os.path.join(WEB_DIR, "..", ".."))
 POC = os.path.join(ROOT, "poc", "comfyui")
 
 _ENV_LOCK = threading.Lock()
+# 写死在宿主里的降噪。区域要能改掉，姿势要能离开原来的动作。不进模型参数，也不进标记。
+_REGION_DENOISE = 0.85
+_POSE_DENOISE = 0.7
 
 
 def _ensure_poc() -> None:
@@ -79,6 +84,194 @@ def generate(session_id: str, arguments: dict, on_event) -> dict:
                 os.environ.pop("COMFY_SESSION", None)
             else:
                 os.environ["COMFY_SESSION"] = previous
+
+
+def redraw(session_id: str, arguments: dict, edit: dict, on_event) -> dict:
+    """用会话里的上一张 PNG 做本机图生图。圈选时把重画结果贴回原图，圈外像素不动。
+
+    不走 generate_image 的模型参数。成图不发给对话模型，也不发给第三方。
+    """
+    _ensure_poc()
+    import region_edit
+
+    prompt = str((arguments or {}).get("prompt") or "").strip()
+    if not prompt:
+        return _image_failure("invalid_parameter", "没有画面描述。")
+    seed = (arguments or {}).get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**31 - 1:
+        seed = 1
+    aspect = (arguments or {}).get("aspect_ratio")
+    if aspect not in ("1:1", "16:9", "9:16"):
+        aspect = "1:1"
+    artifact_id = str((edit or {}).get("artifact_id") or "")
+    path, media = open_artifact(session_id, artifact_id)
+    if not path or not _png_file(path, media):
+        return _image_failure("invalid_parameter", "找不到要改的那张图。")
+    try:
+        if os.path.getsize(path) > 40 * 1024 * 1024:
+            return _image_failure("invalid_parameter", "这张图太大了。")
+        with open(path, "rb") as handle:
+            source = handle.read()
+        width, height, pixels = region_edit.decode_png(source)
+    except region_edit.RegionError as exc:
+        return _image_failure("invalid_parameter", exc.message)
+    except OSError:
+        return _image_failure("invalid_parameter", "这张图读不了。")
+
+    folder = tempfile.mkdtemp(prefix="region-")
+    paths: list[str] = []
+    action = (edit or {}).get("action")
+    try:
+        if action == "redraw_region":
+            box = region_edit.pixel_box(width, height, edit["region"])
+            crop = region_edit.crop_rgb(pixels, width, box)
+            reference = os.path.join(folder, "region.png")
+            with open(reference, "wb") as handle:
+                handle.write(region_edit.encode_png(box[2], box[3], crop))
+            used_aspect = region_edit.nearest_aspect(box[2], box[3])
+        elif action == "pose":
+            box = None
+            reference = os.path.join(folder, "pose.png")
+            with open(reference, "wb") as handle:
+                handle.write(source)
+            used_aspect = aspect
+        else:
+            return _image_failure("invalid_parameter", "改图只能重画一块，或标姿势不对。")
+        _write_mark(edit, seed)
+        denoise = _REGION_DENOISE if action == "redraw_region" else _POSE_DENOISE
+        paths, written = _submit_i2i(session_id, prompt, used_aspect, seed, reference, denoise, on_event)
+        publish = paths[0]
+        if box is not None:
+            with open(paths[0], "rb") as handle:
+                patch = handle.read()
+            patch_w, patch_h, patch_px = region_edit.decode_png(patch)
+            merged = region_edit.paste_rgb(pixels, width, height, patch_px, patch_w, patch_h, box)
+            publish = os.path.join(folder, "merged.png")
+            with open(publish, "wb") as handle:
+                handle.write(region_edit.encode_png(width, height, merged))
+        return _remember_image(session_id, publish, prompt, written, seed)
+    except region_edit.RegionError as exc:
+        return _image_failure("invalid_parameter", exc.message)
+    except Exception as exc:
+        name = type(exc).__name__
+        if name in {"ComfyFailure", "TemplateError", "ArtifactError"}:
+            print(f"region redraw failed {name}", file=sys.stderr)
+            return _image_failure("comfyui_error", "本机重画失败。")
+        raise
+    finally:
+        if action == "redraw_region":
+            for item in paths:
+                try:
+                    os.remove(item)
+                except OSError:
+                    pass
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _png_file(path: str, media) -> bool:
+    if isinstance(media, str) and media.startswith("image/") and media not in ("image/png", "image/x-png"):
+        return False
+    return path.lower().endswith(".png") or media in ("image/png", "image/x-png")
+
+
+def _image_failure(code: str, message: str) -> dict:
+    return {"ok": False, "tool": "generate_image", "error": {"code": code, "message": message}}
+
+
+def _write_mark(edit: dict, seed: int) -> None:
+    import region_edit
+
+    try:
+        record = region_edit.mark_line(
+            edit, seed,
+            character_id=edit.get("character_id"),
+            parent_seed=edit.get("parent_seed"),
+        )
+        folder = region_edit.mark_directory()
+        if folder:
+            region_edit.append_mark(folder, record)
+    except Exception as exc:
+        print(f"region mark skipped {type(exc).__name__}", file=sys.stderr)
+
+
+def _submit_i2i(session_id: str, prompt: str, aspect: str, seed: int, image_path: str, denoise: float, on_event):
+    import comfy_poc
+    import template_fill
+
+    config = comfy_poc.load_config()
+    template, fields, timeout = template_fill.load_job(config, "image_i2i")
+    if aspect not in (fields.get("aspects") or {}):
+        aspect = "1:1"
+    workflow = template_fill.copy_template(template)
+    template_fill.fill_common(workflow, fields, prompt, aspect, int(seed), None)
+    fields = dict(fields)
+    sampler = _sampler_node(workflow)
+    fields["denoise"] = {"node": sampler, "input": "denoise"}
+    workflow[sampler]["inputs"]["denoise"] = float(denoise)
+    uploaded = comfy_poc.upload_image(config["comfy_url"], image_path)
+    template_fill.set_reference_name(workflow, fields, uploaded)
+    with _ENV_LOCK:
+        previous = os.environ.get("COMFY_SESSION")
+        os.environ["COMFY_SESSION"] = session_id
+        try:
+            paths = comfy_poc.execute_workflow(
+                config["comfy_url"],
+                template,
+                workflow,
+                fields,
+                timeout,
+                config["output_dir"],
+                on_event=on_event,
+                kind="image_i2i",
+                preview=False,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("COMFY_SESSION", None)
+            else:
+                os.environ["COMFY_SESSION"] = previous
+    if not paths:
+        raise comfy_poc.ComfyFailure("本机重画没有生成图片。")
+    return paths, str(template_fill.read_back(workflow, fields, "positive_prompt"))
+
+
+def _sampler_node(workflow: dict) -> str:
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict) or node.get("class_type") != "KSampler":
+            continue
+        if "denoise" in (node.get("inputs") or {}):
+            return str(node_id)
+    import template_fill
+
+    raise template_fill.TemplateError("图生图模板没有采样器。")
+
+
+def _remember_image(session_id: str, path: str, prompt: str, workflow_prompt: str, seed: int) -> dict:
+    import artifacts
+    import comfy_poc
+    from services.tools._support import published_result
+
+    config = comfy_poc.load_config()
+    with _ENV_LOCK:
+        previous = os.environ.get("COMFY_SESSION")
+        os.environ["COMFY_SESSION"] = session_id
+        try:
+            records = artifacts.remember_outputs(
+                config,
+                [path],
+                kind="image_i2i",
+                user_prompt=prompt,
+                workflow_prompt=workflow_prompt,
+                seed=int(seed),
+                width=1,
+                height=1,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("COMFY_SESSION", None)
+            else:
+                os.environ["COMFY_SESSION"] = previous
+    return published_result("generate_image", records, {})
 
 
 def _remote(arguments: dict) -> dict:

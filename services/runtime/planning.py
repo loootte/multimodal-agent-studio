@@ -40,7 +40,8 @@ GOAL_CHARS = 400
 CHANNEL = "planning"
 
 # plan 模式额外拒绝的工具：清单上不算写操作，但会改宿主状态或把事交给别人做。
-PLAN_DENY = frozenset({"stage_prompt", "delegate", "accept_local_content", "forget_local_content"})
+PLAN_DENY = frozenset({"stage_prompt", "delegate", "accept_local_content", "forget_local_content",
+                       "disclose_local_text"})
 # 只读工具不能要的权限。read_local_content 允许：只在本机按句柄读，正文不进模型。
 PLAN_DENY_PERMISSIONS = frozenset({"network", "write_files", "ui", "send_local_to_model"})
 # 运行时自己执行的只读工具。

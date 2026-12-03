@@ -232,6 +232,45 @@ class LocalBodies(list):
         return bool(len(self) or self.fingerprints)
 
 
+def exempt_bodies(bodies, allowed) -> "LocalBodies":
+    """从本地正文索引里去掉已确认披露的文本及其指纹（15.C）。其它秘密仍参与检查。
+
+    只应作用在 chat_completion：其它渠道（出图、工具包）即使同一轮确认过披露，原文仍拦截。
+    """
+    allowed = [text for text in (allowed or ()) if isinstance(text, str) and text]
+    if not allowed:
+        return bodies if isinstance(bodies, LocalBodies) else LocalBodies(bodies or ())
+    drop_text = set(allowed)
+    drop_fp = {hashlib.sha256(text.encode("utf-8")).hexdigest() for text in allowed}
+    remaining = [body for body in (bodies or []) if body not in drop_text]
+    prints = [item for item in (getattr(bodies, "fingerprints", ()) or ()) if item not in drop_fp]
+    return LocalBodies(remaining, prints)
+
+
+class LiveBodies:
+    """每次检查时再取一遍本地正文（15.C：确认披露后索引会变）。行为与 LocalBodies 相同。"""
+
+    def __init__(self, getter):
+        self._getter = getter
+
+    def _current(self):
+        value = self._getter()
+        return value if isinstance(value, LocalBodies) else LocalBodies(value or ())
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self):
+        return len(self._current())
+
+    def __bool__(self):
+        return bool(self._current())
+
+    @property
+    def fingerprints(self):
+        return self._current().fingerprints
+
+
 def stored_fingerprints(bodies) -> tuple[str, ...]:
     """正文本身的 sha256（全长）与调用方另给的已入库指纹。"""
     found = list(getattr(bodies, "fingerprints", ()) or ())

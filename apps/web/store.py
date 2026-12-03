@@ -38,8 +38,8 @@ MEMORY_TOTAL = 800
 HANDLE_TTL_DEFAULT = 4 * 3600
 HANDLE_TTL_MIN = 60
 HANDLE_TTL_MAX = 7 * 86400
-# 宿主可以额外放开的消费工具（例如「定时出图」里用户收下的 keep 文字）。模型不能自己放开。
-_GRANTABLE = ("generate_image",)
+# 宿主可以额外放开的消费工具（例如「定时出图」里用户收下的 keep 文字、15.C 打开盲盒）。模型不能自己放开。
+_GRANTABLE = ("generate_image", "disclose_local_text")
 # 评测和检查可以替换时钟。
 clock = time.time
 

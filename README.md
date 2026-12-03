@@ -48,4 +48,4 @@
 
 路线图第 0、1、2、3、4、7 阶段已完成。[issue #22](https://github.com/loootte/multimodal-agent-studio/issues/22) 补齐工件库、检索和会话记忆。[issue #20](https://github.com/loootte/multimodal-agent-studio/issues/20) 补齐网页附件、工具时间线、确认和失败重试。issue #9 按 [ADR 0002](docs/adr/0002-implementation-stack.md) 提前做了文字聊天，issue #10 让同一页面调用已有的文生图工具。`poc/comfyui` 包含 issue #1 的提交脚本、issue #2 的 `generate_image` / `generate_video`、issue #3 的工作流模板、issue #4 的 ComfyUI 客户端、issue #5 的会话工件库和 issue #6 的聊天事件。
 
-第 15 阶段（[issue #103](https://github.com/loootte/multimodal-agent-studio/issues/103)）已写入路线图，尚未开工。它不放松第 12 阶段的隔离：媒体原始字节默认不进第三方，文字默认仍走句柄，打开正文要确认并留审计。第 9、13、14 阶段遵守同一原则。子目标是 15.A 媒体强隔离、15.B 标签检索、15.C 文字可控披露、15.D 本地批量处理。
+第 15 阶段（[issue #103](https://github.com/loootte/multimodal-agent-studio/issues/103)）已写入路线图。它不放松第 12 阶段的隔离：媒体原始字节默认不进第三方，文字默认仍走句柄，打开正文要确认并留审计。第 9、13、14 阶段遵守同一原则。子目标是 15.A 媒体强隔离、15.B 标签检索、15.C 文字可控披露、15.D 本地批量处理。15.C（[#107](https://github.com/loootte/multimodal-agent-studio/issues/107)）已在 `issue-107` 落地。

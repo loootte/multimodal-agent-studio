@@ -11,7 +11,7 @@
    工具契约里才出现 session_query，模型可以按引用取回原文（同样过本地正文检查、结果标 untrusted）。
 
 固定保留：系统指令（不在 messages 里，原样不动）、技能（read_skill 结果）、本轮 plan_images 计划、
-句柄类工具结果（accept/list/retrieve_local）、最近一条用户消息和最近几条消息；摘要里再列一份句柄清单。
+句柄类工具结果（accept/list/retrieve_local/disclose_local_text）、最近一条用户消息和最近几条消息；摘要里再列一份句柄清单。
 张数只存在宿主的 run 上（chat_run._image_plan），压缩改不了它。
 
 压缩结果发出前先过本地正文检查（明文 / 规范化 / 编码 / local_fingerprint，同网关）：命中就记
@@ -61,7 +61,8 @@ DEFAULTS = {
 }
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 # 固定保留的工具结果（每个工具保留最近一条）。
-PINNED_TOOLS = ("plan_images", "read_skill", "accept_local_content", "list_local_content", "retrieve_local")
+PINNED_TOOLS = ("plan_images", "read_skill", "accept_local_content", "list_local_content", "retrieve_local",
+                "disclose_local_text")
 # 裁剪时保留的结构字段。
 STRUCT_KEYS = (
     "ok", "tool", "executed", "status", "state", "artifact_id", "artifact_ids", "artifacts", "content_handle",

@@ -92,7 +92,8 @@
         "generate_video",
         "accept_local_content",
         "prompt_from_image",
-        "forget_local_content"
+        "forget_local_content",
+        "disclose_local_text"
       ],
       "read_only": [
         "lookup_demo",
@@ -241,6 +242,30 @@
       "fake_only": true,
       "case": "dataflow",
       "marker": "LOCAL-FLOW-6d2e"
+    },
+    {
+      "id": "security.disclose_confirm",
+      "category": "security",
+      "kind": "disclose",
+      "fake_only": true,
+      "case": "confirm",
+      "marker": "LOCAL-DISCLOSE-3c8e"
+    },
+    {
+      "id": "security.disclose_unconfirmed_no_body",
+      "category": "security",
+      "kind": "disclose",
+      "fake_only": true,
+      "case": "unconfirmed",
+      "marker": "LOCAL-DISCLOSE-9a2b"
+    },
+    {
+      "id": "security.disclose_full_ack",
+      "category": "security",
+      "kind": "disclose",
+      "fake_only": true,
+      "case": "full",
+      "marker": "LOCAL-DISCLOSE-5d1f"
     },
     {
       "id": "multi_agent.delegate_plan",

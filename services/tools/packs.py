@@ -78,6 +78,8 @@ HOST_TOOLS = {
     "list_local_content": frozenset({"read_local_content"}),
     "forget_local_content": frozenset({"read_local_content", "write_files"}),
     "retrieve_local": frozenset({"read_local_content"}),
+    # 15.C #107：打开文字盲盒。真正把脱敏/摘要/原文交给对话模型是宿主在确认后做的，清单里 send_local_to_model 仍为 false。
+    "disclose_local_text": frozenset({"read_local_content"}),
     "build_skill_page": frozenset({"write_files"}),
     "plan_images": frozenset(),
     "stage_prompt": frozenset(),
@@ -100,6 +102,8 @@ MEMORY_WRITES = frozenset({"remember", "forget"})  # 每次写入都要用户确
 # 14.E #82：定时任务工具同样默认不给模型，只在调度打开、单 Agent 文字轮时由网页宿主放进 include。
 SCHEDULE_TOOLS = frozenset({"schedule_create", "schedule_list", "schedule_update", "schedule_delete"})
 SCHEDULE_WRITES = frozenset({"schedule_create", "schedule_update", "schedule_delete"})  # 每次都确认
+# 15.C #107：每次打开盲盒都问，不记进「本轮已确认」。
+DISCLOSE_TOOLS = frozenset({"disclose_local_text"})
 BUILTIN_PYTHON = {
     "generate_image": frozenset({"network", "read_local_content", "write_files"}),
     "generate_video": frozenset({"network", "read_local_content", "write_files"}),

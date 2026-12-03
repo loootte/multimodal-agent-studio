@@ -24,6 +24,7 @@
 | --- | --- |
 | 内置工具（如 `generate_image`，一轮连出 N 张） | 一次（不变；N 张 = N 次调用，只问一次） |
 | 第三方包且 `network` 或 `read_local_content`（`confirm_every_call`） | 每次调用都问，不复用同一轮里之前的同意 |
+| 内置 `disclose_local_text`（15.C） | 每次打开盲盒都问；`mode=full` 还要 `acknowledge=disclose_full` |
 | 本地提示词（1.3）发第三方出图（`remote_local_prompt=confirm`） | 按（这一轮, 句柄, 目的主机）问一次；换句柄或换主机重问；拒绝不记住；下一轮重问 |
 
 子 Agent 冒泡的确认同样遵守 `confirm_every_call`。审阅（`review`）里多 `confirm_every_call`，工具列表的 `pack.sensitive` 标出敏感包。

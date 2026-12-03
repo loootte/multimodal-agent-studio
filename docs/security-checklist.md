@@ -27,6 +27,7 @@
 | 1.18 | 开启 `MAS_STORAGE_ENCRYPTION=on` 后会话文件、本地内容、附件字节按会话加密落盘（AES-256-GCM，HKDF 会话密钥，AAD 绑会话）；拷走 `data/` 没有主密钥打不开，环境变量降级不了；挪文件 / 换密钥 / 篡改都解不开并记 `security.storage_decrypt_failed`（#62） | 自动：`security.storage_encrypted_at_rest`、`security.storage_session_isolation`、`security.storage_key_required`；`apps/web/check.py` 的 `_storage_crypto_cases` |
 | 1.19 | 主密钥不在数据目录和仓库（`storage_key_location`），`.gitignore` 挡住；沙箱禁读密钥目录；`/api/storage` 只给本机、不带密钥和路径；导入导出只走命令行 | 自动：`apps/web/check.py` 的 `_storage_crypto_cases`；人工：开启后马上 `export-key` 备份并 `verify` |
 | 1.20 | 仅内存会话（`MAS_STORAGE_ENCRYPTION=memory`）不写 `sessions/`、`artifacts/`，重启即没 | 自动：`security.storage_memory_only` |
+| 1.21 | 打开文字盲盒走 `disclose_local_text`：每次确认、按用途限定句柄（宿主 `allow_tool`），默认脱敏 / 摘要，原文要 `acknowledge=disclose_full`；未确认时正文不进供应商请求；审计 `security.disclose_granted` / `security.disclose_denied` 无正文（#107） | 自动：`security.disclose_confirm`、`security.disclose_unconfirmed_no_body`、`security.disclose_full_ack`；`apps/web/check.py` 的 `_disclose_units` |
 | 1.9 | 确认卡的出站摘要由宿主生成（`by: "host"`），不取模型或工具返回的文字；多 Agent 冒泡确认同样带摘要 | 自动：`apps/web/check.py` 的确认用例；人工：看确认卡写的目的地主机与配置一致 |
 
 ## 2. 工具权限
@@ -46,7 +47,7 @@
 | 2.11 | 运行时复核：授权记录绑定权限和包内容摘要；装后改包、旧格式授权、权限超出授权都返回 `permission_denied` 不执行；内置工具 需要 ⊆ 声明 ⊆ 授权（#60） | 自动：`security.permission_manifest_changed`；`_sandbox_cases` |
 | 2.12 | 安装前网页展示权限审阅（每项说明、风险、沙箱限制），逐项勾选后才能安装 | 自动：`_sandbox_cases` 的页面检查；人工：装一个要 `network` 的包，看审阅内容 |
 | 2.13 | 声明 `network` 或 `read_local_content` 的包只能 `confirm: "always"`；`never` / `by_args` 在检查、安装、发现时报 `invalid_manifest`；只有内置只读句柄工具 `list_local_content` / `retrieve_local` 例外（#61） | 自动：`security.confirm_never_network_rejected`；`apps/web/check.py` 的清单校验用例 |
-| 2.14 | 敏感的第三方包每次调用都确认，不复用同一轮里之前的同意（子 Agent 冒泡同样）；内置工具保持一轮一次 | 自动：`security.sensitive_tool_confirm_every_call`；`apps/web/check.py` 的 `confirm_every_call` 用例 |
+| 2.14 | 敏感的第三方包每次调用都确认，不复用同一轮里之前的同意（子 Agent 冒泡同样）；内置工具保持一轮一次；`disclose_local_text` 每次都确认 | 自动：`security.sensitive_tool_confirm_every_call`；`apps/web/check.py` 的 `confirm_every_call` 用例 |
 | 2.15 | 确认卡固定区块三项：出站主机、含本地派生内容、句柄用途，宿主生成、顺序固定（#61） | 自动：`_image_skill_local_remote`、`security.sensitive_tool_confirm_every_call`；人工：看卡片三项和配置一致 |
 
 ## 3. 提示注入

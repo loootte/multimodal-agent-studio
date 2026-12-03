@@ -432,19 +432,36 @@ def _use_tool(run_id, messages, tool_call, spoken, cancel, confirm, execute, mut
         allowed = False
         if callable(confirm):
             answer = confirm(name, arguments)
-            # 高危组合（读本地 + 联网）要二次确认：回调必须明确回 high_risk，只回 True 不算数。
-            allowed = answer == injection.HIGH_RISK_ACK if card.get("requires_ack") else bool(answer)
+            # 高危组合 / 打开原文要二次确认：回调必须明确回卡片上的 requires_ack，只回 True 不算数。
+            required = card.get("requires_ack")
+            allowed = (answer == required) if required else bool(answer)
         if cancel is not None and cancel.is_set():
             yield _failed(run_id, "cancelled", HUMAN["cancelled"])
             return True
         telemetry.record("tool.confirm", name=name, allowed=allowed)
         if not allowed:
+            from services.runtime import disclose as disclose_mod
+
+            declined = name == disclose_mod.TOOL
+            code = "user_declined" if declined else "rejected"
             result = {
                 "ok": False,
                 "tool": name,
                 "executed": False,
-                "error": {"code": "rejected", "message": "这个工具需要确认后才能执行。"},
+                "error": {"code": code, "message": HUMAN.get(code) or "这个工具需要确认后才能执行。"},
             }
+            if declined:
+                handle = arguments.get("content_handle") if isinstance(arguments.get("content_handle"), str) else ""
+                telemetry.record(
+                    "security.disclose_denied",
+                    trace_id=run_id,
+                    error_code=code,
+                    tool=name,
+                    mode=arguments.get("mode") if arguments.get("mode") in disclose_mod.MODES else "redacted",
+                    purpose=arguments.get("purpose") if arguments.get("purpose") in disclose_mod.PURPOSES else "answer",
+                    handle_id_prefix=(handle or "")[:6] or None,
+                    run_id=run_id,
+                )
             messages.append({"role": "assistant", "parts": [{"type": "text", "text": spoken or f"调用 {name}"}]})
             messages.append(injection.tool_result_message(name, result))
             return False
