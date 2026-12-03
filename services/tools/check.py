@@ -248,6 +248,33 @@ def _check_keyframe_workflow() -> None:
         published = json.load(handle)
     if "generation" in (published.get("parameters") or {}).get("properties") or {}:
         comfy_poc.fail("generate_image 的模型参数里出现了 generation")
+    from services.tools._support import normalize_generation
+
+    base_gen = {
+        "version_id": "ver_norm",
+        "model": {"mode": "inherit"},
+        "steps": None,
+        "latent": {"width": 1024, "height": 1280},
+        "seed": 1,
+    }
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "lora-a.safetensors", "strength": 1}))
+    if problem or type(kept["lora"]["strength"]) is not int or kept["lora"]["strength"] != 1:
+        comfy_poc.fail(f"LoRA 强度 1 不该变成浮点：{kept} {problem}")
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "lora-a.safetensors", "strength": 0.55}))
+    if problem or type(kept["lora"]["strength"]) is not float or kept["lora"]["strength"] != 0.55:
+        comfy_poc.fail(f"LoRA 强度 0.55 没有原样留下：{kept} {problem}")
+    for bad_lora, bad_latent in (
+        ({"mode": "set", "name": "lora-a.safetensors", "strength": 3}, None),
+        ({"mode": "set", "name": "lora-a.safetensors", "strength": True}, None),
+        ({"mode": "inherit"}, {"width": 100, "height": 100}),
+        ({"mode": "inherit"}, {"width": 2048, "height": 2048}),
+    ):
+        body = dict(base_gen, lora=bad_lora)
+        if bad_latent is not None:
+            body["latent"] = bad_latent
+        _kept, problem = normalize_generation(body)
+        if not problem:
+            comfy_poc.fail(f"越界的 generation 被收下了：{body}")
     captured = []
     real_submit = comfy_client.ComfyClient.submit
     real_info = comfy_client.ComfyClient.object_info
@@ -293,8 +320,8 @@ def _check_keyframe_workflow() -> None:
             comfy_poc.fail("1024×1280 没有写进提交体")
         if template_fill.read_back(sent, fields, "seed") != 196809915860554:
             comfy_poc.fail("大于 2**31-1 的版本种子没有写进提交体")
-        if template_fill.read_back(sent, fields, "lora_strength_model") == 0.18:
-            comfy_poc.fail("strength_model 仍是模板的 0.18")
+        if template_fill.read_back(sent, fields, "lora_strength_model") != 0.55:
+            comfy_poc.fail("strength_model 不是 0.55")
         if sent["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
             comfy_poc.fail("strength_clip 被改了")
         if template_fill.read_back(sent, fields, "unet_name") != "unet-a.safetensors":

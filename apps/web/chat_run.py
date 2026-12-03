@@ -2123,11 +2123,15 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
         privacy = "local"
         backend = "local"
     generation = composed.get("generation") if local_resource and isinstance(composed.get("generation"), dict) else None
+    expect = None
     if generation is not None:
         snapped = _library_call(pack, app, "read_version", {"version_id": generation["version_id"]})
-        if not isinstance(snapped, dict) or snapped.get("ok") is False or not _version_matches(composed["prompt"], generation, snapped):
+        version = _read_version_fields(snapped)
+        # 不一致就不提交，也不 commit_version。版本留在 pending。
+        if version is None or not _version_matches(composed["prompt"], generation, version):
             raise RequestError(400, "library_conflict", "库里的这一版和刚读到的不一致。")
-        latent = generation.get("latent") or {}
+        expect = _immutable_expect(version)
+        latent = version.get("latent") if isinstance(version.get("latent"), dict) else {}
         if isinstance(latent.get("width"), int) and isinstance(latent.get("height"), int):
             aspect = _nearest_aspect(latent["width"], latent["height"])
     character = _form_character(name, body, seed, count)
@@ -2169,6 +2173,7 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
         if generation is not None:
             plan["generation"] = generation
             plan["version_id"] = generation["version_id"]
+            plan["expect"] = expect
     threading.Thread(target=_character_run, args=(app, session_id, run.message_id, run, plan), daemon=True).start()
     return run
 
@@ -2292,13 +2297,42 @@ def _library_call(pack, app, op: str, body: dict) -> dict:
     return result if isinstance(result, dict) else {}
 
 
-def _version_matches(prompt: str, generation: dict, snapped: dict) -> bool:
-    if snapped.get("prompt") != prompt:
+# library.py 的 IMMUTABLE_FIELDS。expect 必须正好是这六键，值来自 read_version 的 version。
+_IMMUTABLE_FIELDS = ("prompt", "model", "lora", "steps", "latent", "seed")
+
+
+def _read_version_fields(snapped) -> dict | None:
+    """从沙箱 read_version 取出 version 对象。不看 revision / unlink / image_state。"""
+    if not isinstance(snapped, dict) or snapped.get("ok") is False:
+        return None
+    error = snapped.get("error")
+    if isinstance(error, dict) and error:
+        return None
+    version = snapped.get("version")
+    if not isinstance(version, dict):
+        return None
+    if any(key not in version for key in _IMMUTABLE_FIELDS):
+        return None
+    return version
+
+
+def _version_matches(prompt: str, generation: dict, version: dict) -> bool:
+    """compose 的六个不可变字段必须和 version 对象逐值相等，不做类型转换。"""
+    if version.get("prompt") != prompt:
         return False
-    for key in ("model", "lora", "steps", "latent", "seed"):
-        if snapped.get(key) != generation.get(key):
+    for key in _IMMUTABLE_FIELDS[1:]:
+        if version.get(key) != generation.get(key):
             return False
     return True
+
+
+def _immutable_expect(version: dict) -> dict:
+    """只拷贝六键。嵌套对象另拷一份，避免事后改到库里读出来的对象。"""
+    expect = {}
+    for key in _IMMUTABLE_FIELDS:
+        value = version[key]
+        expect[key] = dict(value) if isinstance(value, dict) else value
+    return expect
 
 
 def _keyframe_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | None:
@@ -2355,15 +2389,10 @@ def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -
     pack = module_tools.get(plan.get("tool") or "")
     if pack is None:
         return
+    expect = plan.get("expect")
+    if not isinstance(expect, dict) or set(expect) != set(_IMMUTABLE_FIELDS):
+        return
     generation = plan.get("generation") if isinstance(plan.get("generation"), dict) else {}
-    expect = {
-        "prompt": plan.get("prompt") or "",
-        "model": generation.get("model"),
-        "lora": generation.get("lora"),
-        "steps": generation.get("steps"),
-        "latent": generation.get("latent"),
-        "seed": generation.get("seed"),
-    }
     raw = getattr(run, "_last_image_result", None)
     raw = raw if isinstance(raw, dict) else {}
     resolved = raw.get("seed")
@@ -2387,13 +2416,24 @@ def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -
         copied = _copy_keyframe_blob(pack, session_id, raw, generation)
         if isinstance(copied, str):
             body["status"] = "failed"
-            body["reason"] = "blob_copy_failed" if copied == "data_dir_unavailable" else copied
+            mapped = "blob_copy_failed" if copied == "data_dir_unavailable" else copied
+            body["reason"] = mapped if mapped in _RUN_REASONS else "blob_copy_failed"
             body["resolved_seed"] = None
             body["image"] = None
         else:
-            copied["prompt_id"] = run.prompt_id
-            body["image"] = copied
-            body["resolved_seed"] = resolved
+            prompt_id = getattr(run, "prompt_id", None)
+            # 成功的图片记录必须带非空 prompt_id。没有就不要标 generated，blob 可以留着。
+            if not isinstance(prompt_id, str) or not prompt_id:
+                body["status"] = "failed"
+                body["reason"] = "blob_copy_failed"
+                body["resolved_seed"] = None
+                body["image"] = None
+            else:
+                copied["prompt_id"] = prompt_id
+                body["image"] = copied
+                body["resolved_seed"] = resolved
+    if body["status"] != "generated" and body["reason"] not in _RUN_REASONS:
+        body["reason"] = "template_rejected"
     _library_call(pack, app, "commit_version", body)
 
 

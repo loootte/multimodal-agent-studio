@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import sys
@@ -66,7 +67,17 @@ def public_comfy_message(exc: comfy_poc.ComfyFailure) -> str:
 
 # 版本种子上限是 JavaScript 安全整数。不要用角色表单的 2**31-1。
 GENERATION_SEED_MAX = 2**53 - 1
+# 与 keyframe library 的画布、LoRA 强度同一范围。不要放宽。
+_LATENT_MIN = 256
+_LATENT_MAX = 2048
+_LATENT_MULTIPLE = 8
+_LATENT_PIXELS = 1_572_864
+_STRENGTH_MAX = 2
 _GENERATION_KEYS = {"version_id", "model", "lora", "steps", "latent", "seed"}
+
+
+def _blank_extra(value: dict, key: str) -> bool:
+    return key not in value or value[key] is None
 
 
 def normalize_generation(value):
@@ -83,6 +94,8 @@ def normalize_generation(value):
         return None, "model 不合格。"
     mode = model.get("mode")
     if mode == "inherit":
+        if not _blank_extra(model, "kind") or not _blank_extra(model, "name"):
+            return None, "沿用模板时不要指定模型名。"
         model = {"mode": "inherit"}
     elif mode == "set":
         kind = model.get("kind")
@@ -97,9 +110,11 @@ def normalize_generation(value):
         return None, "lora 不合格。"
     lora_mode = lora.get("mode")
     if lora_mode == "inherit":
+        if not _blank_extra(lora, "name") or not _blank_extra(lora, "strength"):
+            return None, "沿用模板时不要指定 LoRA。"
         lora = {"mode": "inherit"}
     elif lora_mode == "off":
-        if "name" in lora:
+        if not _blank_extra(lora, "name") or not _blank_extra(lora, "strength"):
             return None, "关闭 LoRA 时不要带名字。"
         lora = {"mode": "off"}
     elif lora_mode == "set":
@@ -107,9 +122,14 @@ def normalize_generation(value):
         strength = lora.get("strength")
         if not isinstance(name, str) or not name or "/" in name or "\\" in name:
             return None, "LoRA 名不合格。"
-        if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= float(strength) <= 10:
+        # 保留原来的 int 或 float。不要 float()：1 和 1.0 在库里不是同一个值。
+        if isinstance(strength, bool) or not isinstance(strength, (int, float)):
             return None, "LoRA 强度不合格。"
-        lora = {"mode": "set", "name": name, "strength": float(strength)}
+        if isinstance(strength, float) and not math.isfinite(strength):
+            return None, "LoRA 强度不合格。"
+        if strength < 0 or strength > _STRENGTH_MAX:
+            return None, "LoRA 强度不合格。"
+        lora = {"mode": "set", "name": name, "strength": strength}
     else:
         return None, "lora.mode 不合格。"
     steps = value.get("steps", None)
@@ -118,12 +138,16 @@ def normalize_generation(value):
     if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 200):
         return None, "steps 要是 1 到 200 的整数，或空。"
     latent = value.get("latent")
-    if not isinstance(latent, dict) or set(latent) - {"width", "height"}:
+    if not isinstance(latent, dict) or set(latent) != {"width", "height"}:
         return None, "latent 不合格。"
     width, height = latent.get("width"), latent.get("height")
     if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
         return None, "latent 的宽高要是整数。"
-    if not 64 <= width <= 8192 or not 64 <= height <= 8192:
+    if (
+        width < _LATENT_MIN or width > _LATENT_MAX or width % _LATENT_MULTIPLE != 0
+        or height < _LATENT_MIN or height > _LATENT_MAX or height % _LATENT_MULTIPLE != 0
+        or width * height > _LATENT_PIXELS
+    ):
         return None, "latent 的宽高超出范围。"
     seed = value.get("seed", None)
     if "seed" not in value:

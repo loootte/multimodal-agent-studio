@@ -1213,10 +1213,17 @@ def _library_http_result(result: dict) -> tuple[int, dict]:
             return 404, {"code": "not_found", "message": "没有这个接口。"}
         status = 403 if code == "permission_denied" else 400
         return status, {"code": code, "message": message[:500]}
+    # 去掉 data_url 之后的版本 JSON 仍是 1 MiB。只有合法预览才能把整段 HTTP 放到 12 MiB。
+    data_url = result.get("data_url")
+    has_data = isinstance(data_url, str) and bool(data_url)
+    bare = dict(result)
+    bare.pop("data_url", None)
+    if len(json.dumps(bare, ensure_ascii=False).encode("utf-8")) > _LIBRARY_RESPONSE_MAX:
+        return 400, {"code": "response_too_large", "message": "结果太大。"}
     raw = json.dumps(result, ensure_ascii=False).encode("utf-8")
-    has_data = isinstance(result.get("data_url"), str) and bool(result.get("data_url"))
-    limit = _LIBRARY_DATA_URL_MAX if has_data else _LIBRARY_RESPONSE_MAX
-    if len(raw) > limit:
+    if has_data and len(raw) > _LIBRARY_DATA_URL_MAX:
+        return 400, {"code": "response_too_large", "message": "结果太大。"}
+    if not has_data and len(raw) > _LIBRARY_RESPONSE_MAX:
         return 400, {"code": "response_too_large", "message": "结果太大。"}
     return 200, result
 
@@ -1325,13 +1332,15 @@ def _blob_path(name: str, rel) -> str | None:
 
 
 def _attach_version_preview(name: str, result: dict) -> dict:
-    """read_version 的 data_url 由宿主贴上。沙箱 stdout 只带 blob 键。超过 8 MiB 不编码。"""
+    """read_version 的 data_url 由宿主贴上。blob 只认 version.image.blob。超过 8 MiB 不编码。"""
     out = dict(result)
     out.pop("data_url", None)
-    image = out.get("image") if isinstance(out.get("image"), dict) else None
+    version = out.get("version") if isinstance(out.get("version"), dict) else None
+    image = version.get("image") if isinstance(version, dict) and isinstance(version.get("image"), dict) else None
     rel = image.get("blob") if isinstance(image, dict) else None
     if not rel:
-        out["image_state"] = "none"
+        if out.get("image_state") != "none":
+            out["image_state"] = "none"
         return out
     path = _blob_path(name, rel)
     if path is None or not os.path.isfile(path):
@@ -1347,6 +1356,7 @@ def _attach_version_preview(name: str, result: dict) -> dict:
         return out
     with open(path, "rb") as handle:
         raw = handle.read()
+    out.pop("image_state", None)
     out["data_url"] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
     return out
 

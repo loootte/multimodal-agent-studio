@@ -3749,7 +3749,10 @@ class ComfyHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/object_info":
             box = self.server.box
-            self._json({name: {} for name in _workflow_classes() if name not in box.missing_nodes})
+            info = {name: {} for name in _workflow_classes() if name not in box.missing_nodes}
+            if "LoraLoader" in info:
+                info["LoraLoader"] = {"input": {"required": {"lora_name": [["kf-lora.safetensors"], {}]}}}
+            self._json(info)
             return
         if parsed.path == "/view":
             self._bytes(_PNG, "image/png")
@@ -7809,8 +7812,19 @@ def catalog(ctx):
 def run(args, ctx):
     if args.get("trick") == "plain":
         return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
-    if args.get("trick") in ("override", "mismatch"):
-        version_id = "ver_host" if args.get("trick") == "override" else "ver_bad"
+    if args.get("trick") in ("override", "mismatch", "strength_int", "strength_float"):
+        version_id = {
+            "override": "ver_host",
+            "mismatch": "ver_bad",
+            "strength_int": "ver_int",
+            "strength_float": "ver_float",
+        }[args["trick"]]
+        if args.get("trick") == "strength_int":
+            lora = {"mode": "set", "name": "kf-lora.safetensors", "strength": 1}
+        elif args.get("trick") == "strength_float":
+            lora = {"mode": "set", "name": "kf-lora.safetensors", "strength": 0.55}
+        else:
+            lora = {"mode": "inherit"}
         return {
             "prompt": "KFOVERRIDE quiet lake at dawn",
             "summary": "覆盖",
@@ -7820,7 +7834,7 @@ def run(args, ctx):
             "generation": {
                 "version_id": version_id,
                 "model": {"mode": "inherit"},
-                "lora": {"mode": "inherit"},
+                "lora": lora,
                 "steps": None,
                 "latent": {"width": 1024, "height": 1280},
                 "seed": 196809915860554,
@@ -7848,18 +7862,39 @@ def library(payload, ctx):
         with open(os.path.join(root, "ops.txt"), "a", encoding="utf-8") as handle:
             handle.write(op + "\\n")
     if op == "read_version":
-        version_id = body.get("version_id")
-        common = {
-            "model": {"mode": "inherit"},
-            "lora": {"mode": "inherit"},
-            "steps": None,
-            "latent": {"width": 1024, "height": 1280},
-            "seed": 196809915860554,
-        }
+        version_id = body.get("version_id") if isinstance(body.get("version_id"), str) else ""
+
+        def wrapped(vid, prompt, lora, image=None):
+            version = {
+                "id": vid,
+                "keyframe_id": "kf_host",
+                "created_at": "2026-01-01T00:00:00Z",
+                "prompt": prompt,
+                "model": {"mode": "inherit"},
+                "lora": lora,
+                "steps": None,
+                "latent": {"width": 1024, "height": 1280},
+                "seed": 196809915860554,
+                "status": "pending",
+                "reason": None,
+                "resolved_seed": None,
+            }
+            result = {"revision": 2, "version": version, "unlink": []}
+            if image is None:
+                result["image_state"] = "none"
+            else:
+                version["image"] = image
+            return result
+
+        inherit = {"mode": "inherit"}
         if version_id == "ver_bad":
-            return dict(common, prompt="not the same prompt")
+            return wrapped(version_id, "not the same prompt", inherit)
         if version_id == "ver_host":
-            return dict(common, prompt="KFOVERRIDE quiet lake at dawn")
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", inherit)
+        if version_id == "ver_int":
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", {"mode": "set", "name": "kf-lora.safetensors", "strength": 1})
+        if version_id == "ver_float":
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", {"mode": "set", "name": "kf-lora.safetensors", "strength": 0.55})
         if version_id == "ver_pic" and root:
             name = "ab" * 32
             folder = os.path.join(root, "blobs")
@@ -7870,10 +7905,17 @@ def library(payload, ctx):
             )
             with open(os.path.join(folder, name + ".png"), "wb") as handle:
                 handle.write(png)
-            return {"prompt": "pic", "image": {"blob": "blobs/" + name + ".png"}}
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + name + ".png"})
+            result["image"] = {"blob": "blobs/" + "ee" * 32 + ".png"}
+            result["data_url"] = "data:image/png;base64,AAAA"
+            return result
         if version_id == "ver_miss":
-            return {"prompt": "pic", "image": {"blob": "blobs/" + "cd" * 32 + ".png"}}
-        return {"prompt": "", "image": None}
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + "cd" * 32 + ".png"})
+            result["image"] = {"blob": "blobs/" + "ab" * 32 + ".png"}
+            result["data_url"] = "data:image/png;base64,AAAA"
+            result["image_state"] = "none"
+            return result
+        return wrapped(version_id or "ver_empty", "", inherit)
     if op == "commit_version" and root:
         with open(os.path.join(root, "commit.json"), "w", encoding="utf-8") as handle:
             json.dump(body, handle)
@@ -7968,8 +8010,10 @@ def _library_bridge(base: str, box) -> None:
     big = "x" * (server._LIBRARY_RESPONSE_MAX + 50)
     over, over_body = server._library_http_result({"note": big})
     under, under_body = server._library_http_result({"data_url": "data:image/png;base64," + big[: server._LIBRARY_RESPONSE_MAX]})
-    if over != 400 or over_body.get("code") != "response_too_large" or under != 200 or "data_url" not in under_body:
-        fail(f"library 响应上限不对：{over} {over_body} {under}")
+    fat, fat_body = server._library_http_result({"note": big, "data_url": "data:image/png;base64,QQ=="})
+    if over != 400 or over_body.get("code") != "response_too_large" or under != 200 or "data_url" not in under_body \
+            or fat != 400 or fat_body.get("code") != "response_too_large":
+        fail(f"library 响应上限不对：{over} {over_body} {under} {fat} {fat_body}")
     sid = "s_" + "ab" * 16
     mid = "m_" + "cd" * 16
 
@@ -8127,13 +8171,20 @@ def _library_bridge(base: str, box) -> None:
             fail("普通 privacy=local 仍应登记句柄")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_pic"}})
         preview = json.loads(raw)
+        pic_blob = ((preview.get("version") or {}).get("image") or {}).get("blob")
         if status != 200 or not str(preview.get("data_url") or "").startswith("data:image/png;base64,") \
-                or preview.get("image_state"):
-            fail(f"read_version 没有贴上 data_url：{status} {raw[:180]}")
+                or preview.get("data_url") == "data:image/png;base64,AAAA" or preview.get("image_state") \
+                or not str(pic_blob).endswith("ab" * 32 + ".png") or (preview.get("image") or {}).get("blob", "").endswith("ab" * 32 + ".png"):
+            fail(f"read_version 没有按 version.image.blob 贴上 data_url：{status} {raw[:240]}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_miss"}})
         missing = json.loads(raw)
-        if status != 200 or missing.get("image_state") != "missing" or missing.get("data_url"):
-            fail(f"缺图应是 image_state=missing：{status} {raw[:180]}")
+        if status != 200 or missing.get("image_state") != "missing" or missing.get("data_url") \
+                or ((missing.get("version") or {}).get("prompt") != "pic"):
+            fail(f"缺图应是 image_state=missing：{status} {raw[:240]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_empty"}})
+        empty = json.loads(raw)
+        if status != 200 or empty.get("image_state") != "none" or empty.get("data_url") or "version" not in empty:
+            fail(f"没有图时应保持 image_state=none：{status} {raw[:200]}")
         prompts = len(box.prompts)
         status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": "mismatch"}, "count": 1})
         if status != 400 or json.loads(raw).get("code") != "library_conflict" or len(box.prompts) != prompts:
@@ -8146,15 +8197,31 @@ def _library_bridge(base: str, box) -> None:
         commit_path = os.path.join(_sandbox.pack_data_dir("kf_bridge"), "commit.json")
         with open(commit_path, encoding="utf-8") as handle:
             committed = json.load(handle)
+        expect = committed.get("expect") if isinstance(committed.get("expect"), dict) else {}
         if "revision" in committed or committed.get("status") != "generated" \
                 or committed.get("resolved_seed") != 196809915860554 \
                 or (committed.get("image") or {}).get("width") != 1024 \
                 or (committed.get("image") or {}).get("height") != 1280 \
-                or not str((committed.get("image") or {}).get("blob") or "").startswith("blobs/"):
+                or not str((committed.get("image") or {}).get("blob") or "").startswith("blobs/") \
+                or set(expect) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
+                or expect.get("lora") != {"mode": "inherit"}:
             fail(f"commit_version 的形状不对：{committed}")
         submitted = json.dumps(box.prompts[-1], ensure_ascii=False)
         if "196809915860554" not in submitted:
             fail("版本种子没有进提交体")
+        for trick, strength, kind in (("strength_int", 1, int), ("strength_float", 0.55, float)):
+            prompts = len(box.prompts)
+            status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": trick}, "count": 1})
+            if status == 400 and json.loads(raw).get("code") == "library_conflict":
+                fail(f"{trick} 被 library_conflict 挡住：{raw[:200]}")
+            if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+                fail(f"{trick} 出图没完成：{status} {[e.get('type') for e in events]} {raw[:200]}")
+            with open(commit_path, encoding="utf-8") as handle:
+                committed = json.load(handle)
+            got = ((committed.get("expect") or {}).get("lora") or {}).get("strength")
+            if committed.get("status") != "generated" or set(committed.get("expect") or {}) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
+                    or type(got) is not kind or got != strength:
+                fail(f"{trick} 的 expect 不对：{committed.get('expect')} status={committed.get('status')}")
     finally:
         if saved is None:
             os.environ.pop("MAS_TOOLPACKS_DIR", None)
