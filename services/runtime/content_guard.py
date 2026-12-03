@@ -2,7 +2,7 @@
 
 对声明 content.rating=adult 的工具强制执行，工具自己的代码改不了也绕不过。
 级别走工具安全策略的 content_guard：strict 是默认（下面这些检查都做），off 跳过审核。
-off 是放宽，要在安装或启用时确认。没配策略时就是 strict。
+off 只跳过检查，仍按清单盖上 rating。off 是放宽，要在安装或启用时确认。没配策略时就是 strict。
 
 module 工具（entry.kind=module）的每次 preview / run，宿主都会：
 1. 调用前 check_inputs：逐个字段查用户/模型给的文字；
@@ -216,7 +216,13 @@ def check_inputs(manifest: dict, values: dict, labels: dict | None = None) -> No
 
 
 def check_output(manifest: dict, result: dict) -> dict:
-    """工具代码返回以后：再查最终提示词，分级一律以清单为准（工具自称 general 也没用）。"""
+    """工具代码返回以后再看一眼，分级一律以清单为准（工具自称 general 也没用）。
+
+    职责：strict 时检查最终提示词。off 时跳过这些检查。两种情况都按清单盖上 rating，不要求工具自己返回。
+    参数：manifest 是工具清单；result 是 run 或 preview 的返回值。
+    返回值：带清单 rating 的结果副本。
+    副作用：结果不是对象、没有提示词、提示词过长，或 strict 下内容不合规时抛 GuardError。不改入参。
+    """
     if not isinstance(result, dict):
         raise GuardError("tool_error", "工具没有返回对象。")
     prompt = result.get("prompt")
@@ -224,19 +230,16 @@ def check_output(manifest: dict, result: dict) -> dict:
         raise GuardError("tool_error", "工具没有返回提示词（prompt）。")
     if len(prompt) > 8000:
         raise GuardError("tool_error", "工具返回的提示词太长。")
-    if not _enforced(manifest):
-        return dict(result)
     info = content(manifest)
-    out = dict(result)
-    if info["rating"] == RATING_ADULT:
-        problem = _rated_problem(_normalize(prompt), info, "最终提示词", "", age_field=False, people=False)
-        if problem:
-            raise problem
-        out["rating"] = RATING_ADULT
-    else:
-        if explicit(prompt):
+    if _enforced(manifest):
+        if info["rating"] == RATING_ADULT:
+            problem = _rated_problem(_normalize(prompt), info, "最终提示词", "", age_field=False, people=False)
+            if problem:
+                raise problem
+        elif explicit(prompt):
             raise GuardError("unsafe_content", "工具拼出的提示词里有露骨或色情内容，不能用来出图。")
-        out["rating"] = RATING_GENERAL
+    out = dict(result)
+    out["rating"] = info["rating"]
     return out
 
 

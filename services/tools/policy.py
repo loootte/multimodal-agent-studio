@@ -530,6 +530,12 @@ def _case_relax() -> None:
                 raise PolicyError("relax", "显式放宽局域网后，回环或局域网的判定不对")
             manifest = {"name": "rated_demo", "content": {"rating": "adult", "min_age": 18, "label": "成人模式"}}
             content_guard.check_inputs(manifest, {"note": "少女"})
+            plain = {"name": "plain_demo", "content": {"rating": "general"}}
+            if content_guard._enforced(plain) or resolve()["content_guard"] != "off":
+                raise PolicyError("relax", "content_guard=off 仍在做检查")
+            stamped = content_guard.check_output(plain, {"prompt": "a plain coat", "summary": "x"})
+            if stamped.get("rating") != "general":
+                raise PolicyError("relax", "关掉审核以后没有按清单盖上 general")
             source = tempfile.mkdtemp(prefix="mas-policy-cmd-")
             folder = os.path.join(source, "mcp_cmd")
             shutil.copytree(os.path.join(root, "toolpacks", "examples", "mcp_echo"), folder)

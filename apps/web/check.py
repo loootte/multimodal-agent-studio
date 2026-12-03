@@ -9156,8 +9156,88 @@ def _tool_install_cases(base: str, case: str | None = None) -> None:
             run(base)
 
 
+_GUARD_OFF_CODE = '''
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def _body():
+    return {
+        "prompt": "a plain coat",
+        "summary": "plain",
+        "fields": {},
+        "used_defaults": [],
+        "local_resource": True,
+        "generation": {
+            "version_id": "ver_off",
+            "model": {"mode": "inherit"},
+            "lora": {"mode": "inherit"},
+            "steps": None,
+            "latent": {"width": 1024, "height": 1024},
+            "seed": 7,
+        },
+    }
+
+
+def run(args, ctx):
+    return _body()
+
+
+def preview(fields, ctx):
+    return _body()
+'''
+
+
+def _guard_off_rating_units() -> None:
+    """content_guard=off 时，已安装工具的 run/preview 可以不返回 rating。宿主仍按清单盖上。"""
+    import module_tools
+    from services.runtime import content_guard
+    from services.tools import policy
+
+    packs = _packs_module()
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    root = tempfile.mkdtemp(prefix="mas-guard-off-")
+    os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+    try:
+        manifest = _naive_manifest("guard_off_plain", "general")
+        manifest["ui"]["panel"] = {
+            "script": "ui/panel.js", "title": "守卫关闭夹具", "mount": "dialog", "comfy_image": True,
+        }
+        manifest["permissions"] = {"ui": True}
+        doc = {"schema": "mas.toolpolicy/1", "global": {"content_guard": "off"}, "packs": {}, "tools": {}}
+        with policy.using(doc):
+            if policy.resolve(tool="guard_off_plain")["content_guard"] != "off" or content_guard._enforced(manifest):
+                fail("测试没有走到 content_guard=off")
+            folder = _naive_tool("guard_off_plain", "general", os.path.join(root, "src"), manifest=manifest, code=_GUARD_OFF_CODE)
+            ui = os.path.join(folder, "ui")
+            os.makedirs(ui, exist_ok=True)
+            with open(os.path.join(ui, "panel.js"), "w", encoding="utf-8") as handle:
+                handle.write("MASPanels.define(function (el, api) { void api; });\n")
+            info = packs.inspect(folder)
+            if info["problems"]:
+                fail(f"守卫关闭夹具不合格：{info['problems']}")
+            packs.install(folder, info["accept"])
+            pack = module_tools.get("guard_off_plain")
+            if pack is None:
+                fail("守卫关闭夹具没有装上")
+            for phase in ("run", "preview"):
+                composed = module_tools.compose(pack, {}, {}, phase=phase)
+                generation = composed.get("generation") if isinstance(composed.get("generation"), dict) else {}
+                if composed.get("rating") != "general" or composed.get("local_resource") is not True \
+                        or generation.get("version_id") != "ver_off" or "rating" not in composed:
+                    fail(f"{phase} 在 content_guard=off 时没有按清单盖上 rating：{composed}")
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("guard off rating ok")
+
+
 PACK_UNITS = {
     "discover": _pack_discover_units,
+    "guard_off": _guard_off_rating_units,
     "path_escape": _path_escape_units,
     "minor": _pack_minor_units,
     "school": _pack_school_units,
