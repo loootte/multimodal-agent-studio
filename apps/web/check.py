@@ -3752,7 +3752,19 @@ class ComfyHandler(BaseHTTPRequestHandler):
             box = self.server.box
             info = {name: {} for name in _workflow_classes() if name not in box.missing_nodes}
             if "LoraLoader" in info:
-                info["LoraLoader"] = {"input": {"required": {"lora_name": [["kf-lora.safetensors"], {}]}}}
+                info["LoraLoader"] = {"input": {"required": {"lora_name": [[
+                    "kf-lora.safetensors",
+                    "chars\\hero.safetensors",
+                    "C:/abs.safetensors",
+                    "../nope.safetensors",
+                    "/root.safetensors",
+                    "a//b.safetensors",
+                ], {}]}}}
+            if "UNETLoader" in info:
+                info["UNETLoader"] = {"input": {"required": {"unet_name": [[
+                    "unet.safetensors",
+                    "sub/unet.safetensors",
+                ], {}]}}}
             self._json(info)
             return
         if parsed.path == "/view":
@@ -7973,6 +7985,66 @@ def library(payload, ctx):
     if op in ("delete_version", "delete_image"):
         keys = body.get("unlink") if isinstance(body.get("unlink"), list) else []
         return {"revision": 4, "unlink": keys}
+    if op == "list_scenes" and body.get("preview") == "thumbs" and root:
+        full = _blob(root, _dot(10, 20, 30))
+        thumb = _blob(root, _dot(200, 10, 10))
+        missing = "cd" * 32
+        return {
+            "revision": 5,
+            "data_url": "data:image/png;base64,U0FORA==",
+            "scenes": [
+                {
+                    "id": "sc_a",
+                    "title": "A",
+                    "description": "d",
+                    "keyframe_count": 3,
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "data_url": "data:image/png;base64,U0FORA==",
+                    "keyframes": [
+                        {
+                            "id": "kf_a",
+                            "title": "A",
+                            "active_version_id": "ver_thumb",
+                            "status": "generated",
+                            "prompt_preview": "p",
+                            "thumb": {
+                                "blob": "blobs/" + thumb + ".png",
+                                "sha256": thumb,
+                                "width": 1,
+                                "height": 1,
+                                "data_url": "data:image/png;base64,U0FORA==",
+                            },
+                            "image": {"blob": "blobs/" + full + ".png"},
+                            "data_url": "data:image/png;base64,U0FORA==",
+                        },
+                        {
+                            "id": "kf_b",
+                            "title": "B",
+                            "active_version_id": "ver_empty",
+                            "status": "pending",
+                            "prompt_preview": "",
+                            "data_url": "data:image/png;base64,U0FORA==",
+                        },
+                        {
+                            "id": "kf_c",
+                            "title": "C",
+                            "active_version_id": "ver_thumbmiss",
+                            "status": "generated",
+                            "prompt_preview": "",
+                            "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                        },
+                    ],
+                },
+                {
+                    "id": "sc_b",
+                    "title": "B",
+                    "description": "",
+                    "keyframe_count": 0,
+                    "updated_at": "2026-01-01T00:00:00Z",
+                },
+            ],
+            "unlink": [],
+        }
     if op == "read_scene" and root:
         scene_id = body.get("scene_id") if isinstance(body.get("scene_id"), str) else ""
         if scene_id == "sc_list":
@@ -8117,23 +8189,29 @@ def _thumb_units() -> None:
         fail("过大的 PNG 不该出小图")
     if server._thumb_limit() != png_thumb.THUMB_MAX_BYTES:
         fail("宿主小图上限和生成时不一致")
-    nested = "data:image/png;base64," + ("A" * 2000)
-    status, body = server._library_http_result({"keyframes": [{"data_url": nested} for _ in range(3)], "note": "n"})
-    if status != 200 or len(body.get("keyframes") or []) != 3:
-        fail(f"多张小图应仍在 12 MiB 内：{status}")
-    # 嵌套 data_url 合计超过 1 MiB、低于 12 MiB：列表小图不能被裸响应上限挡住。
-    piece = "data:image/png;base64," + ("A" * (200 * 1024))
-    status, body = server._library_http_result({"revision": 1, "keyframes": [{"data_url": piece} for _ in range(8)]})
-    if status != 200 or len(body.get("keyframes") or []) != 8:
-        fail(f"超过 1 MiB 的列表小图应放行：{status}")
+    thumb_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (24 * 1024)).decode("ascii")
+    many_rows = {"revision": 1, "keyframes": [{"data_url": thumb_url} for _ in range(60)]}
+    status, body = server._library_http_result(many_rows)
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"没有宿主预览标志时，超过 1 MiB 的 data_url 应拒绝：{status}")
+    status, body = server._library_http_result(many_rows, preview="rows")
+    if status != 200 or len(body.get("keyframes") or []) != 60:
+        fail(f"行上的小图应放到 12 MiB：{status}")
+    status, body = server._library_http_result({"note": thumb_url * 60}, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"其它键上的 data_url 不该放开 12 MiB：{status} {body}")
+    nested_thumb = {"keyframes": [{"thumb": {"data_url": thumb_url * 60}}]}
+    status, body = server._library_http_result(nested_thumb, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"thumb.data_url 不该放开 12 MiB：{status} {body}")
+    fat_thumb = "data:image/png;base64," + base64.b64encode(b"\x00" * (32 * 1024 + 1)).decode("ascii")
+    status, body = server._library_http_result({"keyframes": [{"data_url": fat_thumb}]}, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"超过 32 KiB 的行小图应拒绝：{status} {body}")
     bare = "x" * (server._LIBRARY_RESPONSE_MAX + 20)
-    status, body = server._library_http_result({"note": bare, "keyframes": [{"data_url": "data:image/png;base64,QQ=="}]})
+    status, body = server._library_http_result({"note": bare, "keyframes": [{"data_url": thumb_url}]}, preview="rows")
     if status != 400 or body.get("code") != "response_too_large":
-        fail(f"去掉 data_url 后仍超过 1 MiB 应拒绝：{status} {body}")
-    huge_url = "data:image/png;base64," + ("A" * (3 * 1024 * 1024))
-    status, body = server._library_http_result({"keyframes": [{"data_url": huge_url} for _ in range(5)]})
-    if status != 400 or body.get("code") != "response_too_large":
-        fail(f"多张预览超过 12 MiB 应拒绝：{status}")
+        fail(f"去掉行预览后仍超过 1 MiB 应拒绝：{status} {body}")
 
     directory = tempfile.mkdtemp(prefix="mas-thumb-")
     saved_data = sandbox.DATA_DIR
@@ -8304,6 +8382,23 @@ def _library_thumb_http(base: str) -> None:
             or data_url(full_bytes) in raw or "FULLPROMPT-SHOULD-NOT-LEAK" in raw \
             or added.strip() != "read_scene scene_id":
         fail(f"列表没有只贴 thumb.blob：{status} {added!r} {frames.get('kf_c', {}).get('image_state')}")
+    before = bodies()
+    status, raw = request(
+        "POST", base + "/api/tools/kf_bridge/library",
+        {"op": "list_scenes", "body": {"preview": "thumbs"}},
+    )
+    listed = json.loads(raw)
+    scenes = listed.get("scenes") or []
+    added = bodies()[len(before):]
+    first_frames = (scenes[0].get("keyframes") if scenes else None) or []
+    thumb_sha = ((first_frames[0].get("thumb") or {}) if first_frames else {}).get("sha256")
+    if status != 200 or len(scenes) != 2 or "keyframes" in scenes[1] \
+            or len(first_frames) != 3 or not thumb_sha \
+            or first_frames[0].get("data_url") != data_url(blob_bytes(thumb_sha)) \
+            or first_frames[1].get("data_url") or first_frames[2].get("image_state") != "missing" \
+            or first_frames[2].get("data_url") or "U0FORA" in raw or data_url(full_bytes) in raw \
+            or "read_version" in added or added.strip() != "list_scenes preview":
+        fail(f"list_scenes 没有只贴每行小图：{status} {added!r}")
     blob_keys = ["blobs/" + "ab" * 32 + ".png", "blobs/" + "cd" * 32 + ".png"]
     for op in ("delete_version", "delete_image"):
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": op, "body": {"unlink": blob_keys}})
@@ -8343,12 +8438,16 @@ def _library_bridge(base: str, box) -> None:
     if "event.reason" not in script or "RUN_FAILED_REASON" not in script or "种子超出范围。" not in script:
         fail("runFormTool 没有按 reason 显示中文")
     big = "x" * (server._LIBRARY_RESPONSE_MAX + 50)
+    full_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (2 * 1024 * 1024)).decode("ascii")
     over, over_body = server._library_http_result({"note": big})
-    under, under_body = server._library_http_result({"data_url": "data:image/png;base64," + big[: server._LIBRARY_RESPONSE_MAX]})
-    fat, fat_body = server._library_http_result({"note": big, "data_url": "data:image/png;base64,QQ=="})
-    if over != 400 or over_body.get("code") != "response_too_large" or under != 200 or "data_url" not in under_body \
+    smuggled, smuggled_body = server._library_http_result({"data_url": full_url})
+    hosted, hosted_body = server._library_http_result({"data_url": full_url}, preview="version")
+    fat, fat_body = server._library_http_result({"note": big, "data_url": full_url}, preview="version")
+    if over != 400 or over_body.get("code") != "response_too_large" \
+            or smuggled != 400 or smuggled_body.get("code") != "response_too_large" \
+            or hosted != 200 or "data_url" not in hosted_body \
             or fat != 400 or fat_body.get("code") != "response_too_large":
-        fail(f"library 响应上限不对：{over} {over_body} {under} {fat} {fat_body}")
+        fail(f"library 响应上限不对：{over} {over_body} {smuggled} {hosted} {fat} {fat_body}")
     sid = "s_" + "ab" * 16
     mid = "m_" + "cd" * 16
 
@@ -8445,6 +8544,13 @@ def _library_bridge(base: str, box) -> None:
         if status != 200 or assets.get("slot") not in ("unet", "checkpoint") or not isinstance(assets.get("models"), list) \
                 or not isinstance(assets.get("loras"), list) or "http" in raw or "token" in raw or _ops_text("kf_bridge") != before:
             fail(f"assets 应由宿主回答且不起沙箱：{status} {raw[:300]}")
+        loras = assets.get("loras") or []
+        models = assets.get("models") or []
+        if "kf-lora.safetensors" not in loras or "chars/hero.safetensors" not in loras \
+                or "chars\\hero.safetensors" in loras or "C:/abs.safetensors" in loras \
+                or "../nope.safetensors" in loras or "/root.safetensors" in loras or "a//b.safetensors" in loras \
+                or any("/" in name or "\\" in name for name in models):
+            fail(f"LoRA 列表应保留相对子目录并丢掉绝对路径，模型名仍不带分隔符：{loras} {models}")
         for path in ("/api/tools/kf_no_write/library", "/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
                      "/api/tools/character_image/library", "/api/tools/prompt_from_image/library",
                      "/api/tools/no_such_tool/library"):

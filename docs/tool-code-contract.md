@@ -68,11 +68,11 @@ my_tool/
 
 `read_version` 仍只贴一张全图：宿主读 `version.image.blob`（文件不超过 8 MiB），响应里恰好一个顶层 `data_url`。不读 `image.thumb`。
 
-`read_scene` 的每个关键帧在 Active 版本有缩略图时带 `thumb`（`blob`、`sha256`、`width`、`height`），不带全图 blob，库也不带 `data_url`。宿主只按 `keyframes[i].thumb.blob` 贴该行的 `data_url`（`data:image/png;base64,...`）。文件不在是该行 `image_state=missing`，超过 32 KiB 是 `too_large`，都不编码。没有 `thumb` 的帧不贴 `data_url`，面板继续显示状态文字。不为列表调用 `read_version`，也不打开全图。
+`read_scene` 和成功的 `list_scenes` 一样贴小图。`read_scene` 的行在 `keyframes`。`list_scenes` 每个场景在原有字段之外带 `keyframes`，行与 `read_scene` 相同；没有 `keyframes` 的场景原样留下。宿主只按该行 `thumb.blob` 贴 `data_url`（`data:image/png;base64,...`）。sha 必须等于路径。文件不在是该行 `image_state=missing`，超过 32 KiB 是 `too_large`，都不编码。没有 `thumb` 的帧不贴 `data_url`。不为列表调用 `read_version`，也不打开全图。
 
-生成成功且即将以 `generated` 提交 `image` 时，宿主另写一份小 PNG 到同一 `blobs/<sha256>.png`（先 fsync），并放进同一次 `commit_version` 的 `image.thumb`：`{blob, sha256, width, height}`，`blob` 与 `sha256` 一致。最长边 160。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。旧库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`delete_version` / `delete_image` 在面板白名单里；`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。
+任何 library 操作在贴预览之前，先丢掉沙箱结果里每一层 `data_url`（包括 `thumb.data_url`）。没有宿主预览时响应不超过 1 MiB，沙箱自己的 `data_url` 不能把上限放到 12 MiB。12 MiB 只用于宿主贴上的两类预览：`read_version` 的那一张顶层全图（文件不超过 8 MiB），以及 `read_scene` / `list_scenes` 行上的小图（每张文件不超过 32 KiB）。其它键上的 `data_url` 不算这类预览。
 
-响应大小：去掉每一层 `data_url` 之后仍不超过 1 MiB。带了预览（一张全图，或列表里多张不超过 32 KiB 的小图）时，整段 HTTP 不超过 12 MiB。
+生成成功且即将以 `generated` 提交 `image` 时，宿主另写一份小 PNG 到同一 `blobs/<sha256>.png`（先 fsync），并放进同一次 `commit_version` 的 `image.thumb`：`{blob, sha256, width, height}`，`blob` 与 `sha256` 一致。最长边 160。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。旧库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`delete_version` / `delete_image` 在面板白名单里；`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。LoRA 的 `listed_names` 保留 Comfy 相对子目录并把 `\` 收成 `/`；模型名仍丢掉带分隔符的项。不在这份列表里的 LoRA 名仍是 `lora_not_listed`。
 
 ### `local_resource`
 
@@ -204,7 +204,7 @@ def preview(fields, ctx):
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
-| `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且沙箱能调用 `library` 的已安装工具；否则 404。`commit_version` 为 400 `host_only`。`delete_version` 与 `delete_image` 在面板白名单里。`read_version` 贴全图；`read_scene` 只按每帧 `thumb.blob` 贴小图 `data_url` |
+| `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且沙箱能调用 `library` 的已安装工具；否则 404。`commit_version` 为 400 `host_only`。`delete_version` 与 `delete_image` 在面板白名单里。先丢掉沙箱 `data_url`。`read_version` 贴全图；`read_scene` 与 `list_scenes` 只按每行 `thumb.blob` 贴小图。没有宿主预览时响应 1 MiB；12 MiB 只给上述宿主预览 |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |
 
 旧接口 `/api/character`、`/api/character/preview`、`/api/sessions/<id>/character` 保留，等于 `character_image` 的这三个。

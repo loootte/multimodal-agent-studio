@@ -263,6 +263,20 @@ def _check_keyframe_workflow() -> None:
     kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "lora-a.safetensors", "strength": 0.55}))
     if problem or type(kept["lora"]["strength"]) is not float or kept["lora"]["strength"] != 0.55:
         comfy_poc.fail(f"LoRA 强度 0.55 没有原样留下：{kept} {problem}")
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "chars\\hero.safetensors", "strength": 1}))
+    if problem or kept["lora"]["name"] != "chars/hero.safetensors":
+        comfy_poc.fail(f"LoRA 相对路径没有收成正斜杠：{kept} {problem}")
+    for bad_name in ("../nope.safetensors", "C:/no.safetensors", "/root.safetensors", "a//b.safetensors", "foo/../bar.safetensors"):
+        _kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": bad_name, "strength": 1}))
+        if not problem:
+            comfy_poc.fail(f"非法 LoRA 路径被收下了：{bad_name}")
+    _kept, problem = normalize_generation(dict(
+        base_gen,
+        model={"mode": "set", "kind": "unet", "name": "dir/unet.safetensors"},
+        lora={"mode": "inherit"},
+    ))
+    if not problem:
+        comfy_poc.fail("带分隔符的模型名被收下了")
     for bad_lora, bad_latent in (
         ({"mode": "set", "name": "lora-a.safetensors", "strength": 3}, None),
         ({"mode": "set", "name": "lora-a.safetensors", "strength": True}, None),
@@ -285,8 +299,16 @@ def _check_keyframe_workflow() -> None:
 
     def info(self):
         return {
-            "UNETLoader": {"input": {"required": {"unet_name": [["unet-a.safetensors"], {}]}}},
-            "LoraLoader": {"input": {"required": {"lora_name": [["lora-a.safetensors"], {}]}}},
+            "UNETLoader": {"input": {"required": {"unet_name": [[
+                "unet-a.safetensors",
+                "dir/unet.safetensors",
+            ], {}]}}},
+            "LoraLoader": {"input": {"required": {"lora_name": [[
+                "lora-a.safetensors",
+                "chars\\hero.safetensors",
+                "C:/no.safetensors",
+                "../nope.safetensors",
+            ], {}]}}},
         }
 
     comfy_client.ComfyClient.submit = submit
@@ -343,6 +365,26 @@ def _check_keyframe_workflow() -> None:
         blocked = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": too_big})
         if captured or (blocked.get("error") or {}).get("reason") != "seed_out_of_range":
             comfy_poc.fail(f"超过 2**53-1 的种子仍被提交：{blocked} {len(captured)}")
+        sample = info(None)
+        loras = comfy_client.listed_names(sample, "LoraLoader", "lora_name")
+        models = comfy_client.listed_names(sample, "UNETLoader", "unet_name")
+        if loras != ["lora-a.safetensors", "chars/hero.safetensors"] or models != ["unet-a.safetensors"]:
+            comfy_poc.fail(f"LoRA 相对路径或模型过滤不对：{loras} {models}")
+        captured.clear()
+        nested = dict(generation, lora={"mode": "set", "name": "chars\\hero.safetensors", "strength": 0.55})
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
+        if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars/hero.safetensors":
+            comfy_poc.fail("反斜杠 LoRA 名没有收成正斜杠再提交")
+        captured.clear()
+        missing = dict(generation, lora={"mode": "set", "name": "not-listed.safetensors", "strength": 1})
+        refused = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": missing})
+        if captured or (refused.get("error") or {}).get("reason") != "lora_not_listed":
+            comfy_poc.fail(f"列表外的 LoRA 仍被提交：{refused} {len(captured)}")
+        captured.clear()
+        hidden = dict(generation, model={"mode": "set", "kind": "unet", "name": "dir/unet.safetensors"})
+        refused = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": hidden})
+        if captured or (refused.get("error") or {}).get("reason") != "template_rejected":
+            comfy_poc.fail(f"带分隔符的模型名被收下了：{refused} {len(captured)}")
     finally:
         comfy_client.ComfyClient.submit = real_submit
         comfy_client.ComfyClient.object_info = real_info

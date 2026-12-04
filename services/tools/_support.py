@@ -120,7 +120,10 @@ def normalize_generation(value):
     elif lora_mode == "set":
         name = lora.get("name")
         strength = lora.get("strength")
-        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+        if not isinstance(name, str) or not name:
+            return None, "LoRA 名不合格。"
+        name = name.replace("\\", "/")
+        if not comfy_client._relative_lora_name(name):
             return None, "LoRA 名不合格。"
         # 保留原来的 int 或 float。不要 float()：1 和 1.0 在库里不是同一个值。
         if isinstance(strength, bool) or not isinstance(strength, (int, float)):

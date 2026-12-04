@@ -726,16 +726,70 @@ class ComfyClient:
 
 
 def listed_names(info: dict, class_type: str, field: str) -> list[str]:
-    """从 /object_info 取出某个输入的文件名列表。格式是 [名字列表, 选项]。"""
+    """从 /object_info 取出某个输入的文件名列表。格式是 [名字列表, 选项]。
+
+    职责：模型名仍丢掉含 ``/`` 或 ``\\`` 的项。只有 ``LoraLoader`` 的 ``lora_name`` 保留
+    Comfy 相对子目录，并把 ``\\`` 收成 ``/``。不扫磁盘，不收绝对路径。
+    参数：``info`` 是 object_info；``class_type`` 与 ``field`` 是节点和输入名。
+    返回值：按原顺序去重后的名字。列表不存在时为空。
+    副作用：无。
+    """
     node = info.get(class_type) if isinstance(info, dict) else None
     if not isinstance(node, dict):
         return []
     required = node.get("input") if isinstance(node.get("input"), dict) else {}
     required = required.get("required") if isinstance(required.get("required"), dict) else {}
     spec = required.get(field)
-    if isinstance(spec, list) and spec and isinstance(spec[0], list):
-        return [item for item in spec[0] if isinstance(item, str) and item and "/" not in item and "\\" not in item]
-    return []
+    if not (isinstance(spec, list) and spec and isinstance(spec[0], list)):
+        return []
+    if class_type == "LoraLoader" and field == "lora_name":
+        return _lora_listed_names(spec[0])
+    return [item for item in spec[0] if isinstance(item, str) and item and "/" not in item and "\\" not in item]
+
+
+def _lora_listed_names(names) -> list[str]:
+    """留下 LoRA 的相对子目录名。
+
+    职责：``\\`` 收成 ``/``，与提交工作流时使用的名字一致。丢掉空串、``..``、
+    绝对路径、盘符、开头或连续的分隔符、控制字符。
+    参数：``names`` 是 object_info 里的名字列表。
+    返回值：规范化后的名字，顺序不变，重复的只留第一次。
+    副作用：无。
+    """
+    found = []
+    seen = set()
+    if not isinstance(names, list):
+        return found
+    for item in names:
+        if not isinstance(item, str) or not item:
+            continue
+        name = item.replace("\\", "/")
+        if not _relative_lora_name(name) or name in seen:
+            continue
+        seen.add(name)
+        found.append(name)
+    return found
+
+
+def _relative_lora_name(name: str) -> bool:
+    """这个名字是不是 Comfy 模型目录下的相对路径。
+
+    职责：允许 ``子目录/文件.safetensors``。调用前要把反斜杠换成正斜杠。
+    参数：``name`` 是已经规范化的名字。
+    返回值：可以放进列表时为 True。
+    副作用：无。
+    """
+    if not name or name.startswith("/") or "//" in name:
+        return False
+    if len(name) >= 2 and name[0].isalpha() and name[1] == ":":
+        return False
+    for char in name:
+        if ord(char) < 32 or ord(char) == 127:
+            return False
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or ":" in part for part in parts):
+        return False
+    return True
 
 
 def upload(base: str, path: str) -> str:
