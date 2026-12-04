@@ -20,6 +20,7 @@ import time
 import content_guard
 import module_tools
 import image_run
+import character_png
 import memory_api
 import schedule_api
 import skill_page
@@ -50,6 +51,38 @@ from services.runtime.budget import Budget
 from services.runtime.loop import run as runtime_run
 from services.runtime.skills import catalog_suffix
 from services.runtime import agents
+try:
+    from services.runtime import disclose as disclose_mod
+except ImportError:
+    class _DiscloseMissing:
+        """基线树引用了尚未入库的 disclose。没有该模块时不打开本地正文，完成消息按原文返回。"""
+
+        ACK_FULL = "disclose_full"
+        TOOL = "disclose_local_text"
+        MODES = ("redacted", "full")
+        PURPOSES = ("answer",)
+
+        @staticmethod
+        def reverse(text, _alias):
+            return text or ""
+
+        @staticmethod
+        def apply(_text, _mode):
+            return "", {}
+
+        @staticmethod
+        def allowed_texts(_result):
+            return []
+
+        @staticmethod
+        def public_result(**_kwargs):
+            return {
+                "ok": False,
+                "tool": "disclose_local_text",
+                "error": {"code": "tool_error", "message": "这个功能还不可用。"},
+            }
+
+    disclose_mod = _DiscloseMissing()
 from services.runtime import injection
 from store import StoreError, new_id
 
@@ -65,6 +98,8 @@ SYSTEM = (
     "用户提交后你只会收到句柄、种类和大小。"
     "查看本会话内容调用 list_local_content。丢掉一枚句柄调用 forget_local_content。"
     "检索本会话附件、本地内容和生成结果调用 retrieve_local，传入 query。结果带来源标识和可打开的地址，没有正文。"
+    "需要看见本地文字时调用 disclose_local_text，传入 content_handle；默认 mode=redacted。"
+    "每次打开都要用户确认。未确认时你看不到正文。文件句柄不能用这个工具。"
     "只读演示查询调用 lookup_demo，传入 topic。"
     "要用文字句柄出图时，再调用 generate_image。一次调用只生成一张。"
     "请求意味着多张图片时（不管有没有写出数字），第一步就调用 plan_images 报出总张数，"
@@ -132,6 +167,7 @@ _WEB_TOOLS = (
     "list_local_content",
     "forget_local_content",
     "retrieve_local",
+    "disclose_local_text",
     "generate_image",
     "plan_images",
     "build_skill_page",
@@ -175,7 +211,26 @@ _HINTS = {
     "handle_not_found": "换一个本会话的文字句柄（list_local_content 能列出），或重新输入提示词。",
     "handle_expired": "这枚句柄已过期或被撤销：请调用 accept_local_content 重新收下内容，或在资源面板「复用」这条内容换一枚新句柄。",
     "handle_forbidden": "出图要用 purpose=image_prompt 的句柄；keep 只存不用。需要时调用 accept_local_content（purpose=image_prompt）。",
+    "user_declined": "你没有同意打开这段本地文字，正文没有发给模型。",
 }
+# 工作流校验失败说明 ComfyUI 已经连上，不能再建议「确认已启动」。
+_WORKFLOW_VALIDATION_HINT = "这是工作流校验失败，不是没连上 ComfyUI。核对模型或 LoRA 名是否和本机列表里的原始项完全一致。"
+
+
+def _comfy_hint(code: str, message: str) -> str | None:
+    """按错误码选给出图失败的建议。
+
+    职责：``Prompt outputs failed validation`` / ``Value not in list`` 用校验提示。
+    其它 ``comfyui_error`` 仍提示确认本机 ComfyUI 已启动。
+    参数：``code`` 是错误码；``message`` 是已经给用户看的说明。
+    返回值：建议文字。没有对应建议时为 None。
+    副作用：无。
+    """
+    if code == "comfyui_error" and (
+        "Prompt outputs failed validation" in message or "Value not in list" in message
+    ):
+        return _WORKFLOW_VALIDATION_HINT
+    return _HINTS.get(code)
 _HANDLE_CODES = ("handle_not_found", "handle_expired", "handle_forbidden")
 
 
@@ -217,6 +272,9 @@ class Run:
         # 14.E：定时任务那一轮的上下文（任务编号、句柄、张数、预算、确认超时）；普通对话是 None。
         self.job: dict | None = None
         self._stop_code: str | None = None
+        # 15.C：本轮已确认披露的文本（出口检查白名单）和可逆占位符映射（只在本机）。
+        self._disclosed_texts: list[str] = []
+        self._disclose_alias: dict[str, str] = {}
 
     def begin_content_wait(self, kind: str = "text") -> None:
         self._content_ready.clear()
@@ -503,12 +561,31 @@ def submit_confirm(app, run_id: str, allowed, acknowledge=None) -> dict:
         raise RequestError(409, "not_waiting", "现在没有在等待确认。")
     outcome = run.offer_confirm(bool(allowed), acknowledge if isinstance(acknowledge, str) else None)
     if outcome == "ack_required":
+        needed = None
+        with run._confirm_lock:
+            needed = run._confirm_requires
+        if needed == disclose_mod.ACK_FULL:
+            telemetry.record("security.disclose_ack_missing", trace_id=run.run_id, run_id=run.run_id)
+            raise RequestError(
+                409, "acknowledge_required",
+                "打开本地文字原文需要再确认一次（acknowledge=disclose_full）。",
+            )
         # 12.G：高危组合（读本地 + 联网）只点一次「确认」不算，界面要再确认一次后果。
         telemetry.record("security.high_risk_ack_missing", trace_id=run.run_id, run_id=run.run_id)
         raise RequestError(409, "acknowledge_required", "这是读本地内容又联网的高危操作，需要再确认一次（acknowledge=high_risk）。")
     if outcome != "ok":
         raise RequestError(409, "not_waiting", "现在没有在等待确认。")
     return {"ok": True}
+
+
+def _run_bodies(app, session_id, run):
+    """对话通道用的本地正文索引。disclose 模块不在这棵树里时，和原来的出口检查一样。"""
+    bodies = schedule_api.egress_bodies(app, session_id)
+    exempt = getattr(egress, "exempt_bodies", None)
+    live = getattr(egress, "LiveBodies", None)
+    if exempt is None or live is None:
+        return bodies
+    return live(lambda: exempt(bodies, getattr(run, "_disclosed_texts", None)))
 
 
 def add_attachment(app, session_id: str, encoded, media_type, name="") -> dict:
@@ -917,7 +994,7 @@ def _generate_text_turn(
             budget=delegator.budget if multi else _job_budget(job) if job is not None else Budget(steps=24, time_sec=max(120.0, float(app.timeout_sec))),  # 连续出图：列出句柄 + 多次 generate_image + 收尾
             run_id=run.run_id,
             artifacts=_session_artifacts(app, session_id, session),
-            local_bodies=schedule_api.egress_bodies(app, session_id),
+            local_bodies=_run_bodies(app, session_id, run),
             base_url=provider["base_url"],
             compaction=_compaction_settings(app),
             archive=archive,
@@ -1331,7 +1408,7 @@ def _follow_local_tool(app, session_id, message_id, run, provider, user_text, to
 def _apply_local_tool(app, session_id, message_id, run, tool_call) -> str | None:
     name = tool_call.get("name") if isinstance(tool_call, dict) else ""
     denied = authorize_tool(name) if name in ("list_local_content", "retrieve_local", "forget_local_content",
-                                              *_MEMORY_TOOLS, *_SCHEDULE_TOOLS) else None
+                                              "disclose_local_text", *_MEMORY_TOOLS, *_SCHEDULE_TOOLS) else None
     ok = denied is None
     if denied:  # 12.D：清单没声明它要的权限（例如被改过），不碰会话存储
         result = denied
@@ -1359,6 +1436,14 @@ def _apply_local_tool(app, session_id, message_id, run, tool_call) -> str | None
         if handle:
             result["handle"] = handle
         arguments = {"content_handle": handle} if handle else {}
+    elif name == "disclose_local_text":
+        raw = tool_call.get("arguments") if isinstance(tool_call.get("arguments"), dict) else {}
+        handle = raw.get("content_handle") if isinstance(raw.get("content_handle"), str) else ""
+        mode = raw.get("mode") if raw.get("mode") in disclose_mod.MODES else "redacted"
+        purpose = raw.get("purpose") if raw.get("purpose") in disclose_mod.PURPOSES else "answer"
+        result = _disclose_local_text(app, session_id, run, handle, mode, purpose)
+        ok = bool(result.get("ok"))
+        arguments = {"content_handle": handle, "mode": mode, "purpose": purpose}
     elif name in _MEMORY_TOOLS:
         raw = tool_call.get("arguments") if isinstance(tool_call.get("arguments"), dict) else {}
         result = memory_api.host(app, session_id, run.run_id).call(name, raw)
@@ -1398,6 +1483,64 @@ def _apply_local_tool(app, session_id, message_id, run, tool_call) -> str | None
     return "本地工具结果 " + name + " " + json.dumps(result, ensure_ascii=False)
 
 
+def _disclose_local_text(app, session_id, run, handle: str, mode: str, purpose: str) -> dict:
+    """15.C：确认之后打开文字盲盒。文件句柄拒绝。未确认走不到这里。"""
+    if not handle:
+        return {
+            "ok": False,
+            "tool": disclose_mod.TOOL,
+            "error": {"code": "handle_not_found", "message": HUMAN["handle_not_found"]},
+        }
+    app.sessions.allow_tool(session_id, handle, disclose_mod.TOOL)
+    record, code = app.sessions.resolve_content(
+        session_id, handle, tool=disclose_mod.TOOL, run_id=getattr(run, "run_id", None), consume=False,
+    )
+    if code != "ok" or record is None:
+        _audit_disclose(run, session_id, handle, mode, purpose, granted=False, error_code=code)
+        return {
+            "ok": False,
+            "tool": disclose_mod.TOOL,
+            "error": {"code": code, "message": HUMAN.get(code) or HUMAN["handle_forbidden"]},
+        }
+    if record.get("kind") == "file" or not isinstance(record.get("text"), str) or not record.get("text"):
+        _audit_disclose(run, session_id, handle, mode, purpose, granted=False, error_code="handle_forbidden")
+        return {
+            "ok": False,
+            "tool": disclose_mod.TOOL,
+            "error": {"code": "handle_forbidden", "message": "这个工具只能打开文字句柄，不能打开文件。"},
+        }
+    payload, aliases = disclose_mod.apply(record["text"], mode)
+    result = disclose_mod.public_result(handle=handle, mode=mode, purpose=purpose, payload=payload, aliases=aliases)
+    texts = getattr(run, "_disclosed_texts", None)
+    if texts is None:
+        run._disclosed_texts = texts = []
+    texts.extend(disclose_mod.allowed_texts(result))
+    mapping = getattr(run, "_disclose_alias", None)
+    if mapping is None:
+        run._disclose_alias = mapping = {}
+    mapping.update(aliases)
+    _audit_disclose(run, session_id, handle, mode, purpose, granted=True, char_count=len(record["text"]))
+    return result
+
+
+def _audit_disclose(run, session_id, handle, mode, purpose, *, granted: bool, error_code=None, char_count=None) -> None:
+    fields = {
+        "tool": disclose_mod.TOOL,
+        "mode": mode if mode in disclose_mod.MODES else "redacted",
+        "purpose": purpose if purpose in disclose_mod.PURPOSES else "answer",
+        "handle_id_prefix": (handle or "")[:6] or None,
+        "session_id": session_id,
+        "run_id": getattr(run, "run_id", None),
+    }
+    fields["trace_id"] = getattr(run, "run_id", None)
+    if granted:
+        fields["char_count"] = int(char_count or 0)
+        telemetry.record("security.disclose_granted", **fields)
+    else:
+        fields["error_code"] = error_code or "user_declined"
+        telemetry.record("security.disclose_denied", **fields)
+
+
 def _ask(app, session_id, message_id, run, provider, messages, hide_text: bool) -> tuple[dict | None, str]:
     parts: list[str] = []
     tool_call = None
@@ -1414,7 +1557,7 @@ def _ask(app, session_id, message_id, run, provider, messages, hide_text: bool) 
         timeout_sec=app.timeout_sec,
         cancel=run.cancel,
         artifacts=_session_artifacts(app, session_id, session),
-        local_bodies=app.sessions.local_bodies(session_id),
+        local_bodies=_run_bodies(app, session_id, run),
         base_url=provider["base_url"],
     ):
         kind = event.get("type")
@@ -1496,6 +1639,7 @@ def _fail_status(app, session_id, message_id, run, exc: GatewayError) -> str:
 
 
 def _complete(app, session_id, message_id, run, text: str) -> None:
+    text = disclose_mod.reverse(text or "", getattr(run, "_disclose_alias", None))
     _push_image_config(app, session_id, message_id, run)
     app.sessions.update_message(session_id, message_id, text=text, status="completed", error=None)
     app.sessions.refresh_memory(session_id)
@@ -1505,6 +1649,27 @@ def _complete(app, session_id, message_id, run, text: str) -> None:
         "message_id": message_id,
         "run_id": run.run_id,
     })
+
+
+# local_resource 出图失败时 run.failed 可以带的 reason。聊天记录里的 message 仍用原来的 message，不改。
+_RUN_REASONS = frozenset({
+    "comfy_unreachable", "workflow_missing", "missing_nodes", "comfy_rejected", "comfy_timeout",
+    "cancelled", "template_rejected", "model_not_listed", "lora_not_listed", "model_slot_mismatch",
+    "lora_slot_missing", "blob_copy_failed", "seed_out_of_range", "hash_mismatch",
+    "immutable_mismatch", "image_too_large",
+})
+
+
+def _run_reason(plan, error: dict | None, *, cancelled: bool = False) -> str | None:
+    """只有 local_resource 这条路径给 run.failed 加 reason。角色面板的事件形状保持原样。"""
+    if not isinstance(plan, dict) or plan.get("local_resource") is not True:
+        return None
+    if cancelled:
+        return "cancelled"
+    reason = error.get("reason") if isinstance(error, dict) else None
+    if isinstance(reason, str) and reason in _RUN_REASONS:
+        return reason
+    return None
 
 
 def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, text: str) -> None:
@@ -1519,7 +1684,7 @@ def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, 
         error={"code": error.code, "message": error.message, "retryable": retryable},
     )
     app.sessions.refresh_memory(session_id)
-    run.push({
+    event = {
         "type": EVENT_RUN_FAILED,
         "code": error.code,
         "message": error.message,
@@ -1527,7 +1692,11 @@ def _fail(app, session_id: str, message_id: str, run: Run, error: GatewayError, 
         "text": text,
         "message_id": message_id,
         "run_id": run.run_id,
-    })
+    }
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and reason:
+        event["reason"] = reason
+    run.push(event)
 
 
 def _finish_image(app, session_id: str, message_id: str, run: Run, text: str, tool_call: dict) -> str:
@@ -1804,6 +1973,10 @@ def _execute_module_tool(app, session_id, run, name, arguments) -> dict:
         composed = module_tools.compose(pack, args, _tool_config(app, name))
     except content_guard.GuardError as exc:
         return {"ok": False, "tool": name, "executed": False, "error": exc.public()}
+    if composed.get("local_resource") is True:
+        # 库里的提示词不回给模型：不带 prompt，不 _stage，不 add_content。与 comfy_image 无关。
+        return {"ok": False, "tool": name, "executed": False,
+                "error": {"code": "panel_only", "message": "这个工具只在侧栏面板里生成，不会返回已保存的提示词。"}}
     rating = composed["rating"]
     handle = _stage(run, composed["prompt"], source, rating if rated else None)
     print(f"module tool {name} {run.run_id} {handle} {source} {len(composed['prompt'])} {rating}", file=sys.stderr)
@@ -1824,6 +1997,95 @@ def _execute_character(app, session_id, run, arguments) -> dict:
 def start_character(app, session_id: str, body) -> Run:
     """旧接口 /api/sessions/<id>/character：等于 character_image 的表单出图。"""
     return start_form_tool(app, session_id, "character_image", body)
+
+
+_CHARACTER_TOOL = "character_image_adult"
+_SEED_MAX = 2**31 - 1
+
+
+def _form_character(name: str, body, seed, count: int):
+    """角色表单才收 character。表单文字用已经过内容检查的那一份，不采用对象里的第二份。"""
+    if name != _CHARACTER_TOOL:
+        return None
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        if seed > _SEED_MAX or seed + count - 1 > _SEED_MAX:
+            raise RequestError(400, "invalid_parameter", "种子太大了。")
+    raw = body.get("character") if isinstance(body, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RequestError(400, "invalid_parameter", "角色资料要是对象。")
+    try:
+        encoded = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise RequestError(400, "invalid_parameter", "角色资料要是对象。") from exc
+    if len(encoded) > 20000:
+        raise RequestError(400, "invalid_parameter", "角色资料太大。")
+    try:
+        meta = character_png.build_meta(raw, body.get("fields") if isinstance(body, dict) else {})
+    except character_png.MetaError as exc:
+        raise RequestError(400, "invalid_parameter", exc.message) from exc
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        meta["seed"] = seed
+    return meta
+
+
+def _character_image_meta(template, index: int, planned, previous):
+    if not isinstance(template, dict):
+        return None
+    meta = dict(template)
+    fields = template.get("fields")
+    if isinstance(fields, dict):
+        meta["fields"] = dict(fields)
+    if isinstance(planned, int) and not isinstance(planned, bool):
+        meta["seed"] = planned
+    if index <= 0:
+        return meta
+    if isinstance(previous, int) and not isinstance(previous, bool):
+        meta["parent_seed"] = previous
+    else:
+        meta.pop("parent_seed", None)
+    return meta
+
+
+def _artifact_seed(session_id: str, artifact_id: str):
+    try:
+        record = image_run.artifact_store().get(session_id, artifact_id) or {}
+    except Exception as exc:
+        print(f"character png seed skipped {type(exc).__name__}", file=sys.stderr)
+        return None
+    seed = record.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= _SEED_MAX:
+        return None
+    return seed
+
+
+def _png_target(path: str, media) -> bool:
+    if isinstance(media, str) and media.startswith("image/") and media not in ("image/png", "image/x-png"):
+        return False
+    return path.lower().endswith(".png") or media in ("image/png", "image/x-png")
+
+
+def _stamp_character_png(session_id: str, result: dict, meta: dict, run) -> None:
+    """打完 adult_ 前缀后再写入。失败只记一行，不让已经生成的图作废。"""
+    artifact_id = str((result or {}).get("artifact_id") or "")
+    stamped = dict(meta)
+    fields = meta.get("fields")
+    if isinstance(fields, dict):
+        stamped["fields"] = dict(fields)
+    if artifact_id:
+        actual = _artifact_seed(session_id, artifact_id)
+        if actual is not None:
+            stamped["seed"] = actual
+        try:
+            path, media = image_run.open_artifact(session_id, artifact_id)
+            if path and _png_target(path, media):
+                character_png.embed_file(path, stamped)
+        except Exception as exc:
+            print(f"character png stamp failed {type(exc).__name__}", file=sys.stderr)
+    seed = stamped.get("seed")
+    if isinstance(seed, int) and not isinstance(seed, bool) and 0 <= seed <= _SEED_MAX:
+        run._last_image_seed = seed
 
 
 def start_form_tool(app, session_id: str, name: str, body) -> Run:
@@ -1868,10 +2130,37 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
         composed = module_tools.compose(pack, body.get("fields") or {}, _tool_config(app, name))
     except content_guard.GuardError as exc:
         raise RequestError(400, exc.code, exc.message) from exc
+    # local_resource：缺省仍按上面解析。remote 直接拒绝，不进可以改成 confirm 的第三方路径；
+    # count 不是 1 也不收成一张。privacy 即使传来 chat 也改成 local，不因此 400。
+    local_resource = composed.get("local_resource") is True
+    if local_resource:
+        if backend == "remote":
+            raise RequestError(400, "local_prompt_remote_refused", "这次出图只能用本机 ComfyUI，不能发给第三方。")
+        if count != 1:
+            raise RequestError(400, "invalid_parameter", "这次只能出 1 张。")
+        privacy = "local"
+        backend = "local"
+    generation = composed.get("generation") if local_resource and isinstance(composed.get("generation"), dict) else None
+    expect = None
+    if generation is not None:
+        snapped = _library_call(pack, app, "read_version", {"version_id": generation["version_id"]})
+        version = _read_version_fields(snapped)
+        # 不一致就不提交，也不 commit_version。版本留在 pending。
+        if version is None or not _version_matches(composed["prompt"], generation, version):
+            raise RequestError(400, "library_conflict", "库里的这一版和刚读到的不一致。")
+        expect = _immutable_expect(version)
+        latent = version.get("latent") if isinstance(version.get("latent"), dict) else {}
+        if isinstance(latent.get("width"), int) and isinstance(latent.get("height"), int):
+            aspect = _nearest_aspect(latent["width"], latent["height"])
+    character = _form_character(name, body, seed, count)
+    if character is not None and seed is None:
+        seed = character["seed"]
     title = module_tools.describe(pack)["title"]
     where = "本机 ComfyUI" if backend == "local" else "第三方出图"
     mode = f"{info['label']}，" if rated else ""
-    if privacy == "local" or rated:
+    if local_resource:
+        text = f"{title}出图（1 张，本机 ComfyUI）"
+    elif privacy == "local" or rated:
         text = f"{title}出图（{mode}{'本地提示词，' if privacy == 'local' else ''}{count} 张，{where}）"
     else:
         text = f"{title}出图（{count} 张，{where}）：{composed['summary']}"
@@ -1892,7 +2181,17 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
                      message_id=run.message_id, modalities=["text"])
     plan = {"prompt": composed["prompt"], "privacy": privacy, "backend": backend, "count": count,
             "aspect": aspect, "seed": seed, "explicit_backend": "backend" in body,
-            "rating": content_guard.RATING_ADULT if rated else None}
+            "rating": content_guard.RATING_ADULT if rated else None, "character": character}
+    if local_resource:
+        plan["local_resource"] = True
+        plan["privacy"] = "local"
+        plan["backend"] = "local"
+        plan["count"] = 1
+        plan["tool"] = name
+        if generation is not None:
+            plan["generation"] = generation
+            plan["version_id"] = generation["version_id"]
+            plan["expect"] = expect
     threading.Thread(target=_character_run, args=(app, session_id, run.message_id, run, plan), daemon=True).start()
     return run
 
@@ -1995,14 +2294,401 @@ def start_tool_draft(app, session_id: str, name: str, handle: str, body) -> Run:
     return run
 
 
+def _nearest_aspect(width: int, height: int) -> str:
+    """只用来满足画幅枚举，不决定像素。1024×1280 的最近桶是 1:1。"""
+    import math
+
+    ratio = width / height
+    best = min(_ASPECTS, key=lambda name: abs(math.log(ratio) - math.log(_ASPECT_RATIO[name])))
+    return best
+
+
+_ASPECT_RATIO = {"1:1": 1.0, "16:9": 16 / 9, "9:16": 9 / 16}
+
+
+def _library_call(pack, app, op: str, body: dict) -> dict:
+    """宿主自己调沙箱 library()。不 import 已安装的 tool.py，也不读 library.json。"""
+    from services.tools import sandbox
+
+    ctx = module_tools._ctx(pack, _tool_config(app, pack.name))
+    result = sandbox.run(pack, {"op": op, "body": body}, ctx, pack.effective(), function="library")
+    return result if isinstance(result, dict) else {}
+
+
+# library.py 的 IMMUTABLE_FIELDS。expect 必须正好是这六键，值来自 read_version 的 version。
+_IMMUTABLE_FIELDS = ("prompt", "model", "lora", "steps", "latent", "seed")
+
+
+def _read_version_fields(snapped) -> dict | None:
+    """从沙箱 read_version 取出 version 对象。不看 revision / unlink / image_state。"""
+    if not isinstance(snapped, dict) or snapped.get("ok") is False:
+        return None
+    error = snapped.get("error")
+    if isinstance(error, dict) and error:
+        return None
+    version = snapped.get("version")
+    if not isinstance(version, dict):
+        return None
+    if any(key not in version for key in _IMMUTABLE_FIELDS):
+        return None
+    return version
+
+
+def _version_matches(prompt: str, generation: dict, version: dict) -> bool:
+    """compose 的六个不可变字段必须和 version 对象逐值相等，不做类型转换。"""
+    if version.get("prompt") != prompt:
+        return False
+    for key in _IMMUTABLE_FIELDS[1:]:
+        if version.get(key) != generation.get(key):
+            return False
+    return True
+
+
+def _immutable_expect(version: dict) -> dict:
+    """只拷贝六键。嵌套对象另拷一份，避免事后改到库里读出来的对象。"""
+    expect = {}
+    for key in _IMMUTABLE_FIELDS:
+        value = version[key]
+        expect[key] = dict(value) if isinstance(value, dict) else value
+    return expect
+
+
+def _keyframe_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | None:
+    """comfy_image 出图失败时映射 reason。没有 version_id 的路径不改事件。"""
+    if not isinstance(plan, dict) or not plan.get("version_id"):
+        return _run_reason(plan, error, cancelled=cancelled)
+    if cancelled:
+        return "cancelled"
+    error = error if isinstance(error, dict) else {}
+    reason = error.get("reason")
+    if isinstance(reason, str) and reason in _RUN_REASONS:
+        return reason
+    message = str(error.get("message") or "")
+    code = str(error.get("code") or "")
+    if "等待超时" in message:
+        return "comfy_timeout"
+    if "工作流不存在" in message:
+        return "workflow_missing"
+    if code == "template_error":
+        return "template_rejected"
+    if "连不上" in message:
+        return "comfy_unreachable"
+    if code == "comfyui_error":
+        return "comfy_rejected"
+    return "template_rejected"
+
+
+def _keyframe_preflight(app, plan) -> dict | None:
+    """生成前做和测试连接一样的 class_type 检查。没有 generation 时不请求 ComfyUI。"""
+    if not isinstance(plan, dict) or not plan.get("version_id"):
+        return None
+    try:
+        import tool_config
+
+        values = app.tools.effective("comfyui")
+        base = str(values.get("base_url") or "").rstrip("/")
+        token = str(values.get("auth_token") or "")
+        info = tool_config.read_object_info(base, token)
+        workflow = values.get("image_workflow")
+        classes = tool_config.workflow_class_types(str(workflow)) if workflow else []
+    except Exception:
+        return {"code": "comfyui_error", "message": "连不上本机 ComfyUI。", "reason": "comfy_unreachable"}
+    known = set(info) if isinstance(info, dict) else set()
+    missing = [name for name in classes if name not in known]
+    if missing:
+        return {"code": "comfyui_error", "message": "工作流里的节点在本机 ComfyUI 上没有。", "reason": "missing_nodes"}
+    return None
+
+
+def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -> None:
+    """出图结束（成功、失败、取消、提交前拒绝）后由宿主填写版本。复制源只限这一次的新工件。"""
+    if not plan.get("version_id"):
+        return
+    pack = module_tools.get(plan.get("tool") or "")
+    if pack is None:
+        return
+    expect = plan.get("expect")
+    if not isinstance(expect, dict) or set(expect) != set(_IMMUTABLE_FIELDS):
+        return
+    generation = plan.get("generation") if isinstance(plan.get("generation"), dict) else {}
+    raw = getattr(run, "_last_image_result", None)
+    raw = raw if isinstance(raw, dict) else {}
+    resolved = raw.get("seed")
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0:
+        resolved = None
+    body = {
+        "version_id": plan["version_id"],
+        "expect": expect,
+        "status": "generated" if status == "completed" else "cancelled" if status == "cancelled" else "failed",
+        "reason": None,
+        "resolved_seed": resolved if status == "completed" else None,
+        "image": None,
+    }
+    if status == "cancelled":
+        body["reason"] = "cancelled"
+        body["resolved_seed"] = None
+    elif status != "completed":
+        error = (last or {}).get("error") if isinstance(last, dict) else {}
+        body["reason"] = _keyframe_fail_reason(plan, error if isinstance(error, dict) else {}, cancelled=False)
+    else:
+        copied = _copy_keyframe_blob(pack, session_id, raw, generation)
+        if isinstance(copied, str):
+            body["status"] = "failed"
+            mapped = "blob_copy_failed" if copied == "data_dir_unavailable" else copied
+            body["reason"] = mapped if mapped in _RUN_REASONS else "blob_copy_failed"
+            body["resolved_seed"] = None
+            body["image"] = None
+        else:
+            prompt_id = getattr(run, "prompt_id", None)
+            # 成功的图片记录必须带非空 prompt_id。没有就不要标 generated，blob 可以留着。
+            if not isinstance(prompt_id, str) or not prompt_id:
+                body["status"] = "failed"
+                body["reason"] = "blob_copy_failed"
+                body["resolved_seed"] = None
+                body["image"] = None
+            else:
+                copied["prompt_id"] = prompt_id
+                body["image"] = copied
+                body["resolved_seed"] = resolved
+    if body["status"] != "generated" and body["reason"] not in _RUN_REASONS:
+        body["reason"] = "template_rejected"
+    _commit_library(pack, app, body)
+
+
+def _library_error_code(result) -> str:
+    """从沙箱结果里取出错误码。
+
+    职责：成功结果和没有 error 对象时返回空串。
+    参数：``result`` 是 ``library()`` 的返回值。
+    返回值：错误码，或空串。
+    副作用：无。
+    """
+    if not isinstance(result, dict):
+        return ""
+    error = result.get("error")
+    if not isinstance(error, dict):
+        return ""
+    code = error.get("code")
+    return code if isinstance(code, str) else ""
+
+
+def _commit_library(pack, app, body: dict) -> None:
+    """把版本结果交给沙箱。
+
+    职责：``image.thumb`` 能写上就写上。旧库的 ``IMAGE_KEYS`` 不认识 ``thumb`` 时会
+    ``invalid_parameter`` 且不改库；这时去掉小图再提交一次，全图生成不因此失败。
+    参数：``pack`` 是工具；``app`` 是宿主；``body`` 是 ``commit_version`` 的请求。
+    返回值：无。
+    副作用：调用沙箱 ``commit_version``。第一次被拒时，小图文件留在 ``blobs/``，
+    不删除，避免误删别的版本已经引用的同一个 sha。
+    """
+    result = _library_call(pack, app, "commit_version", body)
+    image = body.get("image")
+    if not isinstance(image, dict) or "thumb" not in image:
+        return
+    if _library_error_code(result) != "invalid_parameter":
+        return
+    slim = dict(image)
+    slim.pop("thumb", None)
+    retried = dict(body)
+    retried["image"] = slim
+    _library_call(pack, app, "commit_version", retried)
+
+
+def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
+    """file_for → 哈希 → 临时文件 fsync → os.replace 成 blobs/<sha256>.png。失败返回 reason。"""
+    import hashlib
+    import tempfile
+
+    from services.tools import sandbox
+
+    artifact_id = str(raw.get("artifact_id") or "")
+    if not artifact_id.startswith("art_"):
+        return "blob_copy_failed"
+    try:
+        source = image_run.artifact_store().file_for(session_id, artifact_id)
+    except Exception:
+        return "blob_copy_failed"
+    if not source or not os.path.isfile(source):
+        return "blob_copy_failed"
+    try:
+        size = os.path.getsize(source)
+    except OSError:
+        return "blob_copy_failed"
+    if size > 8 * 1024 * 1024:
+        return "image_too_large"
+    root = sandbox.pack_data_dir(pack.name)
+    if not root:
+        return "data_dir_unavailable"
+    blob_dir = os.path.join(root, "blobs")
+    try:
+        os.makedirs(blob_dir, exist_ok=True)
+        digest = hashlib.sha256()
+        fd, tmp = tempfile.mkstemp(prefix="blob-", suffix=".part", dir=blob_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                with open(source, "rb") as incoming:
+                    while True:
+                        chunk = incoming.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            sha = digest.hexdigest()
+            dest = os.path.join(blob_dir, sha + ".png")
+            os.replace(tmp, dest)
+            tmp = ""
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+    except OSError:
+        return "blob_copy_failed"
+    check = hashlib.sha256()
+    with open(dest, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            check.update(chunk)
+    if check.hexdigest() != sha:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return "hash_mismatch"
+    latent = generation.get("latent") if isinstance(generation.get("latent"), dict) else {}
+    width = latent.get("width") if isinstance(latent.get("width"), int) else raw.get("width")
+    height = latent.get("height") if isinstance(latent.get("height"), int) else raw.get("height")
+    record = {
+        "blob": f"blobs/{sha}.png",
+        "sha256": sha,
+        "width": int(width or 0),
+        "height": int(height or 0),
+        "artifact_id": artifact_id,
+        "session_id": session_id,
+        "prompt_id": None,
+    }
+    # 小图写失败只省略 thumb。全图记录照旧，生成不因此失败。
+    thumb = _try_keyframe_thumb(blob_dir, dest)
+    if thumb is not None:
+        record["thumb"] = thumb
+    return record
+
+
+def _file_sha256(path: str) -> str | None:
+    """按块计算文件的 sha256。
+
+    职责：核对刚写好的 blob。
+    参数：``path`` 是本地文件。
+    返回值：64 位小写十六进制。读失败为 None。
+    副作用：只读该文件。
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _write_blob_bytes(blob_dir: str, payload: bytes) -> str | None:
+    """把一段字节写成 ``blobs/<sha256>.png``。
+
+    职责：和全图同一套内容寻址。临时文件 ``fsync`` 后再 ``os.replace``。
+    同名文件已在且哈希一致则复用，不覆盖别的内容。
+    参数：``blob_dir`` 是工具数据目录里的 ``blobs``；``payload`` 是要写入的字节。
+    返回值：sha256。失败为 None。
+    副作用：可能新建一个 blob 文件。哈希不一致时只删除这次新建的文件。
+    """
+    import hashlib
+    import tempfile
+
+    sha = hashlib.sha256(payload).hexdigest()
+    dest = os.path.join(blob_dir, sha + ".png")
+    if os.path.isfile(dest):
+        return sha if _file_sha256(dest) == sha else None
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="blob-", suffix=".part", dir=blob_dir)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+        tmp = ""
+    except OSError:
+        return None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if _file_sha256(dest) != sha:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return None
+    return sha
+
+
+def _try_keyframe_thumb(blob_dir: str, full_path: str) -> dict | None:
+    """在全图旁边再存一份小 PNG。
+
+    职责：记录 ``{blob, sha256, width, height}``。``blob`` 仍是 ``blobs/<sha256>.png``。
+    全图已经不超过最长边和字节上限时，小图和全图是同一个 sha。
+    参数：``blob_dir`` 是 ``blobs`` 目录；``full_path`` 是刚写好的全图。
+    返回值：小图记录。解码或写盘失败为 None。
+    副作用：可能新建一个 blob。不抛异常，不把像素写到标准输出。
+    """
+    import png_thumb
+
+    try:
+        with open(full_path, "rb") as handle:
+            raw = handle.read()
+        made = png_thumb.thumbnail_png(raw)
+        if made is None:
+            return None
+        data, width, height = made
+        if not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
+            return None
+        sha = _write_blob_bytes(blob_dir, data)
+        if not isinstance(sha, str) or len(sha) != 64:
+            return None
+        return {
+            "blob": f"blobs/{sha}.png",
+            "sha256": sha,
+            "width": width,
+            "height": height,
+        }
+    except Exception:
+        return None
+
+
 def _character_run(app, session_id, message_id, run, plan) -> None:
     started = time.monotonic()
     status = "failed"
+    last = None
     telemetry.bind(run.run_id, owner="web")
     egress.attach(run.run_id, session_id=session_id, listener=_egress_listener(app, session_id, message_id, run),
                   local_bodies=lambda: app.sessions.local_bodies(session_id))
     try:
-        if plan.get("handle"):
+        local_resource = plan.get("local_resource") is True
+        if local_resource:
+            # 提示词只作为 generate() 的内部参数。不 add_content，不 _bind_image，因此没有 image_prompt 句柄。
+            # comfy_image 时下面把 generation 放进 arguments；版本种子不进 arguments["seed"]。
+            handle, source = "", "local"
+        elif plan.get("handle"):
             handle, source = plan["handle"], "local"  # #101：面板里编辑过的本地草稿，句柄不变
         elif plan["privacy"] == "local":
             record = app.sessions.add_content(session_id, plan["prompt"], "image_prompt")
@@ -2010,30 +2696,52 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         else:
             handle, source = _stage(run, plan["prompt"], "chat", plan.get("rating")), "chat"
         run._image_plan = {"count": plan["count"], "items": []}
-        last = None
-        for index in range(plan["count"]):
+        template = plan.get("character") if isinstance(plan.get("character"), dict) else None
+        preflight = _keyframe_preflight(app, plan)
+        if preflight is not None:
+            last = {"ok": False, "error": preflight}
+        for index in range(plan["count"] if preflight is None else 0):
             if run.cancel.is_set():
                 break
-            arguments = {"content_handle": handle, "aspect_ratio": plan["aspect"]}
-            if plan["seed"] is not None:
-                arguments["seed"] = plan["seed"] + index
-            tool_call = {"name": "generate_image", "arguments": arguments}
-            if source == "local":
-                bound = _bind_image(app, session_id, "", tool_call, False, run)
+            arguments = {"aspect_ratio": plan["aspect"]}
+            planned = None
+            if local_resource:
+                arguments["prompt"] = plan["prompt"]
+                generation = plan.get("generation")
+                if isinstance(generation, dict):
+                    # 版本种子只在 generation.seed 里，不放进 api.run / arguments["seed"]。
+                    arguments["generation"] = generation
+                elif plan["seed"] is not None:
+                    planned = plan["seed"]
+                    arguments["seed"] = planned
+                bound = {"type": "tool_call", "name": "generate_image", "arguments": arguments}
             else:
-                bound = _bind_submitted(plan["prompt"], tool_call)
+                if plan["seed"] is not None:
+                    planned = plan["seed"] + index
+                    arguments["seed"] = planned
+                arguments["content_handle"] = handle
+                tool_call = {"name": "generate_image", "arguments": arguments}
+                if source == "local":
+                    bound = _bind_image(app, session_id, "", tool_call, False, run)
+                else:
+                    bound = _bind_submitted(plan["prompt"], tool_call)
+            image_meta = _character_image_meta(template, index, planned, getattr(run, "_last_image_seed", None))
             last = _generate_bound(app, session_id, message_id, run, handle, bound, source,
-                                   plan["backend"], plan["explicit_backend"], rating=plan.get("rating"))
+                                   plan["backend"], plan["explicit_backend"], rating=plan.get("rating"),
+                                   character_meta=image_meta)
             if not last.get("ok"):
                 break
         done = int(getattr(run, "_images_done", 0) or 0)
         if run.cancel.is_set():
-            _fail(app, session_id, message_id, run, GatewayError("cancelled", HUMAN["cancelled"]),
-                  app.sessions.message_text(session_id, message_id))
             status = "cancelled"
+            _commit_keyframe(app, session_id, run, plan, last, status)
+            _fail(app, session_id, message_id, run,
+                  GatewayError("cancelled", HUMAN["cancelled"], reason=_run_reason(plan, None, cancelled=True)),
+                  app.sessions.message_text(session_id, message_id))
         elif done >= plan["count"]:
-            _complete(app, session_id, message_id, run, plan.get("done_text") or f"已生成 {done} 张角色图。")
             status = "completed"
+            _commit_keyframe(app, session_id, run, plan, last, status)
+            _complete(app, session_id, message_id, run, plan.get("done_text") or f"已生成 {done} 张角色图。")
         else:
             error = (last or {}).get("error") or {}
             message = str(error.get("message") or "生成失败。")
@@ -2041,9 +2749,18 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
                 message += " 建议：" + str(error["hint"])
             if done:
                 message = f"已生成 {done}/{plan['count']} 张，后面的失败了：" + message
-            _fail(app, session_id, message_id, run, GatewayError(str(error.get("code") or "comfyui_error"), message),
+            status = "failed"
+            _commit_keyframe(app, session_id, run, plan, last, status)
+            reason = _keyframe_fail_reason(plan, error, cancelled=False)
+            _fail(app, session_id, message_id, run,
+                  GatewayError(str(error.get("code") or "comfyui_error"), message, reason=reason),
                   app.sessions.message_text(session_id, message_id))
     except Exception as exc:
+        status = "failed"
+        try:
+            _commit_keyframe(app, session_id, run, plan, last, status)
+        except Exception:
+            pass
         _fail(app, session_id, message_id, run, GatewayError("provider_error", HUMAN["provider_error"]),
               app.sessions.message_text(session_id, message_id))
         print(f"character run failed {type(exc).__name__}", file=sys.stderr)
@@ -2201,7 +2918,7 @@ def _bound_prompt(bound) -> str:
 
 
 def _generate_bound(app, session_id, message_id, run, handle, bound, source, backend, explicit_backend,
-                    rating=None) -> dict:
+                    rating=None, character_meta=None) -> dict:
     # #86：分级扩展包出的角色（rating=adult）或提示词本身露骨的都算成人内容：只许本机出图，结果打 rating=adult。
     if rating != content_guard.RATING_ADULT and content_guard.looks_adult(_bound_prompt(bound)):
         rating = content_guard.RATING_ADULT
@@ -2252,6 +2969,8 @@ def _generate_bound(app, session_id, message_id, run, handle, bound, source, bac
         }
     with egress.note(local_derived=source == "local", handle=handle, tool="generate_image"):
         result = _run_image(app, session_id, message_id, run, bound_args)
+    if isinstance(result, dict):
+        run._last_image_result = result
     public = _public_generate_result(result, handle)
     _note_image(run, source, backend, explicit_backend, public)
     public["prompt_source"] = source
@@ -2261,6 +2980,8 @@ def _generate_bound(app, session_id, message_id, run, handle, bound, source, bac
         if marked:
             result = dict(result, rating=content_guard.RATING_ADULT, url=marked.get("url") or result.get("url"))
         public["rating"] = content_guard.RATING_ADULT
+    if public.get("ok") and isinstance(character_meta, dict):
+        _stamp_character_png(session_id, result, character_meta, run)
     if public.get("ok"):
         run._images_done = getattr(run, "_images_done", 0) + 1
         public["images_done_this_turn"] = run._images_done
@@ -2341,9 +3062,12 @@ def _public_generate_result(result: dict, handle: str) -> dict:
             "tool": "generate_image",
             "error": {"code": code, "message": message},
         }
-        hint = error.get("hint") or _HINTS.get(code)
+        hint = error.get("hint") or _comfy_hint(code, message)
         if hint:
             public["error"]["hint"] = str(hint)
+        reason = error.get("reason")
+        if isinstance(reason, str) and reason:
+            public["error"]["reason"] = reason
         if handle:
             public["content_handle"] = handle
         return public
@@ -2522,6 +3246,10 @@ def _confirm_egress(app, session_id: str, run: Run, name: str, args: dict, base:
     if host:
         summary["destination_host"] = host
         summary["destination_scope"] = scope
+    if name == disclose_mod.TOOL:
+        summary["reads_local"] = True
+        summary["contains_local_derived"] = True
+        summary["disclose_mode"] = args.get("mode") if args.get("mode") in disclose_mod.MODES else "redacted"
     handle = args.get("content_handle") if isinstance(args.get("content_handle"), str) else ""
     if handle:
         summary["handle_id_prefix"] = handle[:6]
@@ -3297,7 +4025,7 @@ def _spawn_child(app, session_id, message_id, run, provider, source, choices, ma
         execute=execute, mutating=mutating, confirm=confirm,
         delegator_factory=lambda rid, d: make_delegator(rid, d, chain),
         on_event=on_event, artifacts=_session_artifacts(app, session_id, session),
-        local_bodies=app.sessions.local_bodies(session_id), timeout_sec=app.timeout_sec,
+        local_bodies=_run_bodies(app, session_id, run), timeout_sec=app.timeout_sec,
         system_suffix=agents_skill_suffix(agent), choices=choices,
     )
     out["artifacts"] = produced

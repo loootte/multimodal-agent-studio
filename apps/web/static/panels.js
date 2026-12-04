@@ -5,9 +5,12 @@
 //   api.tool              工具简介（name、title、rating、label、min_age、local_only、run_label），只读
 //   api.catalog()         → 表单目录（工具 catalog() 的结果，宿主守卫过）
 //   api.preview(fields)   → {prompt, summary, ...}（宿主守卫过）
-//   api.run({fields, count, aspect_ratio, backend, privacy})  在当前会话里出图；宿主补上分级确认、强制只能本机
+//   api.run({fields, count, aspect_ratio, backend, privacy, seed?, character?, inline?})
+//                         在当前会话里出图；宿主补上分级确认、强制只能本机。
+//                         inline:true 时不关面板，返回 {images:[{data_url}]}；否则关掉面板，返回是否已提交。
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
+//   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。op 白名单不含 commit_version。
 //   api.close()           关掉面板
 //   api.handle.is(value)  value 是不是本地内容句柄（面板只会见到句柄，拿不到本地内容本身）
 //   api.draft             只给内置、声明了 ui.panel.local_draft、并且是从对话里（tool.panel 事件）打开的面板：
@@ -29,7 +32,9 @@
   const FIELD = /^[a-z][a-z0-9_]{0,47}$/;
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
-  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close"]);
+  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
+  // 面板 op。不含 commit_version（宿主专用）。assets 在白名单里，由宿主直接回答。
+  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version", "assets"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");
@@ -73,6 +78,19 @@
   function say(text) {
     hostNote.textContent = text ? String(text).slice(0, 500) : "";
     hostNote.hidden = !text;
+  }
+
+  function characterPayload(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    let copy;
+    try {
+      copy = JSON.parse(JSON.stringify(value));
+    } catch (_error) {
+      return null;
+    }
+    if (!copy || typeof copy !== "object" || Array.isArray(copy)) return null;
+    if (JSON.stringify(copy).length > 20000) throw new Error("角色资料太大。");
+    return copy;
   }
 
   function cleanFields(fields) {
@@ -147,6 +165,7 @@
         if (!Number.isInteger(n) || n < 1 || n > 20) throw new Error("张数要是 1 到 20。");
         const backend = r.backend === "remote" ? "remote" : "local";
         if ((rated || tool.local_only) && backend !== "local") throw new Error(`“${tool.label || tool.title}”只能用本机 ComfyUI 出图。`);
+        const inline = r.inline === true;
         const payload = {
           fields: cleanFields(r.fields),
           count: n,
@@ -154,15 +173,39 @@
           backend,
           privacy: r.privacy === "local" ? "local" : "chat",
         };
+        if (Number.isInteger(r.seed) && r.seed >= 0 && r.seed <= 2147483647) payload.seed = r.seed;
+        if (r.character !== undefined) {
+          const character = characterPayload(r.character);
+          if (character) payload.character = character;
+        }
+        if (inline) payload.inline = true;
         if (rated) payload.confirmed = session.confirmed === true; // 只认宿主自己弹的确认
         const where = backend === "local" ? "本机 ComfyUI" : "第三方出图";
         const mode = rated ? `${tool.label}，` : "";
         const label = payload.privacy === "local"
           ? `${tool.title}出图（${mode}本地提示词，${n} 张，${where}）`
           : `${tool.title}出图（${mode}${n} 张，${where}）`;
-        dialog.close();
         if (!window.MASHost || typeof window.MASHost.runFormTool !== "function") throw new Error("页面还没准备好。");
-        return Boolean(await window.MASHost.runFormTool(tool.name, payload, label));
+        if (window.MASHost.busy && window.MASHost.busy()) throw new Error("这一轮还没结束，等它结束再出图。");
+        if (!inline) dialog.close();
+        const result = await window.MASHost.runFormTool(tool.name, payload, label);
+        if (!inline) return Boolean(result);
+        return result && Array.isArray(result.images) ? { images: result.images } : { images: [] };
+      },
+      library(op, body) {
+        const name = typeof op === "string" ? op : "";
+        if (name === "commit_version") {
+          const error = new Error("这个操作只能由宿主调用。");
+          error.code = "host_only";
+          throw error;
+        }
+        if (!LIBRARY_OPS.has(name)) {
+          const error = new Error("不认识的操作。");
+          error.code = "invalid_parameter";
+          throw error;
+        }
+        const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        return call("POST", `${base}/library`, { op: name, body: payload });
       },
       confirm: (text) => window.confirm(String(text || "").slice(0, 1000)),
       notify: (text) => say(text),
@@ -221,6 +264,7 @@
       } else if (data.mas === "panel-size") {
         const height = Math.max(120, Math.min(2000, Number(data.height) || 0));
         frame.style.height = `${height}px`;
+        dialog.classList.toggle("tool-panel-split", data.layout === "split");
       } else if (data.mas === "panel-call" && FRAME_CALLS.has(data.method)) {
         const args = Array.isArray(data.args) ? data.args.slice(0, 2) : [];
         Promise.resolve().then(() => api[data.method](...args)).then(
@@ -258,6 +302,7 @@
     }
     active = null;
     body.replaceChildren();
+    dialog.classList.remove("tool-panel-split");
     say("");
   }
 

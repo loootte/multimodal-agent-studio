@@ -19,6 +19,10 @@ WRITE_FIELDS = (
     "steps",
     "frames",
     "reference_image",
+    # 关键帧可选槽。旧的 fields 文件不写这三项时，行为与今天相同。
+    "unet_name",
+    "lora_name",
+    "lora_strength_model",
 )
 META_FIELDS = ("aspects", "max_frames", "frame_step", "fps", "fps_allowed", "motion_allowed")
 

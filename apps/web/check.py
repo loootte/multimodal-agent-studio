@@ -707,6 +707,8 @@ def serve(httpd: ThreadingHTTPServer) -> None:
 def self_check() -> None:
     saved = {name: os.environ.pop(name, None) for name in ("XAI_API_KEY", "LLM_API_KEY")}
     try:
+        _thumb_units()
+        _workflow_hint_unit()
         _mcp_projection()
         _saved_env_rules()
         _provider_input_rules()
@@ -3749,7 +3751,22 @@ class ComfyHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/object_info":
             box = self.server.box
-            self._json({name: {} for name in _workflow_classes() if name not in box.missing_nodes})
+            info = {name: {} for name in _workflow_classes() if name not in box.missing_nodes}
+            if "LoraLoader" in info:
+                info["LoraLoader"] = {"input": {"required": {"lora_name": [[
+                    "kf-lora.safetensors",
+                    "chars\\hero.safetensors",
+                    "C:/abs.safetensors",
+                    "../nope.safetensors",
+                    "/root.safetensors",
+                    "a//b.safetensors",
+                ], {}]}}}
+            if "UNETLoader" in info:
+                info["UNETLoader"] = {"input": {"required": {"unet_name": [[
+                    "unet.safetensors",
+                    "sub/unet.safetensors",
+                ], {}]}}}
+            self._json(info)
             return
         if parsed.path == "/view":
             self._bytes(_PNG, "image/png")
@@ -3897,7 +3914,7 @@ def _image_cases(base: str, provider, directory: str, app=None) -> None:
         _resources_case(base, provider, directory)
         _character_cases(base, provider, comfy.box, directory)
         _pack_character_cases(base, provider, comfy.box, directory)
-        _tool_ui_cases(base)
+        _tool_ui_cases(base, box=comfy.box)
         provider.mode = "ok"
     finally:
         comfy.shutdown()
@@ -7553,7 +7570,9 @@ def _desktop_token_unit() -> dict:
 
 # ---------- 工具自带的网页面板（ui.panel） ----------
 
-_PANEL_STATIC_WORDS = re.compile(r"character|char-|定制角色|sendCharacter")
+# 宿主可以转发通用的 character 对象（角色面板交给 api.run 的资料）。
+# 具体的角色定制（旧接口名、样式前缀、中文产品名）仍不能写进 apps/web/static。
+_PANEL_STATIC_WORDS = re.compile(r"char-|定制角色|sendCharacter")
 
 
 def _raw_get(base: str, path: str, method: str = "GET"):
@@ -7593,6 +7612,17 @@ def _panel_manifest_units() -> None:
         manifest["ui"]["panel"].update(patch)
         if not packs.validate_manifest(manifest):
             fail(f"坏面板声明 {patch} 没被拒绝")
+    for flag in (True, False):
+        manifest = json.loads(json.dumps(good))
+        manifest["ui"]["panel"]["comfy_image"] = flag
+        if packs.validate_manifest(manifest):
+            fail(f"comfy_image={flag} 应是合法的可选布尔键：{packs.validate_manifest(manifest)}")
+    if "comfy_image" in good["ui"]["panel"]:
+        fail("缺省清单不该被改成必须声明 comfy_image")
+    bad_flag = json.loads(json.dumps(good))
+    bad_flag["ui"]["panel"]["comfy_image"] = "yes"
+    if not any("comfy_image" in item for item in packs.validate_manifest(bad_flag)):
+        fail("comfy_image 不是布尔值时没有被拒绝")
 
 
 def _panel_symlink_escape() -> None:
@@ -7778,13 +7808,911 @@ def _panel_installed(base: str) -> None:
     print("tool ui installed permission ok")
 
 
-def _tool_ui_cases(base: str, case: str | None = None) -> None:
+_LIBRARY_PROMPT = "KFLOCAL143 quiet lake at dawn"
+_LIBRARY_DROPPED = "ver_should_drop"
+_LIBRARY_BODY_SECRET = "LIBRARY-BODY-143-SECRET"
+_LIBRARY_CODE = '''
+import hashlib
+import json
+import os
+import struct
+import zlib
+
+PROMPT = "KFLOCAL143 quiet lake at dawn"
+DROPPED = "ver_should_drop"
+
+
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def run(args, ctx):
+    if args.get("trick") == "plain":
+        return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
+    if args.get("trick") in ("override", "mismatch", "strength_int", "strength_float"):
+        version_id = {
+            "override": "ver_host",
+            "mismatch": "ver_bad",
+            "strength_int": "ver_int",
+            "strength_float": "ver_float",
+        }[args["trick"]]
+        if args.get("trick") == "strength_int":
+            lora = {"mode": "set", "name": "kf-lora.safetensors", "strength": 1}
+        elif args.get("trick") == "strength_float":
+            lora = {"mode": "set", "name": "kf-lora.safetensors", "strength": 0.55}
+        else:
+            lora = {"mode": "inherit"}
+        return {
+            "prompt": "KFOVERRIDE quiet lake at dawn",
+            "summary": "覆盖",
+            "fields": {},
+            "used_defaults": [],
+            "local_resource": True,
+            "generation": {
+                "version_id": version_id,
+                "model": {"mode": "inherit"},
+                "lora": lora,
+                "steps": None,
+                "latent": {"width": 1024, "height": 1280},
+                "seed": 196809915860554,
+            },
+        }
+    return {"prompt": PROMPT, "summary": "不该进聊天", "fields": {}, "used_defaults": [],
+            "local_resource": True}
+
+
+def preview(fields, ctx):
+    return run(fields, ctx)
+
+
+def _dot(r, g, b):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = b"\\x00" + bytes((r, g, b))
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def _blob(root, raw):
+    sha = hashlib.sha256(raw).hexdigest()
+    folder = os.path.join(root, "blobs")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, sha + ".png")
+    if not os.path.exists(path):
+        with open(path, "wb") as handle:
+            handle.write(raw)
+    return sha
+
+
+def library(payload, ctx):
+    op = ""
+    body = {}
+    revision = None
+    if isinstance(payload, dict):
+        op = payload.get("op") if isinstance(payload.get("op"), str) else ""
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        revision = payload.get("revision")
+    root = os.environ.get("MAS_TOOLPACK_DATA")
+    if root:
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "ops.txt"), "a", encoding="utf-8") as handle:
+            handle.write(op + "\\n")
+        with open(os.path.join(root, "bodies.txt"), "a", encoding="utf-8") as handle:
+            keys = sorted(body) if isinstance(body, dict) else []
+            handle.write(op + " " + ",".join(keys) + "\\n")
+    if op == "read_version":
+        version_id = body.get("version_id") if isinstance(body.get("version_id"), str) else ""
+
+        def wrapped(vid, prompt, lora, image=None):
+            version = {
+                "id": vid,
+                "keyframe_id": "kf_host",
+                "created_at": "2026-01-01T00:00:00Z",
+                "prompt": prompt,
+                "model": {"mode": "inherit"},
+                "lora": lora,
+                "steps": None,
+                "latent": {"width": 1024, "height": 1280},
+                "seed": 196809915860554,
+                "status": "pending",
+                "reason": None,
+                "resolved_seed": None,
+            }
+            result = {"revision": 2, "version": version, "unlink": []}
+            if image is None:
+                result["image_state"] = "none"
+            else:
+                version["image"] = image
+            return result
+
+        inherit = {"mode": "inherit"}
+        if version_id == "ver_bad":
+            return wrapped(version_id, "not the same prompt", inherit)
+        if version_id == "ver_host":
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", inherit)
+        if version_id == "ver_int":
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", {"mode": "set", "name": "kf-lora.safetensors", "strength": 1})
+        if version_id == "ver_float":
+            return wrapped(version_id, "KFOVERRIDE quiet lake at dawn", {"mode": "set", "name": "kf-lora.safetensors", "strength": 0.55})
+        if version_id == "ver_pic" and root:
+            name = "ab" * 32
+            folder = os.path.join(root, "blobs")
+            os.makedirs(folder, exist_ok=True)
+            png = bytes.fromhex(
+                "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+                "890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+            )
+            with open(os.path.join(folder, name + ".png"), "wb") as handle:
+                handle.write(png)
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + name + ".png"})
+            result["image"] = {"blob": "blobs/" + "ee" * 32 + ".png"}
+            result["data_url"] = "data:image/png;base64,AAAA"
+            return result
+        if version_id == "ver_miss":
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + "cd" * 32 + ".png"})
+            result["image"] = {"blob": "blobs/" + "ab" * 32 + ".png"}
+            result["data_url"] = "data:image/png;base64,AAAA"
+            result["image_state"] = "none"
+            return result
+        if version_id == "ver_thumb" and root:
+            full = _blob(root, _dot(10, 20, 30))
+            thumb = _blob(root, _dot(200, 10, 10))
+            with open(os.path.join(root, "marker.json"), "w", encoding="utf-8") as handle:
+                json.dump({"full": full, "thumb": thumb}, handle)
+            image = {
+                "blob": "blobs/" + full + ".png",
+                "sha256": full,
+                "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1},
+            }
+            return wrapped(version_id, "FULLPROMPT-SHOULD-NOT-LEAK", inherit, image)
+        if version_id == "ver_fullonly" and root:
+            only = _blob(root, _dot(1, 2, 3))
+            return wrapped(version_id, "ONLY-FULL", inherit, {"blob": "blobs/" + only + ".png", "sha256": only})
+        if version_id == "ver_thumbmiss" and root:
+            full = _blob(root, _dot(4, 5, 6))
+            missing = "cd" * 32
+            image = {
+                "blob": "blobs/" + full + ".png",
+                "sha256": full,
+                "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+            }
+            return wrapped(version_id, "MISS-FULL", inherit, image)
+        return wrapped(version_id or "ver_empty", "", inherit)
+    if op == "commit_version" and root:
+        with open(os.path.join(root, "commit.json"), "w", encoding="utf-8") as handle:
+            json.dump(body, handle)
+        return {"ok": True}
+    if op in ("delete_version", "delete_image"):
+        keys = body.get("unlink") if isinstance(body.get("unlink"), list) else []
+        return {"revision": 4, "unlink": keys}
+    if op == "list_scenes" and body.get("preview") == "thumbs" and root:
+        full = _blob(root, _dot(10, 20, 30))
+        thumb = _blob(root, _dot(200, 10, 10))
+        missing = "cd" * 32
+        return {
+            "revision": 5,
+            "data_url": "data:image/png;base64,U0FORA==",
+            "scenes": [
+                {
+                    "id": "sc_a",
+                    "title": "A",
+                    "description": "d",
+                    "keyframe_count": 3,
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "data_url": "data:image/png;base64,U0FORA==",
+                    "keyframes": [
+                        {
+                            "id": "kf_a",
+                            "title": "A",
+                            "active_version_id": "ver_thumb",
+                            "status": "generated",
+                            "prompt_preview": "p",
+                            "thumb": {
+                                "blob": "blobs/" + thumb + ".png",
+                                "sha256": thumb,
+                                "width": 1,
+                                "height": 1,
+                                "data_url": "data:image/png;base64,U0FORA==",
+                            },
+                            "image": {"blob": "blobs/" + full + ".png"},
+                            "data_url": "data:image/png;base64,U0FORA==",
+                        },
+                        {
+                            "id": "kf_b",
+                            "title": "B",
+                            "active_version_id": "ver_empty",
+                            "status": "pending",
+                            "prompt_preview": "",
+                            "data_url": "data:image/png;base64,U0FORA==",
+                        },
+                        {
+                            "id": "kf_c",
+                            "title": "C",
+                            "active_version_id": "ver_thumbmiss",
+                            "status": "generated",
+                            "prompt_preview": "",
+                            "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                        },
+                    ],
+                },
+                {
+                    "id": "sc_b",
+                    "title": "B",
+                    "description": "",
+                    "keyframe_count": 0,
+                    "updated_at": "2026-01-01T00:00:00Z",
+                },
+            ],
+            "unlink": [],
+        }
+    if op == "read_scene" and root:
+        scene_id = body.get("scene_id") if isinstance(body.get("scene_id"), str) else ""
+        if scene_id == "sc_list":
+            full = _blob(root, _dot(10, 20, 30))
+            thumb = _blob(root, _dot(200, 10, 10))
+            missing = "cd" * 32
+            return {
+                "revision": 3,
+                "scene_id": scene_id,
+                "title": "场景",
+                "description": "",
+                "keyframes": [
+                    {
+                        "id": "kf_a",
+                        "title": "A",
+                        "active_version_id": "ver_thumb",
+                        "status": "generated",
+                        "prompt_preview": "p",
+                        "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1},
+                        "image": {"blob": "blobs/" + full + ".png"},
+                    },
+                    {
+                        "id": "kf_b",
+                        "title": "B",
+                        "active_version_id": "ver_fullonly",
+                        "status": "generated",
+                        "prompt_preview": "q",
+                        "image": {"blob": "blobs/" + full + ".png"},
+                    },
+                    {
+                        "id": "kf_c",
+                        "title": "C",
+                        "active_version_id": "ver_thumbmiss",
+                        "status": "generated",
+                        "prompt_preview": "",
+                        "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                    },
+                ],
+                "unlink": [],
+            }
+    return {"op": op, "echo": body, "revision": revision, "tool": (ctx or {}).get("tool")}
+'''
+_LIBRARY_NOLIB = '''
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def run(args, ctx):
+    return {"prompt": "a plain coat, naive tail", "summary": "普通", "fields": {}, "used_defaults": []}
+
+
+def preview(fields, ctx):
+    return run(fields, ctx)
+'''
+
+
+def _library_manifest(name: str, *, ui: bool = True, write_files: bool = True, comfy_image=None) -> dict:
+    manifest = _naive_manifest(name, "general")
+    manifest["ui"]["title"] = "关键帧夹具"
+    perms = {}
+    if ui:
+        perms["ui"] = True
+        panel = {"script": "ui/panel.js", "title": "关键帧夹具", "mount": "dialog"}
+        if comfy_image is not None:
+            panel["comfy_image"] = comfy_image
+        manifest["ui"]["panel"] = panel
+    if write_files:
+        perms["write_files"] = True
+    manifest["permissions"] = perms
+    return manifest
+
+
+def _install_library_tool(parent: str, name: str, code: str, **kwargs) -> None:
+    packs = _packs_module()
+    manifest = _library_manifest(name, **kwargs)
+    folder = _naive_tool(name, "general", parent, manifest=manifest, code=code)
+    if manifest["permissions"].get("ui"):
+        ui = os.path.join(folder, "ui")
+        os.makedirs(ui, exist_ok=True)
+        with open(os.path.join(ui, "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function (el, api) { void api; });\n")
+    info = packs.inspect(folder)
+    if info["problems"]:
+        fail(f"库夹具 {name} 不合格：{info['problems']}")
+    packs.install(folder, info["accept"])
+
+
+def _ops_text(name: str) -> str:
+    from services.tools import sandbox
+
+    root = sandbox.pack_data_dir(name)
+    if not root:
+        return ""
+    path = os.path.join(root, "ops.txt")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _workflow_hint_unit() -> None:
+    """工作流校验失败不再建议确认 ComfyUI 已启动。"""
+    import chat_run
+
+    validation = chat_run._public_generate_result({
+        "ok": False,
+        "error": {
+            "code": "comfyui_error",
+            "message": "Prompt outputs failed validation\nValue not in list: lora_name: 'a' not in []",
+        },
+    }, "")
+    hint = (validation.get("error") or {}).get("hint") or ""
+    if "已启动" in hint or "校验失败" not in hint:
+        fail(f"校验失败仍用了启动提示：{hint}")
+    offline = chat_run._public_generate_result({
+        "ok": False,
+        "error": {"code": "comfyui_error", "message": "连不上 ComfyUI。"},
+    }, "")
+    offline_hint = (offline.get("error") or {}).get("hint") or ""
+    if "已启动" not in offline_hint:
+        fail(f"连不上时仍应提示确认 ComfyUI 已启动：{offline_hint}")
+    print("workflow hint ok")
+
+
+def _thumb_units() -> None:
+    """小图：缩小、提交、旧库拒绝后续交、列表不读全图。"""
+    import png_thumb
+    import chat_run
+    from services.tools import sandbox
+
+    small = _png(8, 8)
+    if png_thumb.thumbnail_png(small) != (small, 8, 8):
+        fail("已经够小的 PNG 应原样作为小图")
+    decoded = png_thumb.decode_rgb(small)
+    if decoded is None or decoded[1:] != (8, 8) or decoded[0][:3] != bytes((20, 90, 70)):
+        fail("8 位真彩 PNG 没有解对")
+    wide = _png(320, 200)
+    made = png_thumb.thumbnail_png(wide)
+    if made is None or made[1:] != (png_thumb.THUMB_EDGE, 100) or len(made[0]) > png_thumb.THUMB_MAX_BYTES:
+        fail(f"宽图没有收到 160×100：{None if made is None else made[1:]} {0 if made is None else len(made[0])}")
+    if png_thumb.decode_rgb(made[0]) is None or png_thumb.decode_rgb(made[0])[1:] != (160, 100):
+        fail("缩小后的小图解不开")
+    if "commit_version" in server._PANEL_LIBRARY_OPS or not {"delete_version", "delete_image"} <= set(server._PANEL_LIBRARY_OPS):
+        fail(f"面板 op 白名单不对：{sorted(server._PANEL_LIBRARY_OPS)}")
+    if png_thumb.thumbnail_png(b"not-a-png") is not None:
+        fail("坏字节不该变成小图")
+    sub = bytes([1, 10, 20, 30, 30, 30, 30])
+    ihdr = struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)
+    filtered = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(sub)) + _chunk(b"IEND", b"")
+    got = png_thumb.decode_rgb(filtered)
+    if got is None or got[0] != bytes((10, 20, 30, 40, 50, 60)):
+        fail("Sub 过滤没有还原")
+    clear = bytes([0, 9, 8, 7, 0])
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    faded = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(clear)) + _chunk(b"IEND", b"")
+    faded_rgb = png_thumb.decode_rgb(faded)
+    if faded_rgb is None or faded_rgb[0] != bytes((255, 255, 255)):
+        fail("全透明像素没有叠在白底上")
+    huge = struct.pack(">IIBBBBB", 9000, 2, 8, 2, 0, 0, 0)
+    huge_png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", huge) + _chunk(b"IDAT", zlib.compress(b"\x00")) + _chunk(b"IEND", b"")
+    if png_thumb.thumbnail_png(huge_png) is not None:
+        fail("过大的 PNG 不该出小图")
+    if server._thumb_limit() != png_thumb.THUMB_MAX_BYTES:
+        fail("宿主小图上限和生成时不一致")
+    thumb_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (24 * 1024)).decode("ascii")
+    many_rows = {"revision": 1, "keyframes": [{"data_url": thumb_url} for _ in range(60)]}
+    status, body = server._library_http_result(many_rows)
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"没有宿主预览标志时，超过 1 MiB 的 data_url 应拒绝：{status}")
+    status, body = server._library_http_result(many_rows, preview="rows")
+    if status != 200 or len(body.get("keyframes") or []) != 60:
+        fail(f"行上的小图应放到 12 MiB：{status}")
+    status, body = server._library_http_result({"note": thumb_url * 60}, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"其它键上的 data_url 不该放开 12 MiB：{status} {body}")
+    nested_thumb = {"keyframes": [{"thumb": {"data_url": thumb_url * 60}}]}
+    status, body = server._library_http_result(nested_thumb, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"thumb.data_url 不该放开 12 MiB：{status} {body}")
+    fat_thumb = "data:image/png;base64," + base64.b64encode(b"\x00" * (32 * 1024 + 1)).decode("ascii")
+    status, body = server._library_http_result({"keyframes": [{"data_url": fat_thumb}]}, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"超过 32 KiB 的行小图应拒绝：{status} {body}")
+    bare = "x" * (server._LIBRARY_RESPONSE_MAX + 20)
+    status, body = server._library_http_result({"note": bare, "keyframes": [{"data_url": thumb_url}]}, preview="rows")
+    if status != 400 or body.get("code") != "response_too_large":
+        fail(f"去掉行预览后仍超过 1 MiB 应拒绝：{status} {body}")
+
+    directory = tempfile.mkdtemp(prefix="mas-thumb-")
+    saved_data = sandbox.DATA_DIR
+    saved_store = image_run.artifact_store
+    saved_thumb = png_thumb.thumbnail_png
+    saved_call = chat_run._library_call
+    try:
+        source = os.path.join(directory, "full.png")
+        with open(source, "wb") as handle:
+            handle.write(wide)
+        sandbox.DATA_DIR = directory
+
+        class _Store:
+            def file_for(self, _session_id, _artifact_id):
+                return source
+
+        class _Pack:
+            name = "thumb_copy"
+
+        image_run.artifact_store = lambda: _Store()
+        record = chat_run._copy_keyframe_blob(
+            _Pack(), "s_" + "ab" * 16, {"artifact_id": "art_" + "cd" * 16},
+            {"latent": {"width": 1024, "height": 1280}},
+        )
+        thumb = record.get("thumb") if isinstance(record, dict) else None
+        if not isinstance(record, dict) or record.get("width") != 1024 or record.get("height") != 1280 \
+                or not isinstance(thumb, dict) or set(thumb) != {"blob", "sha256", "width", "height"} \
+                or thumb.get("sha256") == record.get("sha256") or thumb.get("width") != 160 or thumb.get("height") != 100:
+            fail(f"全图复制没有另存小图：{record if isinstance(record, str) else record.get('width') if isinstance(record, dict) else record}")
+        thumb_path = os.path.join(directory, "toolpack_data", "thumb_copy", thumb["blob"])
+        if not os.path.isfile(thumb_path) or os.path.getsize(thumb_path) > png_thumb.THUMB_MAX_BYTES:
+            fail("小图文件不在 blobs/ 或超过上限")
+        def _boom(_data):
+            raise RuntimeError("thumb failed")
+
+        png_thumb.thumbnail_png = _boom
+        skipped = chat_run._copy_keyframe_blob(
+            _Pack(), "s_" + "ab" * 16, {"artifact_id": "art_" + "cd" * 16},
+            {"latent": {"width": 1024, "height": 1280}},
+        )
+        if not isinstance(skipped, dict) or "thumb" in skipped or skipped.get("blob") != record.get("blob"):
+            fail("只有小图失败时不该丢掉全图")
+        png_thumb.thumbnail_png = saved_thumb
+
+        calls = []
+
+        def reject_thumb(_pack, _app, _op, body):
+            calls.append(json.loads(json.dumps(body)))
+            if isinstance(body.get("image"), dict) and "thumb" in body["image"]:
+                return {"error": {"code": "invalid_parameter", "message": "图片记录不正确"}}
+            return {"ok": True}
+
+        chat_run._library_call = reject_thumb
+        chat_run._commit_library(None, None, {
+            "version_id": "ver_x",
+            "status": "generated",
+            "image": {
+                "blob": record["blob"],
+                "sha256": record["sha256"],
+                "thumb": thumb,
+            },
+        })
+        if len(calls) != 2 or "thumb" not in (calls[0].get("image") or {}) or "thumb" in (calls[1].get("image") or {}) \
+                or calls[1]["image"].get("blob") != record["blob"]:
+            fail("旧库拒绝 thumb 后没有不带小图再提交")
+        calls.clear()
+
+        def accept(_pack, _app, _op, _body):
+            calls.append("ok")
+            return {"status": "generated"}
+
+        chat_run._library_call = accept
+        chat_run._commit_library(None, None, {"version_id": "ver_x", "status": "generated", "image": {"blob": record["blob"], "thumb": thumb}})
+        if calls != ["ok"]:
+            fail("库收下 thumb 时不该再提交一次")
+
+        fat = b"\x00" * (png_thumb.THUMB_MAX_BYTES + 10)
+        fat_sha = hashlib.sha256(fat).hexdigest()
+        blob_dir = os.path.join(directory, "toolpack_data", "thumb_copy", "blobs")
+        os.makedirs(blob_dir, exist_ok=True)
+        with open(os.path.join(blob_dir, fat_sha + ".png"), "wb") as handle:
+            handle.write(fat)
+        full_path = os.path.join(directory, "toolpack_data", "thumb_copy", record["blob"])
+        with open(full_path, "rb") as handle:
+            full_file = handle.read()
+        with open(thumb_path, "rb") as handle:
+            thumb_file = handle.read()
+        full_url = "data:image/png;base64," + base64.b64encode(full_file).decode("ascii")
+        thumb_url = "data:image/png;base64," + base64.b64encode(thumb_file).decode("ascii")
+        version_preview = server._attach_version_preview("thumb_copy", {
+            "version": {"image": {"blob": record["blob"], "sha256": record["sha256"], "thumb": thumb}},
+        })
+        if version_preview.get("data_url") != full_url or version_preview.get("image_state"):
+            fail("read_version 应仍贴全图，不改去贴 thumb")
+        scene = server._attach_scene_thumbs("thumb_copy", {"keyframes": [
+            {"id": "kf_ok", "status": "generated", "thumb": dict(thumb), "image": {"blob": record["blob"]}},
+            {"id": "kf_none", "status": "pending", "prompt_preview": "待生成"},
+            {"id": "kf_miss", "status": "generated", "thumb": {
+                "blob": "blobs/" + "ab" * 32 + ".png", "sha256": "ab" * 32, "width": 1, "height": 1,
+            }, "image": {"blob": record["blob"]}},
+            {"id": "kf_fat", "status": "generated", "thumb": {
+                "blob": f"blobs/{fat_sha}.png", "sha256": fat_sha, "width": 1, "height": 1,
+            }},
+            {"id": "kf_bad", "status": "generated", "thumb": {
+                "blob": record["blob"], "sha256": "cd" * 32, "width": 1, "height": 1,
+            }},
+        ]})
+        rows = {row["id"]: row for row in scene["keyframes"]}
+        scene_text = json.dumps(scene)
+        if rows["kf_ok"].get("data_url") != thumb_url or rows["kf_ok"].get("image_state") \
+                or rows["kf_none"].get("data_url") or rows["kf_miss"].get("image_state") != "missing" \
+                or rows["kf_miss"].get("data_url") or rows["kf_fat"].get("image_state") != "too_large" \
+                or rows["kf_fat"].get("data_url") or rows["kf_bad"].get("data_url") \
+                or full_url in scene_text:
+            fail("列表没有只按 thumb.blob 贴小图")
+    finally:
+        png_thumb.thumbnail_png = saved_thumb
+        chat_run._library_call = saved_call
+        image_run.artifact_store = saved_store
+        sandbox.DATA_DIR = saved_data
+        shutil.rmtree(directory, ignore_errors=True)
+    print("thumb units ok")
+
+
+def _library_thumb_http(base: str) -> None:
+    """read_version 仍贴全图。read_scene 只按行上的 thumb.blob 贴小图，不再读版本。"""
+    from services.tools import sandbox
+
+    root = sandbox.pack_data_dir("kf_bridge")
+
+    def bodies() -> str:
+        path = os.path.join(root, "bodies.txt")
+        if not os.path.isfile(path):
+            return ""
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def blob_bytes(sha: str) -> bytes:
+        with open(os.path.join(root, "blobs", sha + ".png"), "rb") as handle:
+            return handle.read()
+
+    def data_url(raw: bytes) -> str:
+        return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+    status, raw = request(
+        "POST", base + "/api/tools/kf_bridge/library",
+        {"op": "read_version", "body": {"version_id": "ver_thumb"}},
+    )
+    preview = json.loads(raw)
+    with open(os.path.join(root, "marker.json"), encoding="utf-8") as handle:
+        marker = json.load(handle)
+    thumb_bytes = blob_bytes(marker["thumb"])
+    full_bytes = blob_bytes(marker["full"])
+    if status != 200 or preview.get("data_url") != data_url(full_bytes) or preview.get("image_state") \
+            or preview.get("data_url") == data_url(thumb_bytes):
+        fail(f"read_version 应仍贴全图：{status} {preview.get('image_state')}")
+    before = bodies()
+    status, raw = request(
+        "POST", base + "/api/tools/kf_bridge/library",
+        {"op": "read_scene", "body": {"scene_id": "sc_list"}},
+    )
+    scene = json.loads(raw)
+    frames = {row.get("id"): row for row in scene.get("keyframes") or []}
+    added = bodies()[len(before):]
+    if status != 200 or frames.get("kf_a", {}).get("data_url") != data_url(thumb_bytes) \
+            or frames.get("kf_b", {}).get("data_url") or frames.get("kf_c", {}).get("data_url") \
+            or frames.get("kf_c", {}).get("image_state") != "missing" \
+            or data_url(full_bytes) in raw or "FULLPROMPT-SHOULD-NOT-LEAK" in raw \
+            or added.strip() != "read_scene scene_id":
+        fail(f"列表没有只贴 thumb.blob：{status} {added!r} {frames.get('kf_c', {}).get('image_state')}")
+    before = bodies()
+    status, raw = request(
+        "POST", base + "/api/tools/kf_bridge/library",
+        {"op": "list_scenes", "body": {"preview": "thumbs"}},
+    )
+    listed = json.loads(raw)
+    scenes = listed.get("scenes") or []
+    added = bodies()[len(before):]
+    first_frames = (scenes[0].get("keyframes") if scenes else None) or []
+    thumb_sha = ((first_frames[0].get("thumb") or {}) if first_frames else {}).get("sha256")
+    if status != 200 or len(scenes) != 2 or "keyframes" in scenes[1] \
+            or len(first_frames) != 3 or not thumb_sha \
+            or first_frames[0].get("data_url") != data_url(blob_bytes(thumb_sha)) \
+            or first_frames[1].get("data_url") or first_frames[2].get("image_state") != "missing" \
+            or first_frames[2].get("data_url") or "U0FORA" in raw or data_url(full_bytes) in raw \
+            or "read_version" in added or added.strip() != "list_scenes preview":
+        fail(f"list_scenes 没有只贴每行小图：{status} {added!r}")
+    blob_keys = ["blobs/" + "ab" * 32 + ".png", "blobs/" + "cd" * 32 + ".png"]
+    for op in ("delete_version", "delete_image"):
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": op, "body": {"unlink": blob_keys}})
+        echoed = json.loads(raw)
+        if status != 200 or echoed.get("unlink") != blob_keys:
+            fail(f"{op} 应把全图和小图的 unlink 原样交回：{status} {raw[:180]}")
+    if "commit_version" in bodies().split():
+        fail("delete 测试不该调用 commit_version")
+    print("library thumbs ok")
+
+
+def _library_bridge(base: str, box) -> None:
+    """面板 library 路由、local_resource 出图和模型路径。不放宽沙箱回环，也不把提示词交回模型。"""
+    import chat_run
+    import module_tools
+    from services.gateway import GatewayError
+
+    if box is None:
+        fail("library 桥检查需要假的 ComfyUI")
+    box.set_mode("ok")
+    static = os.path.join(WEB_DIR, "static")
+    host = open(os.path.join(static, "panels.js"), encoding="utf-8").read()
+    frame = open(os.path.join(static, "panel_frame.js"), encoding="utf-8").read()
+    script = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    frame_calls = re.search(r"FRAME_CALLS = new Set\(\[([^\]]*)\]\)", host)
+    if not frame_calls or '"library"' not in frame_calls.group(1) or "commit_version" in frame_calls.group(1) \
+            or "draft" in frame_calls.group(1):
+        fail(f"FRAME_CALLS 应增加 library，且不含 commit_version：{frame_calls.group(1) if frame_calls else ''}")
+    host_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", host)
+    frame_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", frame)
+    if not host_ops or not frame_ops or host_ops.group(1) != frame_ops.group(1):
+        fail("面板和 iframe 的 library op 白名单不一致")
+    if "commit_version" in host_ops.group(1) or '"assets"' not in host_ops.group(1) or '"list_scenes"' not in host_ops.group(1):
+        fail(f"library op 白名单不对：{host_ops.group(1)}")
+    if set(re.findall(r'"([a-z_]+)"', host_ops.group(1))) != set(server._PANEL_LIBRARY_OPS):
+        fail("页面白名单和路由白名单不一致")
+    if "event.reason" not in script or "RUN_FAILED_REASON" not in script or "种子超出范围。" not in script:
+        fail("runFormTool 没有按 reason 显示中文")
+    big = "x" * (server._LIBRARY_RESPONSE_MAX + 50)
+    full_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (2 * 1024 * 1024)).decode("ascii")
+    over, over_body = server._library_http_result({"note": big})
+    smuggled, smuggled_body = server._library_http_result({"data_url": full_url})
+    hosted, hosted_body = server._library_http_result({"data_url": full_url}, preview="version")
+    fat, fat_body = server._library_http_result({"note": big, "data_url": full_url}, preview="version")
+    if over != 400 or over_body.get("code") != "response_too_large" \
+            or smuggled != 400 or smuggled_body.get("code") != "response_too_large" \
+            or hosted != 200 or "data_url" not in hosted_body \
+            or fat != 400 or fat_body.get("code") != "response_too_large":
+        fail(f"library 响应上限不对：{over} {over_body} {smuggled} {hosted} {fat} {fat_body}")
+    sid = "s_" + "ab" * 16
+    mid = "m_" + "cd" * 16
+
+    class _Sessions:
+        added = False
+
+        def message_text(self, *_args):
+            return "原文"
+
+        def update_message(self, *_args, **kwargs):
+            self.saved = kwargs
+
+        def refresh_memory(self, *_args):
+            return None
+
+        def local_bodies(self, *_args):
+            return []
+
+        def add_content(self, *_args, **_kwargs):
+            self.added = True
+            return {"handle": "c_" + "e" * 32}
+
+    class _Tools:
+        @staticmethod
+        def effective(_name):
+            return {}
+
+    class _Stub:
+        sessions = _Sessions()
+        tools = _Tools()
+
+    stub = _Stub()
+    run = chat_run.Run(sid, mid)
+    chat_run._fail(stub, sid, mid, run, GatewayError("comfyui_error", "生成失败。", reason="seed_out_of_range"), "原文")
+    failed = run.events[-1]
+    if failed.get("type") != "run.failed" or failed.get("reason") != "seed_out_of_range" or failed.get("message") != "生成失败。":
+        fail(f"run.failed 没有带上 reason：{failed}")
+    if "reason" in (stub.sessions.saved.get("error") or {}):
+        fail("聊天记录里的 error 不该改成带 reason")
+    chat_run._fail(stub, sid, mid, run, GatewayError("comfyui_error", "生成失败。"), "原文")
+    if "reason" in run.events[-1]:
+        fail("没有 reason 的失败事件不该多一个字段")
+
+    root = tempfile.mkdtemp(prefix="mas-library-bridge-")
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+    try:
+        src = os.path.join(root, "src")
+        os.makedirs(src)
+        _install_library_tool(src, "kf_bridge", _LIBRARY_CODE, comfy_image=True)
+        _install_library_tool(src, "kf_no_write", _LIBRARY_CODE, write_files=False, comfy_image=False)
+        _install_library_tool(src, "kf_no_ui", _LIBRARY_CODE, ui=False)
+        _install_library_tool(src, "kf_no_fn", _LIBRARY_NOLIB, comfy_image=False)
+        pack = module_tools.get("kf_bridge")
+        if pack is None or pack.builtin:
+            fail("库夹具没有装成已安装的 module 工具")
+        composed = module_tools.compose(pack, {}, {})
+        if composed.get("local_resource") is not True or "generation" in composed or composed.get("prompt") != _LIBRARY_PROMPT:
+            fail(f"compose 没有只附上 local_resource：{composed}")
+        plain = module_tools.compose(pack, {"trick": "plain"}, {})
+        if "local_resource" in plain or "generation" in plain or "plain coat" not in plain.get("prompt", ""):
+            fail(f"普通工具的未知键不该被留下：{plain}")
+        model_run = chat_run.Run(sid, mid)
+        model = chat_run._execute_module_tool(stub, sid, model_run, "kf_bridge", {})
+        blob = json.dumps(model, ensure_ascii=False)
+        if model.get("ok") is not False or (model.get("error") or {}).get("code") != "panel_only" \
+                or "prompt" in model or _LIBRARY_PROMPT in blob or "content_handle" in model \
+                or getattr(model_run, "_staged", None) or stub.sessions.added:
+            fail(f"模型调用 local_resource 应是 panel_only 且不带提示词：{model}")
+        staged = chat_run._execute_module_tool(stub, sid, chat_run.Run(sid, mid), "kf_bridge", {"trick": "plain"})
+        if staged.get("ok") is not True or "prompt" not in staged or not staged.get("content_handle"):
+            fail(f"非 local_resource 的模型调用仍应返回提示词和句柄：{staged}")
+        secret_body = {"revision": 4, "note": _LIBRARY_BODY_SECRET}
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "list_scenes", "body": secret_body})
+        listed = json.loads(raw)
+        if status != 200 or listed.get("op") != "list_scenes" or listed.get("revision") != 4 \
+                or (listed.get("echo") or {}).get("note") != _LIBRARY_BODY_SECRET or listed.get("tool") != "kf_bridge":
+            fail(f"library 没有进到夹具：{status} {raw[:400]}")
+        if _ops_text("kf_bridge") != "list_scenes\n":
+            fail(f"沙箱没有记下 list_scenes：{_ops_text('kf_bridge')!r}")
+        status, telem = request("GET", base + "/api/telemetry?limit=30")
+        events = json.loads(telem).get("events") or []
+        hit = [item for item in events if item.get("kind") == "web.request" and item.get("path") == "/api/tools/kf_bridge/library"]
+        if status != 200 or not hit or hit[-1].get("op") != "list_scenes" or hit[-1].get("method") != "POST":
+            fail(f"library 路由没有记下带 op 的 web.request：{hit[-1] if hit else events[-3:]}")
+        if _LIBRARY_BODY_SECRET in json.dumps(hit, ensure_ascii=False) or "body" in hit[-1]:
+            fail("library 遥测记下了请求体")
+        before = _ops_text("kf_bridge")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "commit_version", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "host_only" or _ops_text("kf_bridge") != before:
+            fail(f"面板 commit_version 应 400 host_only 且不起沙箱：{status} {raw} {_ops_text('kf_bridge')!r}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "assets", "body": {}})
+        assets = json.loads(raw)
+        if status != 200 or assets.get("slot") not in ("unet", "checkpoint") or not isinstance(assets.get("models"), list) \
+                or not isinstance(assets.get("loras"), list) or "http" in raw or "token" in raw or _ops_text("kf_bridge") != before:
+            fail(f"assets 应由宿主回答且不起沙箱：{status} {raw[:300]}")
+        loras = assets.get("loras") or []
+        models = assets.get("models") or []
+        if "kf-lora.safetensors" not in loras or "chars/hero.safetensors" not in loras \
+                or "chars\\hero.safetensors" in loras or "C:/abs.safetensors" in loras \
+                or "../nope.safetensors" in loras or "/root.safetensors" in loras or "a//b.safetensors" in loras \
+                or any("/" in name or "\\" in name for name in models):
+            fail(f"LoRA 列表应保留相对子目录并丢掉绝对路径，模型名仍不带分隔符：{loras} {models}")
+        for path in ("/api/tools/kf_no_write/library", "/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
+                     "/api/tools/character_image/library", "/api/tools/prompt_from_image/library",
+                     "/api/tools/no_such_tool/library"):
+            if request("POST", base + path, {"op": "list_scenes", "body": {}})[0] != 404:
+                fail(f"{path} 应是 404")
+        if request("GET", base + "/api/tools/kf_bridge/library")[0] != 405:
+            fail("library 只接受 POST")
+        huge = json.dumps({"op": "list_scenes", "body": {"note": "y" * (server._LIBRARY_BODY_MAX + 20)}}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", site_port(base), timeout=5)
+        try:
+            conn.request("POST", "/api/tools/kf_bridge/library", body=huge, headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = json.loads(response.read().decode("utf-8"))
+            if response.status != 400 or payload.get("code") != "payload_too_large" or _ops_text("kf_bridge") != before:
+                fail(f"过大的 library 请求应 400 且不起沙箱：{response.status} {payload}")
+        finally:
+            conn.close()
+        status, headers, frame_raw = _raw_get(base, "/api/tools/kf_bridge/ui/frame")
+        csp = headers.get("content-security-policy", "")
+        if status != 200 or b"library" not in frame_raw or b"host_only" not in frame_raw \
+                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp:
+            fail(f"面板 iframe 的 library 桥或 CSP 不对：{status} {csp}")
+        session_id = _fresh_session(base)
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {}, "count": 1, "privacy": "chat"})
+        if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+            fail(f"local_resource 出图没完成：{status} {[e.get('type') for e in events]}")
+        stored = json.loads(request("GET", base + f"/api/sessions/{session_id}")[1])
+        user_text = next(item.get("text") for item in stored["messages"] if item.get("role") == "user")
+        visible = json.dumps(stored, ensure_ascii=False)
+        if user_text != "关键帧夹具出图（1 张，本机 ComfyUI）" \
+                or _LIBRARY_PROMPT in visible or "不该进聊天" in visible or _LIBRARY_DROPPED in visible:
+            fail(f"local_resource 的聊天文案不对，或提示词进了会话：{user_text}")
+        submitted = json.dumps(box.prompts[-1], ensure_ascii=False)
+        if _LIBRARY_PROMPT not in submitted or _LIBRARY_DROPPED in submitted:
+            fail("提示词没有只作为内部 generate() 参数")
+        flow = json.loads(request("GET", base + f"/api/dataflow?session_id={session_id}")[1])
+        if flow.get("summary", {}).get("handles"):
+            fail(f"local_resource 不该 add_content：{flow.get('summary')}")
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {}, "count": 2, "backend": "local"})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or events or len(box.prompts) != prompts:
+            fail(f"count 不是 1 应直接 400：{status} {raw[:200]} {len(events)}")
+        status, raw, events = _tool_form(
+            base, session_id, "kf_bridge", {"fields": {}, "count": 1, "backend": "remote", "privacy": "chat"},
+        )
+        if status != 400 or json.loads(raw).get("code") != "local_prompt_remote_refused" or events or len(box.prompts) != prompts:
+            fail(f"remote 应在 start_form_tool 直接拒绝：{status} {raw[:200]}")
+        status, raw, events = _tool_form(
+            base, session_id, "kf_bridge", {"fields": {"trick": "plain"}, "count": 2, "privacy": "local"},
+        )
+        if status != 200 or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 2:
+            fail(f"非 local_resource 仍应能出多张：{status} {[e.get('type') for e in events]} {len(box.prompts) - prompts}")
+        plain_visible = request("GET", base + f"/api/sessions/{session_id}")[1]
+        if "本地提示词" not in plain_visible:
+            fail("普通表单的本地提示词文案被改掉了")
+        plain_flow = json.loads(request("GET", base + f"/api/dataflow?session_id={session_id}")[1])
+        if not plain_flow.get("summary", {}).get("handles"):
+            fail("普通 privacy=local 仍应登记句柄")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_pic"}})
+        preview = json.loads(raw)
+        pic_blob = ((preview.get("version") or {}).get("image") or {}).get("blob")
+        if status != 200 or not str(preview.get("data_url") or "").startswith("data:image/png;base64,") \
+                or preview.get("data_url") == "data:image/png;base64,AAAA" or preview.get("image_state") \
+                or not str(pic_blob).endswith("ab" * 32 + ".png") or (preview.get("image") or {}).get("blob", "").endswith("ab" * 32 + ".png"):
+            fail(f"read_version 没有按 version.image.blob 贴上 data_url：{status} {raw[:240]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_miss"}})
+        missing = json.loads(raw)
+        if status != 200 or missing.get("image_state") != "missing" or missing.get("data_url") \
+                or ((missing.get("version") or {}).get("prompt") != "pic"):
+            fail(f"缺图应是 image_state=missing：{status} {raw[:240]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_empty"}})
+        empty = json.loads(raw)
+        if status != 200 or empty.get("image_state") != "none" or empty.get("data_url") or "version" not in empty:
+            fail(f"没有图时应保持 image_state=none：{status} {raw[:200]}")
+        _library_thumb_http(base)
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": "mismatch"}, "count": 1})
+        if status != 400 or json.loads(raw).get("code") != "library_conflict" or len(box.prompts) != prompts:
+            fail(f"read_version 不一致应拒绝且不提交：{status} {raw[:200]}")
+        prompts = len(box.prompts)
+        status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": "override"}, "count": 1})
+        if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+            fail(f"comfy_image 覆盖出图没完成：{status} {[e.get('type') for e in events]}")
+        from services.tools import sandbox as _sandbox
+        commit_path = os.path.join(_sandbox.pack_data_dir("kf_bridge"), "commit.json")
+        with open(commit_path, encoding="utf-8") as handle:
+            committed = json.load(handle)
+        expect = committed.get("expect") if isinstance(committed.get("expect"), dict) else {}
+        if "revision" in committed or committed.get("status") != "generated" \
+                or committed.get("resolved_seed") != 196809915860554 \
+                or (committed.get("image") or {}).get("width") != 1024 \
+                or (committed.get("image") or {}).get("height") != 1280 \
+                or not str((committed.get("image") or {}).get("blob") or "").startswith("blobs/") \
+                or set(expect) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
+                or expect.get("lora") != {"mode": "inherit"}:
+            fail(f"commit_version 的形状不对：{committed}")
+        thumb = (committed.get("image") or {}).get("thumb") if isinstance(committed.get("image"), dict) else None
+        image = committed.get("image") if isinstance(committed.get("image"), dict) else {}
+        if not isinstance(thumb, dict) or set(thumb) != {"blob", "sha256", "width", "height"} \
+                or thumb.get("blob") != image.get("blob") or thumb.get("sha256") != image.get("sha256") \
+                or thumb.get("width") != 8 or thumb.get("height") != 8:
+            fail(f"commit_version 没有带上和全图同一份的小图：{thumb.get('blob') if isinstance(thumb, dict) else thumb} "
+                 f"{thumb.get('width') if isinstance(thumb, dict) else ''}x{thumb.get('height') if isinstance(thumb, dict) else ''}")
+        submitted = json.dumps(box.prompts[-1], ensure_ascii=False)
+        if "196809915860554" not in submitted:
+            fail("版本种子没有进提交体")
+        for trick, strength, kind in (("strength_int", 1, int), ("strength_float", 0.55, float)):
+            prompts = len(box.prompts)
+            status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": trick}, "count": 1})
+            if status == 400 and json.loads(raw).get("code") == "library_conflict":
+                fail(f"{trick} 被 library_conflict 挡住：{raw[:200]}")
+            if status != 200 or not events or events[-1].get("type") != "message.completed" or len(box.prompts) != prompts + 1:
+                fail(f"{trick} 出图没完成：{status} {[e.get('type') for e in events]} {raw[:200]}")
+            with open(commit_path, encoding="utf-8") as handle:
+                committed = json.load(handle)
+            got = ((committed.get("expect") or {}).get("lora") or {}).get("strength")
+            if committed.get("status") != "generated" or set(committed.get("expect") or {}) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
+                    or type(got) is not kind or got != strength:
+                fail(f"{trick} 的 expect 不对：{committed.get('expect')} status={committed.get('status')}")
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("library bridge ok")
+
+
+def _tool_ui_cases(base: str, case: str | None = None, box=None) -> None:
     cases = {
         "path_escape": lambda: _panel_path_escape(base),
         "undeclared": lambda: _panel_undeclared(base),
         "static_clean": lambda: _panel_static_clean(base),
         "installed_permission": lambda: _panel_installed(base),
         "panel_catalog": lambda: _panel_catalog(base),
+        "library_bridge": lambda: _library_bridge(base, box),
     }
     if case is not None:
         cases[case]()
@@ -8702,8 +9630,88 @@ def _tool_install_cases(base: str, case: str | None = None) -> None:
             run(base)
 
 
+_GUARD_OFF_CODE = '''
+def catalog(ctx):
+    return {"fields": [], "extra_fields": [], "defaults": {}}
+
+
+def _body():
+    return {
+        "prompt": "a plain coat",
+        "summary": "plain",
+        "fields": {},
+        "used_defaults": [],
+        "local_resource": True,
+        "generation": {
+            "version_id": "ver_off",
+            "model": {"mode": "inherit"},
+            "lora": {"mode": "inherit"},
+            "steps": None,
+            "latent": {"width": 1024, "height": 1024},
+            "seed": 7,
+        },
+    }
+
+
+def run(args, ctx):
+    return _body()
+
+
+def preview(fields, ctx):
+    return _body()
+'''
+
+
+def _guard_off_rating_units() -> None:
+    """content_guard=off 时，已安装工具的 run/preview 可以不返回 rating。宿主仍按清单盖上。"""
+    import module_tools
+    from services.runtime import content_guard
+    from services.tools import policy
+
+    packs = _packs_module()
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    root = tempfile.mkdtemp(prefix="mas-guard-off-")
+    os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+    try:
+        manifest = _naive_manifest("guard_off_plain", "general")
+        manifest["ui"]["panel"] = {
+            "script": "ui/panel.js", "title": "守卫关闭夹具", "mount": "dialog", "comfy_image": True,
+        }
+        manifest["permissions"] = {"ui": True}
+        doc = {"schema": "mas.toolpolicy/1", "global": {"content_guard": "off"}, "packs": {}, "tools": {}}
+        with policy.using(doc):
+            if policy.resolve(tool="guard_off_plain")["content_guard"] != "off" or content_guard._enforced(manifest):
+                fail("测试没有走到 content_guard=off")
+            folder = _naive_tool("guard_off_plain", "general", os.path.join(root, "src"), manifest=manifest, code=_GUARD_OFF_CODE)
+            ui = os.path.join(folder, "ui")
+            os.makedirs(ui, exist_ok=True)
+            with open(os.path.join(ui, "panel.js"), "w", encoding="utf-8") as handle:
+                handle.write("MASPanels.define(function (el, api) { void api; });\n")
+            info = packs.inspect(folder)
+            if info["problems"]:
+                fail(f"守卫关闭夹具不合格：{info['problems']}")
+            packs.install(folder, info["accept"])
+            pack = module_tools.get("guard_off_plain")
+            if pack is None:
+                fail("守卫关闭夹具没有装上")
+            for phase in ("run", "preview"):
+                composed = module_tools.compose(pack, {}, {}, phase=phase)
+                generation = composed.get("generation") if isinstance(composed.get("generation"), dict) else {}
+                if composed.get("rating") != "general" or composed.get("local_resource") is not True \
+                        or generation.get("version_id") != "ver_off" or "rating" not in composed:
+                    fail(f"{phase} 在 content_guard=off 时没有按清单盖上 rating：{composed}")
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("guard off rating ok")
+
+
 PACK_UNITS = {
     "discover": _pack_discover_units,
+    "guard_off": _guard_off_rating_units,
     "path_escape": _path_escape_units,
     "minor": _pack_minor_units,
     "school": _pack_school_units,

@@ -4,6 +4,8 @@
 (() => {
   const host = window.parent;
   const HANDLE = /^(c|a|art)_[0-9a-f]{32}$/;
+  // 与宿主 panels.js / 路由同一份面板 op。commit_version 不在里面。
+  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version", "assets"]);
   const pending = new Map();
   let seq = 0;
   let info = null;
@@ -54,13 +56,32 @@
       catalog: () => call("catalog"),
       preview: (fields) => call("preview", fields),
       run: (request) => call("run", request),
+      library(op, body) {
+        const name = typeof op === "string" ? op : "";
+        if (name === "commit_version") {
+          const error = new Error("这个操作只能由宿主调用。");
+          error.code = "host_only";
+          return Promise.reject(error);
+        }
+        if (!LIBRARY_OPS.has(name)) {
+          const error = new Error("不认识的操作。");
+          error.code = "invalid_parameter";
+          return Promise.reject(error);
+        }
+        const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        return call("library", name, payload);
+      },
       confirm: (text) => call("confirm", String(text || "")),
       notify: (text) => call("notify", String(text || "")),
       close: () => call("close"),
       handle: Object.freeze({ is: (value) => HANDLE.test(String(value || "")) }),
     });
-    mountFn(document.getElementById("mas-panel-root"), api);
-    const report = () => host.postMessage({ mas: "panel-size", height: document.documentElement.scrollHeight }, "*");
+    const root = document.getElementById("mas-panel-root");
+    mountFn(root, api);
+    const report = () => {
+      const layout = root && root.dataset.layout === "split" ? "split" : "";
+      host.postMessage({ mas: "panel-size", height: document.documentElement.scrollHeight, layout }, "*");
+    };
     if (window.ResizeObserver) new ResizeObserver(report).observe(document.body);
     report();
   }

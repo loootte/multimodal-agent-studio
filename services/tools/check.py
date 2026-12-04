@@ -154,6 +154,8 @@ def self_check() -> None:
             comfy_poc.fail("失败结果不应表示成功，也不应带 workflow。")
     _check_mcp(specs)
     _check_mcp_client()
+    _check_library_bridge()
+    _check_keyframe_workflow()
     _check_tool_policy()
     _check_video_whitelist()
     artifacts.self_check()
@@ -187,6 +189,220 @@ def _check_mcp(specs: list[dict]) -> None:
     missing = handle({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
     if not missing or missing.get("error", {}).get("code") != -32601:
         comfy_poc.fail(f"未知 MCP 方法没有拒绝：{missing}")
+
+
+def _check_library_bridge() -> None:
+    """library 要同时过 FUNCTIONS 和 runner 的 getattr 元组。现有的 mcp 断言不能代替这三条。"""
+    import shutil
+    import tempfile
+
+    from services.tools import sandbox
+    from services.tools.packs import Pack
+
+    if "library" not in sandbox.FUNCTIONS or "mcp" not in sandbox.FUNCTIONS:
+        comfy_poc.fail(f"沙箱 FUNCTIONS 不对：{sandbox.FUNCTIONS}")
+    folder = tempfile.mkdtemp(prefix="mas-library-fn-")
+    try:
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    return {'reached': 'library', 'op': (payload or {}).get('op'),\n"
+                "            'revision': (payload or {}).get('revision'), 'tool': (ctx or {}).get('tool')}\n"
+                "def side_door(payload, ctx):\n"
+                "    return {'reached': 'side_door'}\n"
+                "def call(arguments, config):\n"
+                "    return {'ok': True}\n"
+            )
+        pack = Pack({"name": "library_probe", "entry": {"kind": "module", "module": "tool.py"}}, folder, False)
+        reached = sandbox.run(
+            pack, {"op": "list_scenes", "body": {}, "revision": 3}, {"tool": "library_probe"}, set(), function="library",
+        )
+        if reached.get("reached") != "library" or reached.get("op") != "list_scenes" \
+                or reached.get("revision") != 3 or reached.get("tool") != "library_probe":
+            comfy_poc.fail(f"library() 没有按两参数被调用：{reached}")
+        blocked = sandbox.run(pack, {}, {}, set(), function="no_such_fn")
+        message = str((blocked.get("error") or {}).get("message") or "")
+        if blocked.get("ok") is not False or "不能调用 no_such_fn" not in message or "没有 no_such_fn" in message:
+            comfy_poc.fail(f"FUNCTIONS 外的名字应由父进程拒绝：{blocked}")
+        saved = sandbox.FUNCTIONS
+        sandbox.FUNCTIONS = tuple(saved) + ("side_door",)
+        try:
+            missed = sandbox.run(pack, {"op": "x"}, {"tool": "library_probe"}, set(), function="side_door")
+        finally:
+            sandbox.FUNCTIONS = saved
+        missed_message = str((missed.get("error") or {}).get("message") or "")
+        if missed.get("reached") == "side_door" or "没有 side_door()" not in missed_message or "不能调用" in missed_message:
+            comfy_poc.fail(f"在 FUNCTIONS 里但不在 runner 元组里的名字应是 NoCall：{missed}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _check_keyframe_workflow() -> None:
+    """没有 generation 时提交体与今天逐字节相同；有 generation 时可以写 1024×1280 和非默认 LoRA 强度。"""
+    import comfy_client
+    import comfy_poc
+    import template_fill
+    from services.tools.registry import call_tool
+
+    with open(os.path.join(os.path.dirname(__file__), "..", "..", "toolpacks", "builtin", "generate_image", "tool.json"), encoding="utf-8") as handle:
+        published = json.load(handle)
+    if "generation" in (published.get("parameters") or {}).get("properties") or {}:
+        comfy_poc.fail("generate_image 的模型参数里出现了 generation")
+    from services.tools._support import normalize_generation
+
+    base_gen = {
+        "version_id": "ver_norm",
+        "model": {"mode": "inherit"},
+        "steps": None,
+        "latent": {"width": 1024, "height": 1280},
+        "seed": 1,
+    }
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "lora-a.safetensors", "strength": 1}))
+    if problem or type(kept["lora"]["strength"]) is not int or kept["lora"]["strength"] != 1:
+        comfy_poc.fail(f"LoRA 强度 1 不该变成浮点：{kept} {problem}")
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "lora-a.safetensors", "strength": 0.55}))
+    if problem or type(kept["lora"]["strength"]) is not float or kept["lora"]["strength"] != 0.55:
+        comfy_poc.fail(f"LoRA 强度 0.55 没有原样留下：{kept} {problem}")
+    kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": "chars\\hero.safetensors", "strength": 1}))
+    if problem or kept["lora"]["name"] != "chars/hero.safetensors":
+        comfy_poc.fail(f"LoRA 相对路径没有收成正斜杠：{kept} {problem}")
+    for bad_name in ("../nope.safetensors", "C:/no.safetensors", "/root.safetensors", "a//b.safetensors", "foo/../bar.safetensors"):
+        _kept, problem = normalize_generation(dict(base_gen, lora={"mode": "set", "name": bad_name, "strength": 1}))
+        if not problem:
+            comfy_poc.fail(f"非法 LoRA 路径被收下了：{bad_name}")
+    _kept, problem = normalize_generation(dict(
+        base_gen,
+        model={"mode": "set", "kind": "unet", "name": "dir/unet.safetensors"},
+        lora={"mode": "inherit"},
+    ))
+    if not problem:
+        comfy_poc.fail("带分隔符的模型名被收下了")
+    for bad_lora, bad_latent in (
+        ({"mode": "set", "name": "lora-a.safetensors", "strength": 3}, None),
+        ({"mode": "set", "name": "lora-a.safetensors", "strength": True}, None),
+        ({"mode": "inherit"}, {"width": 100, "height": 100}),
+        ({"mode": "inherit"}, {"width": 2048, "height": 2048}),
+    ):
+        body = dict(base_gen, lora=bad_lora)
+        if bad_latent is not None:
+            body["latent"] = bad_latent
+        _kept, problem = normalize_generation(body)
+        if not problem:
+            comfy_poc.fail(f"越界的 generation 被收下了：{body}")
+    captured = []
+    real_submit = comfy_client.ComfyClient.submit
+    real_info = comfy_client.ComfyClient.object_info
+
+    def submit(self, prompt):
+        captured.append(json.loads(json.dumps(prompt)))
+        raise comfy_poc.ComfyFailure("测试到此停止，不连接 ComfyUI。")
+
+    def info(self):
+        return {
+            "UNETLoader": {"input": {"required": {"unet_name": [[
+                "unet-a.safetensors",
+                "dir/unet.safetensors",
+            ], {}]}}},
+            "LoraLoader": {"input": {"required": {"lora_name": [[
+                "lora-a.safetensors",
+                "chars\\hero.safetensors",
+                "C:/no.safetensors",
+                "../nope.safetensors",
+            ], {}]}}},
+        }
+
+    comfy_client.ComfyClient.submit = submit
+    comfy_client.ComfyClient.object_info = info
+    try:
+        config = comfy_poc.load_config()
+        template, fields, _timeout = template_fill.load_job(config, "image")
+        reference = template_fill.copy_template(template)
+        template_fill.fill_common(reference, fields, "a red teapot", "1:1", 7, None)
+        steps = int((comfy_poc.run_defaults(config).get("steps") or 0))
+        if steps > 0 and "steps" in fields:
+            comfy_poc.apply_steps(reference, fields, steps)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 7})
+        if len(captured) != 1 or json.dumps(captured[0], ensure_ascii=False) != json.dumps(reference, ensure_ascii=False):
+            comfy_poc.fail("没有 generation 时提交体和今天不一致")
+        generation = {
+            "version_id": "ver_bytes",
+            "model": {"mode": "set", "kind": "unet", "name": "unet-a.safetensors"},
+            "lora": {"mode": "set", "name": "lora-a.safetensors", "strength": 0.55},
+            "steps": 4,
+            "latent": {"width": 1024, "height": 1280},
+            "seed": 196809915860554,
+        }
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": generation})
+        if len(captured) != 1:
+            comfy_poc.fail(f"带 generation 的提交没有发生：{len(captured)}")
+        sent = captured[0]
+        if template_fill.read_back(sent, fields, "width") != 1024 or template_fill.read_back(sent, fields, "height") != 1280:
+            comfy_poc.fail("1024×1280 没有写进提交体")
+        if template_fill.read_back(sent, fields, "seed") != 196809915860554:
+            comfy_poc.fail("大于 2**31-1 的版本种子没有写进提交体")
+        if template_fill.read_back(sent, fields, "lora_strength_model") != 0.55:
+            comfy_poc.fail("strength_model 不是 0.55")
+        if sent["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
+            comfy_poc.fail("strength_clip 被改了")
+        if template_fill.read_back(sent, fields, "unet_name") != "unet-a.safetensors":
+            comfy_poc.fail("unet 没有按 /object_info 里的名字写入")
+        off = dict(generation, lora={"mode": "off"}, model={"mode": "inherit"}, seed=3, steps=None)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": off})
+        if len(captured) != 1:
+            comfy_poc.fail("关闭 LoRA 没有提交")
+        closed = captured[0]
+        if template_fill.read_back(closed, fields, "lora_strength_model") != 0:
+            comfy_poc.fail("lora.mode=off 没有把 strength_model 写成 0")
+        if template_fill.read_back(closed, fields, "lora_name") != template_fill.read_back(template, fields, "lora_name"):
+            comfy_poc.fail("lora.mode=off 改了 lora_name")
+        if closed["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
+            comfy_poc.fail("lora.mode=off 改了 strength_clip")
+        captured.clear()
+        too_big = dict(generation, seed=2**53)
+        blocked = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": too_big})
+        if captured or (blocked.get("error") or {}).get("reason") != "seed_out_of_range":
+            comfy_poc.fail(f"超过 2**53-1 的种子仍被提交：{blocked} {len(captured)}")
+        sample = info(None)
+        loras = comfy_client.listed_names(sample, "LoraLoader", "lora_name")
+        models = comfy_client.listed_names(sample, "UNETLoader", "unet_name")
+        if loras != ["lora-a.safetensors", "chars/hero.safetensors"] or models != ["unet-a.safetensors"]:
+            comfy_poc.fail(f"LoRA 相对路径或模型过滤不对：{loras} {models}")
+        captured.clear()
+        for stored in ("chars/hero.safetensors", "chars\\hero.safetensors"):
+            nested = dict(generation, lora={"mode": "set", "name": stored, "strength": 0.55})
+            call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
+            if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars\\hero.safetensors":
+                comfy_poc.fail(f"列表是反斜杠时没有提交原始名：{stored} {captured}")
+            captured.clear()
+        slash_only = {
+            "LoraLoader": {"input": {"required": {"lora_name": [["chars/hero.safetensors"], {}]}}},
+        }
+        both = {
+            "LoraLoader": {"input": {"required": {"lora_name": [[
+                "chars\\hero.safetensors",
+                "chars/hero.safetensors",
+            ], {}]}}},
+        }
+        if comfy_client.lora_workflow_name(slash_only, "chars\\hero.safetensors") != "chars/hero.safetensors" \
+                or comfy_client.lora_workflow_name(both, "chars/hero.safetensors") != "chars/hero.safetensors" \
+                or comfy_client.lora_workflow_name(sample, "missing.safetensors") is not None:
+            comfy_poc.fail("提交名没有优先用与库存名相同的原始项")
+        captured.clear()
+        missing = dict(generation, lora={"mode": "set", "name": "not-listed.safetensors", "strength": 1})
+        refused = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": missing})
+        if captured or (refused.get("error") or {}).get("reason") != "lora_not_listed":
+            comfy_poc.fail(f"列表外的 LoRA 仍被提交：{refused} {len(captured)}")
+        captured.clear()
+        hidden = dict(generation, model={"mode": "set", "kind": "unet", "name": "dir/unet.safetensors"})
+        refused = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": hidden})
+        if captured or (refused.get("error") or {}).get("reason") != "template_rejected":
+            comfy_poc.fail(f"带分隔符的模型名被收下了：{refused} {len(captured)}")
+    finally:
+        comfy_client.ComfyClient.submit = real_submit
+        comfy_client.ComfyClient.object_info = real_info
 
 
 def _check_tool_policy() -> None:

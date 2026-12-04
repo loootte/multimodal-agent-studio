@@ -162,7 +162,9 @@ def _error(tool: str, code: str, message: str) -> dict:
     return {"ok": False, "tool": tool, "error": {"code": code, "message": message}}
 
 
-FUNCTIONS = ("call", "catalog", "preview", "run", "mcp")  # mcp：14.A stdio MCP server，一次喂一批 JSON-RPC 消息
+# mcp 仍走 sandbox_runner 里单独的 _serve_mcp，不进下面 getattr 那一支。
+# library 与 catalog / preview / run 一样是两参数：library(payload, ctx)。
+FUNCTIONS = ("call", "catalog", "preview", "run", "library", "mcp")
 
 
 def run(pack, arguments: dict, config: dict, granted: set, function: str = "call") -> dict:

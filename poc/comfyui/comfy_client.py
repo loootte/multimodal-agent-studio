@@ -331,6 +331,13 @@ class ComfyClient:
         self._ws_dead = threading.Event()
         self._ws_dead_reported = False
 
+    def object_info(self) -> dict:
+        """GET /object_info。和提交用同一个客户端，不另写一套 HTTP。"""
+        result = self._request_json(self.base + "/object_info", None, timeout=15)
+        if not isinstance(result, dict):
+            raise ComfyFailure("ComfyUI 的节点列表不是对象。")
+        return result
+
     def submit(self, prompt: dict) -> str:
         """提交工作流并立刻返回 prompt_id。不在这里等待采样结束。"""
         self._ensure_listener()
@@ -716,6 +723,115 @@ class ComfyClient:
         except json.JSONDecodeError as exc:
             raise ComfyFailure(f"ComfyUI 返回的不是 JSON：{url}", body[:2000]) from exc
         return parsed
+
+
+def listed_names(info: dict, class_type: str, field: str) -> list[str]:
+    """从 /object_info 取出某个输入的文件名列表。格式是 [名字列表, 选项]。
+
+    职责：模型名仍丢掉含 ``/`` 或 ``\\`` 的项。只有 ``LoraLoader`` 的 ``lora_name`` 保留
+    Comfy 相对子目录，并把 ``\\`` 收成 ``/``。不扫磁盘，不收绝对路径。
+    参数：``info`` 是 object_info；``class_type`` 与 ``field`` 是节点和输入名。
+    返回值：按原顺序去重后的名字。列表不存在时为空。
+    副作用：无。
+    """
+    names = _combo_names(info, class_type, field)
+    if not names:
+        return []
+    if class_type == "LoraLoader" and field == "lora_name":
+        return _lora_listed_names(names)
+    return [item for item in names if isinstance(item, str) and item and "/" not in item and "\\" not in item]
+
+
+def _lora_listed_names(names) -> list[str]:
+    """留下 LoRA 的相对子目录名。
+
+    职责：``\\`` 收成 ``/``，与提交工作流时使用的名字一致。丢掉空串、``..``、
+    绝对路径、盘符、开头或连续的分隔符、控制字符。
+    参数：``names`` 是 object_info 里的名字列表。
+    返回值：规范化后的名字，顺序不变，重复的只留第一次。
+    副作用：无。
+    """
+    found = []
+    seen = set()
+    if not isinstance(names, list):
+        return found
+    for item in names:
+        if not isinstance(item, str) or not item:
+            continue
+        name = item.replace("\\", "/")
+        if not _relative_lora_name(name) or name in seen:
+            continue
+        seen.add(name)
+        found.append(name)
+    return found
+
+
+def lora_workflow_name(info: dict, stored: str) -> str | None:
+    """找出要写进工作流的 LoRA 原文字符串。
+
+    职责：库和 ``listed_names`` 仍用 ``/``。提交时用 ``/object_info`` 里的原始项。
+    优先与库存名（``\\`` 已收成 ``/``）完全相同的项，否则用第一条规范化后相等的原始项。
+    参数：``info`` 是 object_info；``stored`` 是库或请求里的名字。
+    返回值：Comfy 的原始字符串。找不到、或不是相对名时为 None。
+    副作用：不扫磁盘，不改 ``info``。
+    """
+    if not isinstance(stored, str) or not stored:
+        return None
+    canonical = stored.replace("\\", "/")
+    if not _relative_lora_name(canonical):
+        return None
+    exact = None
+    folded = None
+    for item in _combo_names(info, "LoraLoader", "lora_name"):
+        if not isinstance(item, str) or not item:
+            continue
+        if item.replace("\\", "/") != canonical:
+            continue
+        if item == canonical and exact is None:
+            exact = item
+        if folded is None:
+            folded = item
+    return exact or folded
+
+
+def _combo_names(info: dict, class_type: str, field: str) -> list:
+    """取出 combo 的原始名字列表，不改写分隔符。
+
+    职责：给 ``listed_names`` 和提交名查找共用同一次解析。
+    参数：``info`` 是 object_info；``class_type`` 与 ``field`` 是节点和输入名。
+    返回值：原始列表。没有时为空。
+    副作用：无。
+    """
+    node = info.get(class_type) if isinstance(info, dict) else None
+    if not isinstance(node, dict):
+        return []
+    required = node.get("input") if isinstance(node.get("input"), dict) else {}
+    required = required.get("required") if isinstance(required.get("required"), dict) else {}
+    spec = required.get(field)
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        return spec[0]
+    return []
+
+
+def _relative_lora_name(name: str) -> bool:
+    """这个名字是不是 Comfy 模型目录下的相对路径。
+
+    职责：允许 ``子目录/文件.safetensors``。调用前要把反斜杠换成正斜杠。
+    参数：``name`` 是已经规范化的名字。
+    返回值：可以放进列表时为 True。
+    副作用：无。
+    """
+    if not name or name.startswith("/") or "//" in name:
+        return False
+    if len(name) >= 2 and name[0].isalpha() and name[1] == ":":
+        return False
+    for char in name:
+        if ord(char) < 32 or ord(char) == 127:
+            return False
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or ":" in part for part in parts):
+        return False
+    return True
 
 
 def upload(base: str, path: str) -> str:
