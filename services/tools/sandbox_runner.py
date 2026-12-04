@@ -42,6 +42,8 @@ def main() -> None:
     write_roots = [os.path.normcase(os.path.realpath(p)) for p in spec.get("write_roots") or []]
     deny_roots = [os.path.normcase(os.path.realpath(p)) for p in spec.get("deny_roots") or []]
     pack_dir = os.path.realpath(spec["pack_dir"])
+    # 授权记录里有用户填写的安装路径。工具读不到这份文件，路径也不会出现在沙箱输出里。
+    grant_file = os.path.normcase(os.path.realpath(os.path.join(pack_dir, ".granted.json")))
     violations: list[str] = []
     state = threading.local()  # 每个线程各自防重入，别的线程的事件不会因为这里在忙而漏检
 
@@ -75,6 +77,8 @@ def main() -> None:
 
     def check_read(path):
         full = resolve(path)
+        if full == grant_file:
+            deny("read_local_content", "授权记录不给工具读")
         if full and under(full, deny_roots) and not under(full, write_roots):
             deny("read_local_content", "数据目录只能经句柄 API 读取")
 

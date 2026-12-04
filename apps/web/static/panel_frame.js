@@ -4,8 +4,9 @@
 (() => {
   const host = window.parent;
   const HANDLE = /^(c|a|art)_[0-9a-f]{32}$/;
-  // 与宿主 panels.js / 路由同一份面板 op。commit_version 不在里面。
-  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version", "assets"]);
+  // 授权名单由宿主在 panel-init 里给出。没有名单就不能调用库操作。
+  let libraryOps = new Set();
+  let hostOps = new Set();
   const pending = new Map();
   let seq = 0;
   let info = null;
@@ -26,6 +27,8 @@
     if (!data || typeof data !== "object") return;
     if (data.mas === "panel-init" && !info && data.tool && typeof data.tool === "object") {
       info = Object.freeze({ ...data.tool });
+      libraryOps = new Set(Array.isArray(data.library_ops) ? data.library_ops.filter((name) => typeof name === "string") : []);
+      hostOps = new Set(Array.isArray(data.host_ops) ? data.host_ops.filter((name) => typeof name === "string") : []);
       start();
     } else if (data.mas === "panel-reply" && pending.has(data.id)) {
       const waiter = pending.get(data.id);
@@ -58,12 +61,12 @@
       run: (request) => call("run", request),
       library(op, body) {
         const name = typeof op === "string" ? op : "";
-        if (name === "commit_version") {
+        if (hostOps.has(name)) {
           const error = new Error("这个操作只能由宿主调用。");
           error.code = "host_only";
           return Promise.reject(error);
         }
-        if (!LIBRARY_OPS.has(name)) {
+        if (!libraryOps.has(name)) {
           const error = new Error("不认识的操作。");
           error.code = "invalid_parameter";
           return Promise.reject(error);

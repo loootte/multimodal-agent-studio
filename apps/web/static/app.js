@@ -2516,6 +2516,21 @@ function renderToolMeta(view) {
     policy: "安全策略变了，请重新安装并确认放宽项。",
   };
   if (pack.grant && GRANT_STATE[pack.grant]) line(GRANT_STATE[pack.grant]).className = "note";
+  if (typeof pack.source === "string" && pack.source) {
+    line(`安装来源：${pack.source}`);
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "ghost";
+    again.textContent = "用此路径重新安装";
+    again.addEventListener("click", async () => {
+      const installBox = document.querySelector("#toolpack-install-box");
+      if (installBox) installBox.open = true;
+      const input = document.querySelector("#toolpack-source");
+      if (input) input.value = pack.source;
+      await installToolPack();
+    });
+    box.append(again);
+  }
   if ((pack.denied || []).length) line(`未授权：${pack.denied.map((key) => PERMISSION_LABEL[key] || key).join("、")}`).className = "note";
   if ((pack.missing || []).length) line(`缺少依赖：${pack.missing.join("、")}`).className = "note";
   for (const backend of pack.backend_status || []) {

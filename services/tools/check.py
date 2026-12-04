@@ -155,6 +155,7 @@ def self_check() -> None:
     _check_mcp(specs)
     _check_mcp_client()
     _check_library_bridge()
+    _check_library_grant()
     _check_keyframe_workflow()
     _check_tool_policy()
     _check_video_whitelist()
@@ -235,6 +236,98 @@ def _check_library_bridge() -> None:
             comfy_poc.fail(f"在 FUNCTIONS 里但不在 runner 元组里的名字应是 NoCall：{missed}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def _check_library_grant() -> None:
+    """库操作名单安装时写入授权，运行时不回读清单。沙箱读不到授权记录里的安装路径。"""
+    import shutil
+    import tempfile
+
+    from services.tools import packs
+    from services.tools import sandbox
+
+    bad = {
+        "schema": packs.SCHEMA, "name": "lib_bad", "version": "0.1.0", "description": "检查库名单。",
+        "mutating": False, "confirm": "never", "entry": {"kind": "module", "module": "tool.py"},
+        "permissions": {}, "library": {"panel_ops": ["No"], "host_ops": ["save_it"]},
+    }
+    problems = packs.validate_manifest(bad)
+    if not any("panel_ops" in item for item in problems):
+        comfy_poc.fail(f"不合格的库操作名应被拒绝：{problems}")
+    overlap = dict(bad, library={"panel_ops": ["assets"], "host_ops": ["assets"]})
+    if not any("同一个操作" in item for item in packs.validate_manifest(overlap)):
+        comfy_poc.fail("面板操作和仅宿主操作重名时应拒绝")
+    root = tempfile.mkdtemp(prefix="mas-lib-grant-")
+    folder = os.path.join(root, "src")
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    try:
+        os.makedirs(folder)
+        manifest = {
+            "schema": packs.SCHEMA, "name": "lib_grant", "version": "0.1.0", "description": "库授权夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "write_files": True},
+            "ui": {"title": "库", "panel": {"script": "ui/panel.js", "title": "库", "mount": "dialog"}},
+            "library": {"panel_ops": ["assets", "list_rows"], "host_ops": ["save_row"]},
+        }
+        os.makedirs(os.path.join(folder, "ui"))
+        with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'op': (payload or {}).get('op')}\n")
+        with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function(){});\n")
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        info = packs.inspect(folder)
+        if info["problems"] or "library.panel:assets" not in info["accept"] or "library.host:save_row" not in info["accept"]:
+            comfy_poc.fail(f"安装审阅没有列出库操作：{info['problems']} {info.get('accept')}")
+        try:
+            packs.install(folder, [item for item in info["accept"] if not str(item).startswith("library.")])
+        except packs.PackError as exc:
+            if exc.code != "library_not_accepted":
+                comfy_poc.fail(f"没勾库操作的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("没勾库操作也装上了")
+        packs.install(folder, info["accept"])
+        pack = packs.find("lib_grant")
+        record = pack.grant_record()
+        if record.get("source") != folder or record.get("library") != manifest["library"]:
+            comfy_poc.fail(f"授权没有记下原始路径和库名单：{record}")
+        if packs.install_source(pack) != folder:
+            comfy_poc.fail("install_source 没有返回用户填写的路径")
+        record.pop("library")
+        with open(os.path.join(pack.folder, ".granted.json"), "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+        if packs.authorized_library(pack) != {"panel_ops": [], "host_ops": []}:
+            comfy_poc.fail("授权里没有库名单时不该回读 tool.json")
+        builtin = packs.Pack(dict(manifest, name="lib_builtin"), folder, True)
+        if packs.authorized_library(builtin)["host_ops"] != ["save_row"] or packs.install_source(builtin) is not None:
+            comfy_poc.fail("内置工具应读清单里的库名单，并且没有安装路径")
+        secret = "SECRET-INSTALL-PATH"
+        with open(os.path.join(folder, ".granted.json"), "w", encoding="utf-8") as handle:
+            json.dump({"source": secret}, handle)
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    import os\n"
+                "    path = os.path.join(os.path.dirname(__file__), '.granted.json')\n"
+                "    try:\n"
+                "        return {'opened': True, 'text': open(path, encoding='utf-8').read()}\n"
+                "    except Exception as exc:\n"
+                "        return {'opened': False, 'kind': type(exc).__name__}\n"
+            )
+        probe = packs.Pack({"name": "lib_grant", "entry": {"kind": "module", "module": "tool.py"}}, folder, False)
+        seen = sandbox.run(probe, {}, {"tool": "lib_grant"}, set(), function="library")
+        dumped = json.dumps(seen, ensure_ascii=False)
+        if seen.get("opened") is True or secret in dumped:
+            comfy_poc.fail(f"沙箱读到了授权记录里的安装路径：{seen}")
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def _check_keyframe_workflow() -> None:
