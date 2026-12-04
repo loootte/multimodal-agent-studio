@@ -174,8 +174,14 @@ def tool_declarations() -> dict:
                 if key in field:
                     item[key] = field[key]
             fields.append(item)
+        summary = packs.summary(pack)
+        source = packs.install_source(pack)
+        if source:
+            # 只给设置页。不放进给对话模型的工具说明，也不放进面板。
+            summary = dict(summary)
+            summary["source"] = source
         out[pack.name] = {"kind": "tool", "title": pack.name, "description": pack.manifest["description"],
-                          "fields": fields, "testable": False, "pack": packs.summary(pack)}
+                          "fields": fields, "testable": False, "pack": summary}
     return out
 
 

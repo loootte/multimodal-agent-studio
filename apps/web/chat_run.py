@@ -2143,6 +2143,12 @@ def start_form_tool(app, session_id: str, name: str, body) -> Run:
     generation = composed.get("generation") if local_resource and isinstance(composed.get("generation"), dict) else None
     expect = None
     if generation is not None:
+        from services.tools import packs as tool_packs
+
+        lists = tool_packs.authorized_library(pack)
+        # 版本核对用的读取操作必须在授权名单里。不在名单里就不进沙箱。
+        if "read_version" not in lists["panel_ops"] and "read_version" not in lists["host_ops"]:
+            raise RequestError(400, "library_conflict", "库里的这一版和刚读到的不一致。")
         snapped = _library_call(pack, app, "read_version", {"version_id": generation["version_id"]})
         version = _read_version_fields(snapped)
         # 不一致就不提交，也不 commit_version。版本留在 pending。
@@ -2306,12 +2312,48 @@ def _nearest_aspect(width: int, height: int) -> str:
 _ASPECT_RATIO = {"1:1": 1.0, "16:9": 16 / 9, "9:16": 9 / 16}
 
 
-def _library_call(pack, app, op: str, body: dict) -> dict:
-    """宿主自己调沙箱 library()。不 import 已安装的 tool.py，也不读 library.json。"""
-    from services.tools import sandbox
+def _library_call(pack, app, op: str, body: dict, revision=None) -> dict:
+    """宿主调用工具的 library()。
 
+    职责：已安装工具进沙箱。内置 module 工具在本进程调用（代码本来就在仓库里）。
+    不 import 已安装的 tool.py。参数和返回值里都不放安装路径。
+    参数：``pack`` 是工具；``app`` 是宿主；``op`` 和 ``body`` 是库操作；``revision`` 可选。
+    返回值：library() 的对象。不是对象时为空对象。
+    副作用：可能启动沙箱子进程，或调用内置工具的 library。
+    """
+    payload = {"op": op, "body": body}
+    if revision is not None:
+        payload["revision"] = revision
     ctx = module_tools._ctx(pack, _tool_config(app, pack.name))
-    result = sandbox.run(pack, {"op": op, "body": body}, ctx, pack.effective(), function="library")
+    if pack.builtin:
+        result = _builtin_library(pack, payload, ctx)
+    else:
+        from services.tools import sandbox
+
+        result = sandbox.run(pack, payload, ctx, pack.effective(), function="library")
+    return result if isinstance(result, dict) else {}
+
+
+def _builtin_library(pack, payload: dict, ctx: dict) -> dict:
+    """在本进程调用内置工具的 library()。
+
+    职责：只给已经在宿主进程里的内置 module 工具。没有这个函数就返回和沙箱一样的错误对象。
+    参数：``pack`` 是内置工具；``payload`` 是 ``{op, body, revision?}``；``ctx`` 是纯 JSON。
+    返回值：工具返回的对象，或带 error 的对象。
+    副作用：执行内置工具代码。不把安装路径写进参数。
+    """
+    try:
+        module = module_tools.load_builtin(pack.module_path(), pack.folder)
+    except Exception:
+        return {"ok": False, "error": {"code": "tool_error", "message": "工具代码出错了。"}}
+    fn = getattr(module, "library", None)
+    if not callable(fn):
+        return {"ok": False, "error": {"code": "tool_error", "message": "工具没有 library()。"}}
+    try:
+        result = fn(payload, ctx)
+    except Exception:
+        print(f"module tool {pack.name}.library failed", file=sys.stderr)
+        return {"ok": False, "error": {"code": "tool_error", "message": "工具代码出错了。"}}
     return result if isinstance(result, dict) else {}
 
 
@@ -2353,8 +2395,14 @@ def _immutable_expect(version: dict) -> dict:
     return expect
 
 
-def _keyframe_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | None:
-    """comfy_image 出图失败时映射 reason。没有 version_id 的路径不改事件。"""
+def _library_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | None:
+    """local_resource 写回库失败时映射 reason。没有 version_id 的路径不改事件。
+
+    职责：理由属于契约（``_RUN_REASONS``），不按某个工具的名字分支。
+    参数：``plan`` 是这一轮出图计划；``error`` 是失败对象；``cancelled`` 为真时理由是 cancelled。
+    返回值：契约里的 reason。没有版本要写回时沿用 ``_run_reason``。
+    副作用：无。
+    """
     if not isinstance(plan, dict) or not plan.get("version_id"):
         return _run_reason(plan, error, cancelled=cancelled)
     if cancelled:
@@ -2378,8 +2426,14 @@ def _keyframe_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str |
     return "template_rejected"
 
 
-def _keyframe_preflight(app, plan) -> dict | None:
-    """生成前做和测试连接一样的 class_type 检查。没有 generation 时不请求 ComfyUI。"""
+def _library_preflight(app, plan) -> dict | None:
+    """生成前做和测试连接一样的 class_type 检查。没有要写回的版本时不请求 ComfyUI。
+
+    职责：任何 local_resource 库工具在带着 version_id 出图前都走这一次检查。
+    参数：``app`` 是宿主；``plan`` 是出图计划。
+    返回值：可以开始时为 None。连不上或节点缺失时是 error 对象，带 reason。
+    副作用：可能请求本机 ComfyUI 的 /object_info。
+    """
     if not isinstance(plan, dict) or not plan.get("version_id"):
         return None
     try:
@@ -2400,13 +2454,27 @@ def _keyframe_preflight(app, plan) -> dict | None:
     return None
 
 
-def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -> None:
-    """出图结束（成功、失败、取消、提交前拒绝）后由宿主填写版本。复制源只限这一次的新工件。"""
+def _commit_local_resource(app, session_id: str, run, plan: dict, last, status: str) -> None:
+    """出图结束（成功、失败、取消、提交前拒绝）后把图片写回工具自己的库。
+
+    职责：在该工具的数据目录写入 blob，可选按通用规则生成小图，核对哈希，再调用授权记录里的仅宿主提交操作。
+    没有 version_id，或授权里没有 host_ops，就不提交。复制源只限这一次的新工件。
+    参数：``app`` 是宿主；``session_id`` 是会话；``run`` 是这一轮；``plan`` 是出图计划；
+    ``last`` 是最后一次生成结果；``status`` 是 completed、cancelled 或 failed。
+    返回值：无。
+    副作用：可能写 blob，并调用沙箱或内置 library。
+    """
     if not plan.get("version_id"):
         return
     pack = module_tools.get(plan.get("tool") or "")
     if pack is None:
         return
+    from services.tools import packs as tool_packs
+
+    host_ops = tool_packs.authorized_library(pack)["host_ops"]
+    if not host_ops:
+        return
+    commit_op = host_ops[0]
     expect = plan.get("expect")
     if not isinstance(expect, dict) or set(expect) != set(_IMMUTABLE_FIELDS):
         return
@@ -2429,9 +2497,9 @@ def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -
         body["resolved_seed"] = None
     elif status != "completed":
         error = (last or {}).get("error") if isinstance(last, dict) else {}
-        body["reason"] = _keyframe_fail_reason(plan, error if isinstance(error, dict) else {}, cancelled=False)
+        body["reason"] = _library_fail_reason(plan, error if isinstance(error, dict) else {}, cancelled=False)
     else:
-        copied = _copy_keyframe_blob(pack, session_id, raw, generation)
+        copied = _copy_library_blob(pack, session_id, raw, generation)
         if isinstance(copied, str):
             body["status"] = "failed"
             mapped = "blob_copy_failed" if copied == "data_dir_unavailable" else copied
@@ -2452,7 +2520,7 @@ def _commit_keyframe(app, session_id: str, run, plan: dict, last, status: str) -
                 body["resolved_seed"] = resolved
     if body["status"] != "generated" and body["reason"] not in _RUN_REASONS:
         body["reason"] = "template_rejected"
-    _commit_library(pack, app, body)
+    _commit_library(pack, app, commit_op, body)
 
 
 def _library_error_code(result) -> str:
@@ -2472,17 +2540,16 @@ def _library_error_code(result) -> str:
     return code if isinstance(code, str) else ""
 
 
-def _commit_library(pack, app, body: dict) -> None:
-    """把版本结果交给沙箱。
+def _commit_library(pack, app, op: str, body: dict) -> None:
+    """把版本结果交给工具声明的仅宿主提交操作。
 
-    职责：``image.thumb`` 能写上就写上。旧库的 ``IMAGE_KEYS`` 不认识 ``thumb`` 时会
-    ``invalid_parameter`` 且不改库；这时去掉小图再提交一次，全图生成不因此失败。
-    参数：``pack`` 是工具；``app`` 是宿主；``body`` 是 ``commit_version`` 的请求。
+    职责：``image.thumb`` 能写上就写上。库不认识 ``thumb`` 而返回 ``invalid_parameter`` 且不改库时，
+    去掉小图再提交一次，全图生成不因此失败。
+    参数：``pack`` 是工具；``app`` 是宿主；``op`` 是授权记录 host_ops 里的提交操作；``body`` 是提交正文。
     返回值：无。
-    副作用：调用沙箱 ``commit_version``。第一次被拒时，小图文件留在 ``blobs/``，
-    不删除，避免误删别的版本已经引用的同一个 sha。
+    副作用：调用 library。第一次被拒时，小图文件留在 ``blobs/``，不删除，避免误删别的版本已经引用的同一个 sha。
     """
-    result = _library_call(pack, app, "commit_version", body)
+    result = _library_call(pack, app, op, body)
     image = body.get("image")
     if not isinstance(image, dict) or "thumb" not in image:
         return
@@ -2492,11 +2559,17 @@ def _commit_library(pack, app, body: dict) -> None:
     slim.pop("thumb", None)
     retried = dict(body)
     retried["image"] = slim
-    _library_call(pack, app, "commit_version", retried)
+    _library_call(pack, app, op, retried)
 
 
-def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
-    """file_for → 哈希 → 临时文件 fsync → os.replace 成 blobs/<sha256>.png。失败返回 reason。"""
+def _copy_library_blob(pack, session_id: str, raw: dict, generation: dict):
+    """把这一次的新图写进该工具数据目录的 blobs/<sha256>.png。
+
+    职责：file_for → 哈希 → 临时文件 fsync → os.replace。再核对哈希。可选生成小图。失败返回 reason 字符串。
+    参数：``pack`` 是工具；``session_id`` 是会话；``raw`` 是这次生成的工件；``generation`` 提供 latent 宽高。
+    返回值：图片记录，或失败原因字符串。
+    副作用：可能在该工具的数据目录新建 blob。不把像素写到标准输出。
+    """
     import hashlib
     import tempfile
 
@@ -2571,7 +2644,7 @@ def _copy_keyframe_blob(pack, session_id: str, raw: dict, generation: dict):
         "prompt_id": None,
     }
     # 小图写失败只省略 thumb。全图记录照旧，生成不因此失败。
-    thumb = _try_keyframe_thumb(blob_dir, dest)
+    thumb = _library_thumb(blob_dir, dest)
     if thumb is not None:
         record["thumb"] = thumb
     return record
@@ -2642,7 +2715,7 @@ def _write_blob_bytes(blob_dir: str, payload: bytes) -> str | None:
     return sha
 
 
-def _try_keyframe_thumb(blob_dir: str, full_path: str) -> dict | None:
+def _library_thumb(blob_dir: str, full_path: str) -> dict | None:
     """在全图旁边再存一份小 PNG。
 
     职责：记录 ``{blob, sha256, width, height}``。``blob`` 仍是 ``blobs/<sha256>.png``。
@@ -2697,7 +2770,7 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
             handle, source = _stage(run, plan["prompt"], "chat", plan.get("rating")), "chat"
         run._image_plan = {"count": plan["count"], "items": []}
         template = plan.get("character") if isinstance(plan.get("character"), dict) else None
-        preflight = _keyframe_preflight(app, plan)
+        preflight = _library_preflight(app, plan)
         if preflight is not None:
             last = {"ok": False, "error": preflight}
         for index in range(plan["count"] if preflight is None else 0):
@@ -2734,13 +2807,13 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
         done = int(getattr(run, "_images_done", 0) or 0)
         if run.cancel.is_set():
             status = "cancelled"
-            _commit_keyframe(app, session_id, run, plan, last, status)
+            _commit_local_resource(app, session_id, run, plan, last, status)
             _fail(app, session_id, message_id, run,
                   GatewayError("cancelled", HUMAN["cancelled"], reason=_run_reason(plan, None, cancelled=True)),
                   app.sessions.message_text(session_id, message_id))
         elif done >= plan["count"]:
             status = "completed"
-            _commit_keyframe(app, session_id, run, plan, last, status)
+            _commit_local_resource(app, session_id, run, plan, last, status)
             _complete(app, session_id, message_id, run, plan.get("done_text") or f"已生成 {done} 张角色图。")
         else:
             error = (last or {}).get("error") or {}
@@ -2750,15 +2823,15 @@ def _character_run(app, session_id, message_id, run, plan) -> None:
             if done:
                 message = f"已生成 {done}/{plan['count']} 张，后面的失败了：" + message
             status = "failed"
-            _commit_keyframe(app, session_id, run, plan, last, status)
-            reason = _keyframe_fail_reason(plan, error, cancelled=False)
+            _commit_local_resource(app, session_id, run, plan, last, status)
+            reason = _library_fail_reason(plan, error, cancelled=False)
             _fail(app, session_id, message_id, run,
                   GatewayError(str(error.get("code") or "comfyui_error"), message, reason=reason),
                   app.sessions.message_text(session_id, message_id))
     except Exception as exc:
         status = "failed"
         try:
-            _commit_keyframe(app, session_id, run, plan, last, status)
+            _commit_local_resource(app, session_id, run, plan, last, status)
         except Exception:
             pass
         _fail(app, session_id, message_id, run, GatewayError("provider_error", HUMAN["provider_error"]),

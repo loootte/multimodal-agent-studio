@@ -68,21 +68,16 @@ _STATIC = {
     "app.css": "text/css; charset=utf-8",
 }
 _MAX_BODY = 1_000_000
-# 面板 library：请求 256 KiB。没有宿主预览时响应 1 MiB。
-# 12 MiB 只给宿主贴上的 read_version 全图，或 read_scene / list_scenes 上每张不超过 32 KiB 的行小图。
+# 面板 library：请求 256 KiB。没有宿主贴上的预览时响应 1 MiB。
+# 12 MiB 只在宿主确实贴了预览之后才用。全图文件不超过 8 MiB，小图每张不超过 32 KiB。
 _LIBRARY_BODY_MAX = 256 * 1024
 _LIBRARY_RESPONSE_MAX = 1024 * 1024
 _LIBRARY_DATA_URL_MAX = 12 * 1024 * 1024
-# 面板可以调用的 op。commit_version 不在这里：面板请求 400 host_only，不起沙箱。
-# assets 由宿主直接回答，同样不起沙箱。
-_PANEL_LIBRARY_OPS = frozenset({
-    "list_scenes", "read_scene", "read_keyframe", "read_version",
-    "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes",
-    "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image",
-    "reorder_keyframes", "set_active", "save_version", "assets",
-})
+# 宿主直接回答的库操作。在授权的 panel_ops 里才回答，不起沙箱。
+_HOST_DIRECT_OPS = frozenset({"assets"})
 _BLOB_NAME = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _PNG_MAX = 8 * 1024 * 1024
+_PREVIEW_KINDS = frozenset({"full", "thumb"})
 
 
 def _static_build() -> str:
@@ -1179,17 +1174,30 @@ def _tool_panel_route(handler: BaseHTTPRequestHandler, method: str, name: str, r
 
 
 def _library_pack(name: str):
-    """已安装的 module 工具，且生效权限里同时有 ui 和 write_files，沙箱也允许 library。
-    不 import tool.py。内置工具不走这条路由。"""
+    """带库声明、且生效权限里同时有 ui 和 write_files 的 module 工具。
+
+    职责：已安装工具走沙箱 library。内置 module 工具只有清单里声明了库操作才走这条路由，
+    调用在宿主进程里（内置代码本来就在进程内）。没有声明的内置工具仍是 404。
+    不 import 已安装的 tool.py。
+    参数：``name`` 是工具名。
+    返回值：工具包。不能走这条路由时为 None。
+    副作用：无。
+    """
     pack = module_tools.get(name)
-    if pack is None or pack.builtin:
+    if pack is None:
         return None
     if "ui" not in pack.effective() or "write_files" not in pack.effective():
         return None
-    from services.tools import sandbox
+    from services.tools import packs as tool_packs
 
-    if "library" not in sandbox.FUNCTIONS:
+    lists = tool_packs.authorized_library(pack)
+    if pack.builtin and not lists["panel_ops"] and not lists["host_ops"]:
         return None
+    if not pack.builtin:
+        from services.tools import sandbox
+
+        if "library" not in sandbox.FUNCTIONS:
+            return None
     return pack
 
 
@@ -1200,13 +1208,12 @@ def _content_length(handler: BaseHTTPRequestHandler) -> int:
         return -1
 
 
-def _library_http_result(result: dict, *, preview: str | None = None) -> tuple[int, dict]:
+def _library_http_result(result: dict) -> tuple[int, dict]:
     """沙箱结果变成 HTTP。没有 library() 时当作路由不存在。不把工具名和正文写进日志。
 
-    职责：没有宿主预览时整段不超过 1 MiB，沙箱留下的 ``data_url`` 不能把上限放到 12 MiB。
-    ``preview="version"`` 只放行顶层那一张全图（解码后不超过 8 MiB）。
-    ``preview="rows"`` 只放行 ``read_scene`` / ``list_scenes`` 行上的小图（每张解码后不超过 32 KiB）。
-    参数：``result`` 是准备返回的对象；``preview`` 标明宿主贴上的预览种类。
+    职责：没有宿主贴上的预览时整段不超过 1 MiB。沙箱自己的 ``data_url`` 不能把上限放到 12 MiB。
+    12 MiB 只在结果里确实有宿主贴上的预览标记时使用。小图每张解码后不超过 32 KiB，全图不超过 8 MiB。
+    参数：``result`` 是准备返回的对象。预览由对象上的 ``preview`` 和 ``blob`` 标记认出来。
     返回值：HTTP 状态和响应体。过大时是 400 ``response_too_large``。
     副作用：无。
     """
@@ -1222,13 +1229,13 @@ def _library_http_result(result: dict, *, preview: str | None = None) -> tuple[i
             return 404, {"code": "not_found", "message": "没有这个接口。"}
         status = 403 if code == "permission_denied" else 400
         return status, {"code": code, "message": message[:500]}
-    bare, preview_urls, problem = _library_preview_budget(result, preview)
+    bare, attached, problem = _library_preview_budget(result)
     if problem:
         return 400, {"code": "response_too_large", "message": "结果太大。"}
     if len(json.dumps(bare, ensure_ascii=False).encode("utf-8")) > _LIBRARY_RESPONSE_MAX:
         return 400, {"code": "response_too_large", "message": "结果太大。"}
     raw = json.dumps(result, ensure_ascii=False).encode("utf-8")
-    limit = _LIBRARY_DATA_URL_MAX if preview_urls else _LIBRARY_RESPONSE_MAX
+    limit = _LIBRARY_DATA_URL_MAX if attached else _LIBRARY_RESPONSE_MAX
     if len(raw) > limit:
         return 400, {"code": "response_too_large", "message": "结果太大。"}
     return 200, result
@@ -1251,94 +1258,62 @@ def _data_url_size(url) -> int | None:
         return None
 
 
-def _library_preview_budget(result: dict, preview: str | None) -> tuple[dict, bool, bool]:
+def _is_preview_marker(value) -> bool:
+    """这个对象是不是「请宿主贴预览」的标记。
+
+    职责：只认同时带合法 blob 路径和 preview 为 full 或 thumb 的对象。不认操作名，也不认固定的 JSON 路径。
+    参数：``value`` 是结果树里的一个值。
+    返回值：是标记时为 True。
+    副作用：无。
+    """
+    if not isinstance(value, dict):
+        return False
+    blob = value.get("blob")
+    return value.get("preview") in _PREVIEW_KINDS and isinstance(blob, str) and bool(_BLOB_NAME.fullmatch(blob))
+
+
+def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
     """算出去掉宿主预览后的 JSON，并核对预览大小。
 
-    职责：只有声明过的宿主预览能离开 1 MiB。其它 ``data_url`` 留在裸 JSON 里。
-    参数：``result`` 是响应对象；``preview`` 是 ``version``、``rows`` 或空。
+    职责：只有标记上由宿主贴的 ``data_url`` 能离开 1 MiB。其它 ``data_url`` 留在裸 JSON 里。
+    全图最多算一张；再多的 full 标记上的 ``data_url`` 仍算裸正文。小图每张不超过 32 KiB，全图不超过 8 MiB。
+    参数：``result`` 是响应对象。
     返回值：``(裸对象, 是否真有宿主预览, 预览本身是否已经太大)``。
     副作用：无。
     """
-    if preview == "version":
-        url = result.get("data_url")
-        size = _data_url_size(url)
-        if not size or size > _PNG_MAX:
-            return result, False, bool(url)
-        bare = dict(result)
-        bare.pop("data_url", None)
-        return bare, True, False
-    if preview == "rows":
-        urls = _row_data_urls(result)
-        if not urls:
-            return result, False, False
-        if any(_data_url_size(url) is None or _data_url_size(url) > _thumb_limit() for url in urls):
-            return result, False, True
-        return _without_row_data_urls(result), True, False
-    return result, False, False
+    state = {"fulls": 0, "attached": False, "problem": False}
 
-
-def _row_data_urls(result: dict) -> list[str]:
-    """收集列表行上的 data_url。
-
-    职责：只认 ``keyframes`` 以及 ``scenes[].keyframes`` 的行。不认 ``thumb.data_url`` 和其它键。
-    参数：``result`` 是 ``read_scene`` 或 ``list_scenes`` 的结果。
-    返回值：非空 data URL 列表。
-    副作用：无。
-    """
-    found = []
-
-    def take(rows) -> None:
-        if not isinstance(rows, list):
-            return
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            url = row.get("data_url")
+    def walk(value):
+        if isinstance(value, dict):
+            marker = _is_preview_marker(value)
+            url = value.get("data_url") if marker else None
+            exempt = False
             if isinstance(url, str) and url:
-                found.append(url)
+                kind = value.get("preview")
+                size = _data_url_size(url)
+                limit = _PNG_MAX if kind == "full" else _thumb_limit()
+                if kind == "full" and state["fulls"] >= 1:
+                    exempt = False
+                else:
+                    if kind == "full":
+                        state["fulls"] += 1
+                    if size is None or size > limit:
+                        state["problem"] = True
+                    else:
+                        state["attached"] = True
+                        exempt = True
+            out = {}
+            for key, item in value.items():
+                if key == "data_url" and exempt:
+                    continue
+                out[key] = walk(item)
+            return out
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
 
-    take(result.get("keyframes"))
-    scenes = result.get("scenes")
-    if isinstance(scenes, list):
-        for scene in scenes:
-            if isinstance(scene, dict):
-                take(scene.get("keyframes"))
-    return found
-
-
-def _without_row_data_urls(result: dict) -> dict:
-    """去掉列表行上的 data_url，留下其它键。
-
-    职责：算 1 MiB 时不把宿主贴的行小图算进去。``thumb.data_url`` 仍然算裸正文。
-    参数：``result`` 是响应对象。
-    返回值：新的对象。
-    副作用：无。
-    """
-
-    def scrub(rows):
-        if not isinstance(rows, list):
-            return rows
-        cleaned = []
-        for row in rows:
-            if isinstance(row, dict) and "data_url" in row:
-                row = dict(row)
-                row.pop("data_url", None)
-            cleaned.append(row)
-        return cleaned
-
-    out = dict(result)
-    if "keyframes" in out:
-        out["keyframes"] = scrub(out.get("keyframes"))
-    scenes = out.get("scenes")
-    if isinstance(scenes, list):
-        new_scenes = []
-        for scene in scenes:
-            if isinstance(scene, dict) and "keyframes" in scene:
-                scene = dict(scene)
-                scene["keyframes"] = scrub(scene.get("keyframes"))
-            new_scenes.append(scene)
-        out["scenes"] = new_scenes
-    return out
+    bare = walk(result)
+    return bare, state["attached"], state["problem"]
 
 
 def _without_data_urls(value):
@@ -1376,14 +1351,19 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         "web.request", trace_id="lib_" + uuid.uuid4().hex, method="POST",
         path=f"/api/tools/{name}/library", op=op_field,
     )
-    if op == "commit_version":
+    from services.tools import packs as tool_packs
+
+    lists = tool_packs.authorized_library(pack)
+    host_ops = set(lists["host_ops"])
+    panel_ops = set(lists["panel_ops"])
+    if isinstance(op, str) and op in host_ops:
         _send_json(handler, 400, {"code": "host_only", "message": "这个操作只能由宿主调用。"})
         return
-    if op == "assets":
-        _send_json(handler, *_library_assets(app))
-        return
-    if not isinstance(op, str) or op not in _PANEL_LIBRARY_OPS:
+    if not isinstance(op, str) or op not in panel_ops:
         _send_json(handler, 400, {"code": "invalid_parameter", "message": "不认识的操作。"})
+        return
+    if op in _HOST_DIRECT_OPS:
+        _send_json(handler, *_library_assets(app))
         return
     raw_body = body.get("body", {})
     if not isinstance(raw_body, dict):
@@ -1395,9 +1375,6 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         revision = raw_body.get("revision")
     else:
         revision = None
-    from services.tools import packs as tool_packs
-    from services.tools import sandbox
-
     problem = tool_packs.gate(pack)
     if problem:
         error = problem.get("error") if isinstance(problem.get("error"), dict) else {}
@@ -1406,22 +1383,13 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
             "message": str(error.get("message") or "工具不可用。"),
         })
         return
-    ctx = module_tools._ctx(pack, chat_run._tool_config(app, name))
-    result = sandbox.run(pack, {"op": op, "body": raw_body, "revision": revision}, ctx, pack.effective(), function="library")
-    preview = None
+    result = chat_run._library_call(pack, app, op, raw_body, revision=revision)
     if isinstance(result, dict):
-        # 沙箱自带的 data_url（含 thumb.data_url）一律丢掉，再由宿主贴允许的预览。
+        # 沙箱自带的 data_url 一律丢掉，再由宿主按标记贴预览。
         result = _without_data_urls(result)
     if _library_result_ok(result):
-        if op == "read_version":
-            result = _attach_version_preview(pack.name, result)
-            if isinstance(result.get("data_url"), str) and result.get("data_url"):
-                preview = "version"
-        elif op in ("read_scene", "list_scenes"):
-            result = _attach_scene_thumbs(pack.name, result)
-            if _row_data_urls(result):
-                preview = "rows"
-    status, view = _library_http_result(result, preview=preview)
+        result = _attach_library_previews(pack.name, result)
+    status, view = _library_http_result(result)
     _send_json(handler, status, view)
 
 
@@ -1494,25 +1462,6 @@ def _thumb_limit() -> int:
     return png_thumb.THUMB_MAX_BYTES
 
 
-def _thumb_blob(thumb) -> str | None:
-    """小图记录里的相对路径。
-
-    职责：只接受 ``blobs/<sha256>.png``，且和 ``sha256`` 相同。不读全图的 ``blob``。
-    参数：``thumb`` 是 ``image.thumb`` 或列表行上的 ``thumb``。
-    返回值：相对路径。形状不对时为 None。
-    副作用：无。
-    """
-    if not isinstance(thumb, dict):
-        return None
-    blob = thumb.get("blob")
-    sha = thumb.get("sha256")
-    if not isinstance(blob, str) or not isinstance(sha, str):
-        return None
-    if not _BLOB_NAME.fullmatch(blob) or blob != f"blobs/{sha}.png":
-        return None
-    return blob
-
-
 def _data_url_for_blob(name: str, rel: str, limit: int) -> tuple[str | None, str | None]:
     """把一个 blob 读成 data URL。
 
@@ -1540,84 +1489,56 @@ def _data_url_for_blob(name: str, rel: str, limit: int) -> tuple[str | None, str
     return None, "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
-def _attach_version_preview(name: str, result: dict) -> dict:
-    """read_version 的 data_url 由宿主贴上。blob 只认 version.image.blob。超过 8 MiB 不编码。"""
-    out = dict(result)
-    out.pop("data_url", None)
-    version = out.get("version") if isinstance(out.get("version"), dict) else None
-    image = version.get("image") if isinstance(version, dict) and isinstance(version.get("image"), dict) else None
-    rel = image.get("blob") if isinstance(image, dict) else None
-    if not rel:
-        if out.get("image_state") != "none":
-            out["image_state"] = "none"
-        return out
-    state, data_url = _data_url_for_blob(name, rel, _PNG_MAX)
-    if state or not data_url:
-        out["image_state"] = state or "missing"
-        return out
-    out.pop("image_state", None)
-    out["data_url"] = data_url
-    return out
+def _attach_library_previews(name: str, result: dict) -> dict:
+    """按预览标记把 blob 贴成 data_url。
 
-
-def _attach_thumb_row(name: str, frame) -> dict | object:
-    """给一行关键帧贴 thumb.blob 的 data_url。
-
-    职责：只认这一行的 ``thumb``。sha 必须等于路径。不读全图，不调 ``read_version``。
-    参数：``name`` 是工具名；``frame`` 是一行，或不是对象。
-    返回值：贴了 ``data_url`` 或标了 ``image_state`` 的行。不是对象时原样返回。
-    副作用：可能读取一张不超过小图上限的 PNG。
-    """
-    if not isinstance(frame, dict):
-        return frame
-    row = dict(frame)
-    row.pop("data_url", None)
-    thumb = row.get("thumb")
-    if isinstance(thumb, dict):
-        thumb = dict(thumb)
-        thumb.pop("data_url", None)
-        row["thumb"] = thumb
-    rel = _thumb_blob(thumb)
-    if rel is None:
-        return row
-    state, data_url = _data_url_for_blob(name, rel, _thumb_limit())
-    if state or not data_url:
-        row["image_state"] = state or "missing"
-        return row
-    row.pop("image_state", None)
-    row["data_url"] = data_url
-    return row
-
-
-def _attach_scene_thumbs(name: str, result: dict) -> dict:
-    """read_scene 和 list_scenes 只贴每行 thumb.blob。
-
-    职责：``read_scene`` 的行在 ``keyframes``。``list_scenes`` 的行在 ``scenes[i].keyframes``。
-    场景没有 ``keyframes`` 时原样留下。不读全图，不再调 ``read_version``。
+    职责：先序遍历结果。对象同时有 ``blobs/<64 位十六进制>.png`` 的 blob，且 preview 为 full 或 thumb，
+    就是标记。data_url 贴在这个对象上。全图最多一张（文件不超过 8 MiB）；小图可以多张，每张不超过 32 KiB。
+    文件不在标 image_state=missing，超过上限标 too_large，都不编码。多出来的 full 标记不再贴。
     参数：``name`` 是工具名；``result`` 是已经去掉沙箱 data_url 的结果。
-    返回值：有小图的行多了 ``data_url``，或 ``image_state`` 为 ``missing`` / ``too_large``。
-    副作用：读取不超过小图上限的 PNG。像素不进沙箱标准输出。
+    返回值：同一棵树。贴上的对象多了 data_url，或 image_state 为 missing / too_large。
+    副作用：读取这个工具数据目录里不超过上限的 PNG。像素不进沙箱标准输出。
     """
-    frames = result.get("keyframes")
-    scenes = result.get("scenes")
-    if not isinstance(frames, list) and not isinstance(scenes, list):
-        return result
-    out = dict(result)
-    out.pop("data_url", None)
-    if isinstance(frames, list):
-        out["keyframes"] = [_attach_thumb_row(name, row) for row in frames]
-    if isinstance(scenes, list):
-        new_scenes = []
-        for scene in scenes:
-            if not isinstance(scene, dict) or not isinstance(scene.get("keyframes"), list):
-                new_scenes.append(scene)
-                continue
-            scene = dict(scene)
-            scene.pop("data_url", None)
-            scene["keyframes"] = [_attach_thumb_row(name, row) for row in scene["keyframes"]]
-            new_scenes.append(scene)
-        out["scenes"] = new_scenes
-    return out
+    state = {"full_used": False}
+
+    def visit(node) -> None:
+        if isinstance(node, dict):
+            _attach_one_preview(name, node, state)
+            for item in node.values():
+                visit(item)
+        elif isinstance(node, list):
+            for item in node:
+                visit(item)
+
+    visit(result)
+    return result
+
+
+def _attach_one_preview(name: str, obj: dict, state: dict) -> None:
+    """给一个标记对象贴预览。
+
+    职责：不是标记就什么都不做。第一张 full 用全图上限，thumb 用小图上限。
+    参数：``name`` 是工具名；``obj`` 是结果里的对象；``state`` 记下全图名额用过没有。
+    返回值：无。
+    副作用：可能读取一张 PNG，并改 ``obj`` 的 data_url 或 image_state。
+    """
+    if not _is_preview_marker(obj):
+        return
+    kind = obj.get("preview")
+    if kind == "full":
+        if state["full_used"]:
+            return
+        state["full_used"] = True
+        limit = _PNG_MAX
+    else:
+        limit = _thumb_limit()
+    image_state, data_url = _data_url_for_blob(name, obj.get("blob"), limit)
+    if image_state or not data_url:
+        obj["image_state"] = image_state or "missing"
+        obj.pop("data_url", None)
+        return
+    obj.pop("image_state", None)
+    obj["data_url"] = data_url
 
 
 def _form_tool_route(handler: BaseHTTPRequestHandler, app, method: str, name: str, action: str) -> None:

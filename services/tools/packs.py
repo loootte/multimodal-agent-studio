@@ -61,7 +61,10 @@ _NAME = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 _FIELDS = {"schema", "name", "version", "description", "order", "parameters", "mutating", "confirm",
            "confirm_args", "entry", "config", "requires", "permissions", "parameter_sources", "mcp",
-           "ui", "content"}
+           "ui", "content", "library"}
+# library 操作名，和面板路由用的是同一条：小写开头，后面最多 40 个 [a-z0-9_]。
+_OP_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
+_LIBRARY_OPS_MAX = 40
 ENTRY_KINDS = ("python", "host", "module", "mcp")
 MCP_TRANSPORTS = ("stdio", "http")
 MCP_SEPARATOR = "__"  # 远端工具投影成 <包名>__<工具名>；第三方包名里不许出现
@@ -259,6 +262,7 @@ def validate_manifest(data, *, builtin: bool = False) -> list[str]:
         problems.append(f"permissions 只能包含布尔值的 {'、'.join(PERMISSIONS)}。")
     elif perms.get("send_local_to_model"):
         problems.append("send_local_to_model 必须是 false：本地内容不能交给第三方模型。")
+    problems.extend(_library_problems(data.get("library") if isinstance(data, dict) else None))
     return problems
 
 
@@ -387,6 +391,131 @@ def _panel_problems(panel) -> list[str]:
     if "comfy_image" in panel and not isinstance(panel["comfy_image"], bool):
         out.append("ui.panel.comfy_image 必须是 true/false。")
     return out
+
+
+def _library_problems(library) -> list[str]:
+    """检查清单里的 library。
+
+    职责：panel_ops 是面板可调用的操作，host_ops 是只有宿主能调用的操作。名字用现有的操作名格式。
+    参数：``library`` 是 tool.json 的 library；没有这个字段时为 None。
+    返回值：问题列表。空列表表示合格或未声明。
+    副作用：无。
+    """
+    if library is None:
+        return []
+    if not isinstance(library, dict):
+        return ["library 必须是对象。"]
+    extra = sorted(set(library) - {"panel_ops", "host_ops"})
+    if extra:
+        return ["library 只能有 panel_ops、host_ops。"]
+    problems = []
+    panel = _op_list_problems(library.get("panel_ops", []), "panel_ops", problems)
+    host = _op_list_problems(library.get("host_ops", []), "host_ops", problems)
+    overlap = sorted(set(panel) & set(host))
+    if overlap:
+        problems.append("library 的 panel_ops 和 host_ops 不能有同一个操作：" + "、".join(overlap) + "。")
+    return problems
+
+
+def _op_list_problems(value, key: str, problems: list[str]) -> list[str]:
+    """读一份操作名列表，把不合格的写进 problems。
+
+    职责：类型、条数、名字格式和重复都在这里查。
+    参数：``value`` 是清单里的列表；``key`` 是 panel_ops 或 host_ops；``problems`` 用来追加说明。
+    返回值：合格的名字，顺序与清单一致。不合格时可能是空列表。
+    副作用：往 ``problems`` 里追加文字。
+    """
+    if not isinstance(value, list):
+        problems.append(f"library.{key} 必须是字符串列表。")
+        return []
+    if len(value) > _LIBRARY_OPS_MAX:
+        problems.append(f"library.{key} 最多 {_LIBRARY_OPS_MAX} 个。")
+        return []
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not _OP_NAME.fullmatch(item):
+            problems.append(f"library.{key} 里的操作名不合格。")
+            continue
+        if item in out:
+            problems.append(f"library.{key} 有重复的操作。")
+            continue
+        out.append(item)
+    return out
+
+
+def library_declaration(data: dict) -> dict | None:
+    """清单里声明的库操作。
+
+    职责：安装审阅和写入授权时用这份，不在运行时再读一遍清单当白名单。
+    参数：``data`` 是 tool.json。
+    返回值：``{"panel_ops", "host_ops"}``。没有 library 或不合格时为 None。
+    副作用：无。
+    """
+    if not isinstance(data, dict) or "library" not in data:
+        return None
+    problems = _library_problems(data.get("library"))
+    if problems:
+        return None
+    library = data.get("library") if isinstance(data.get("library"), dict) else {}
+    return {
+        "panel_ops": list(library.get("panel_ops") or []),
+        "host_ops": list(library.get("host_ops") or []),
+    }
+
+
+def _names_from_grant(value) -> list[str]:
+    """从授权记录里取出合格的操作名。
+
+    职责：运行时只信授权记录里的名字。格式不对的丢掉，不回退去读 tool.json。
+    参数：``value`` 是授权里的 panel_ops 或 host_ops。
+    返回值：去重后的名字，顺序保留。
+    副作用：无。
+    """
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value:
+        if isinstance(item, str) and _OP_NAME.fullmatch(item) and item not in out:
+            out.append(item)
+    return out
+
+
+def authorized_library(pack: "Pack") -> dict:
+    """这个工具当前允许的库操作。
+
+    职责：已安装工具只读授权记录。记录里没有 library 就是空名单，面板操作都不能调用。
+    内置 module 工具没有安装授权文件，名单来自仓库里的 tool.json（和代码一起审查）。
+    参数：``pack`` 是工具包。
+    返回值：``{"panel_ops", "host_ops"}``。两边都不会出现同一个名字；重复时留在 host_ops。
+    副作用：可能读取授权文件。
+    """
+    if pack.builtin:
+        declared = library_declaration(pack.manifest)
+        if not declared:
+            return {"panel_ops": [], "host_ops": []}
+        return declared
+    library = pack.grant_record().get("library")
+    if not isinstance(library, dict):
+        return {"panel_ops": [], "host_ops": []}
+    host = _names_from_grant(library.get("host_ops"))
+    panel = [name for name in _names_from_grant(library.get("panel_ops")) if name not in set(host)]
+    return {"panel_ops": panel, "host_ops": host}
+
+
+def install_source(pack: "Pack") -> str | None:
+    """安装时用户填写的原始路径。
+
+    职责：只返回授权记录里的 source。没有这条、或是空的，就不猜、不扫盘。
+    参数：``pack`` 是工具包。
+    返回值：路径字符串。内置工具、旧安装、记录里没有时为 None。
+    副作用：可能读取授权文件。
+    """
+    if pack.builtin:
+        return None
+    source = pack.grant_record().get("source")
+    if isinstance(source, str) and source:
+        return source
+    return None
 
 
 def panel_spec(data: dict) -> dict | None:
@@ -830,6 +959,17 @@ def review(data: dict, code: bool = False, panel: list | None = None) -> dict:
     pack_name = data.get("name") if isinstance(data.get("name"), str) else None
     for item in tool_policy.relaxations(pack_name):
         items.append({"permission": item["permission"], "label": item["label"], "risk": "high", "effect": item["effect"]})
+    declared = library_declaration(data)
+    if declared:
+        for name in declared["panel_ops"]:
+            effect = "面板可以调用这个库操作。"
+            if name == "assets":
+                effect = "面板可以请求模型名和 LoRA 名。由宿主直接列出，不起沙箱，相对路径（含子目录）保留。"
+            items.append({"permission": "library.panel:" + name, "label": "面板库操作 " + name, "risk": "medium",
+                          "effect": effect})
+        for name in declared["host_ops"]:
+            items.append({"permission": "library.host:" + name, "label": "仅宿主库操作 " + name, "risk": "medium",
+                          "effect": "面板不能调用。出图结束时由宿主调用，用来把图片写回这个工具自己的库。"})
     return out
 
 
@@ -979,7 +1119,13 @@ def inspect(source: str) -> dict:
 
         relaxed = [item["permission"] for item in tool_policy.relaxations(data.get("name"))] \
             if isinstance(data, dict) and isinstance(data.get("name"), str) else []
-        accept = sorted(permissions + ([ACCEPT_CODE] if code else []) + ([ACCEPT_ADULT] if level == "adult" else []) + relaxed)
+        declared = library_declaration(data) if isinstance(data, dict) else None
+        library_accept = []
+        if declared:
+            library_accept = ["library.panel:" + name for name in declared["panel_ops"]]
+            library_accept += ["library.host:" + name for name in declared["host_ops"]]
+        accept = sorted(permissions + ([ACCEPT_CODE] if code else []) + ([ACCEPT_ADULT] if level == "adult" else [])
+                        + relaxed + library_accept)
         summary = {"name": data.get("name"), "version": data.get("version"), "description": data.get("description"),
                    "permissions": permissions, "code": code, "rating": level,
                    "min_age": content.get("min_age"), "label": content.get("label"), "confirm": content.get("confirm"),
@@ -1021,6 +1167,9 @@ def install(source: str, accept_permissions) -> dict:
         missing_policy = [item for item in wanted if item.startswith("policy:") and item not in given]
         if missing_policy:
             raise PackError("policy_not_accepted", "安装前要确认放宽的安全策略：" + "、".join(missing_policy) + "。")
+        missing_library = [item for item in wanted if item.startswith("library.") and item not in given]
+        if missing_library:
+            raise PackError("library_not_accepted", "安装前要确认库操作。重新安装也要逐项勾选，不能跳过审阅。")
         perms = summary["permissions"]
         raise PackError("permission_not_accepted", f"安装前要确认权限：{'、'.join(perms) or '无'}。")
     folder, temp = _unpack(source)
@@ -1034,7 +1183,17 @@ def install(source: str, accept_permissions) -> dict:
 
         record = {"schema": GRANT_SCHEMA, "permissions": summary["permissions"], "version": summary["version"],
                   "code": summary["code"], "rating": summary["rating"], "digest": pack_digest(staging),
-                  "policy": tool_policy.fingerprint(summary["name"])}
+                  "policy": tool_policy.fingerprint(summary["name"]),
+                  "source": source if isinstance(source, str) else ""}
+        # 运行时白名单只认这里的副本。之后改 tool.json 不会自动多出操作，要重新安装。
+        manifest_path = os.path.join(staging, MANIFEST)
+        try:
+            staged_manifest = _read(manifest_path)
+        except (OSError, ValueError):
+            staged_manifest = None
+        declared = library_declaration(staged_manifest) if isinstance(staged_manifest, dict) else None
+        if declared:
+            record["library"] = {"panel_ops": list(declared["panel_ops"]), "host_ops": list(declared["host_ops"])}
         tool_policy.audit(summary["name"])
         with open(os.path.join(staging, GRANTS), "w", encoding="utf-8") as handle:
             json.dump(record, handle)

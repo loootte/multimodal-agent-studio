@@ -7945,12 +7945,12 @@ def library(payload, ctx):
             )
             with open(os.path.join(folder, name + ".png"), "wb") as handle:
                 handle.write(png)
-            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + name + ".png"})
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + name + ".png", "preview": "full"})
             result["image"] = {"blob": "blobs/" + "ee" * 32 + ".png"}
             result["data_url"] = "data:image/png;base64,AAAA"
             return result
         if version_id == "ver_miss":
-            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + "cd" * 32 + ".png"})
+            result = wrapped(version_id, "pic", inherit, {"blob": "blobs/" + "cd" * 32 + ".png", "preview": "full"})
             result["image"] = {"blob": "blobs/" + "ab" * 32 + ".png"}
             result["data_url"] = "data:image/png;base64,AAAA"
             result["image_state"] = "none"
@@ -7963,19 +7963,21 @@ def library(payload, ctx):
             image = {
                 "blob": "blobs/" + full + ".png",
                 "sha256": full,
-                "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1},
+                "preview": "full",
+                "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1, "preview": "thumb"},
             }
             return wrapped(version_id, "FULLPROMPT-SHOULD-NOT-LEAK", inherit, image)
         if version_id == "ver_fullonly" and root:
             only = _blob(root, _dot(1, 2, 3))
-            return wrapped(version_id, "ONLY-FULL", inherit, {"blob": "blobs/" + only + ".png", "sha256": only})
+            return wrapped(version_id, "ONLY-FULL", inherit, {"blob": "blobs/" + only + ".png", "sha256": only, "preview": "full"})
         if version_id == "ver_thumbmiss" and root:
             full = _blob(root, _dot(4, 5, 6))
             missing = "cd" * 32
             image = {
                 "blob": "blobs/" + full + ".png",
                 "sha256": full,
-                "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                "preview": "full",
+                "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1, "preview": "thumb"},
             }
             return wrapped(version_id, "MISS-FULL", inherit, image)
         return wrapped(version_id or "ver_empty", "", inherit)
@@ -8013,6 +8015,7 @@ def library(payload, ctx):
                                 "sha256": thumb,
                                 "width": 1,
                                 "height": 1,
+                                "preview": "thumb",
                                 "data_url": "data:image/png;base64,U0FORA==",
                             },
                             "image": {"blob": "blobs/" + full + ".png"},
@@ -8032,7 +8035,7 @@ def library(payload, ctx):
                             "active_version_id": "ver_thumbmiss",
                             "status": "generated",
                             "prompt_preview": "",
-                            "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                            "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1, "preview": "thumb"},
                         },
                     ],
                 },
@@ -8064,7 +8067,7 @@ def library(payload, ctx):
                         "active_version_id": "ver_thumb",
                         "status": "generated",
                         "prompt_preview": "p",
-                        "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1},
+                        "thumb": {"blob": "blobs/" + thumb + ".png", "sha256": thumb, "width": 1, "height": 1, "preview": "thumb"},
                         "image": {"blob": "blobs/" + full + ".png"},
                     },
                     {
@@ -8081,7 +8084,7 @@ def library(payload, ctx):
                         "active_version_id": "ver_thumbmiss",
                         "status": "generated",
                         "prompt_preview": "",
-                        "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1},
+                        "thumb": {"blob": "blobs/" + missing + ".png", "sha256": missing, "width": 1, "height": 1, "preview": "thumb"},
                     },
                 ],
                 "unlink": [],
@@ -8115,6 +8118,10 @@ def _library_manifest(name: str, *, ui: bool = True, write_files: bool = True, c
     if write_files:
         perms["write_files"] = True
     manifest["permissions"] = perms
+    manifest["library"] = {
+        "panel_ops": ["list_scenes", "read_scene", "read_keyframe", "read_version", "delete_version", "delete_image", "assets"],
+        "host_ops": ["commit_version"],
+    }
     return manifest
 
 
@@ -8192,8 +8199,8 @@ def _thumb_units() -> None:
         fail(f"宽图没有收到 160×100：{None if made is None else made[1:]} {0 if made is None else len(made[0])}")
     if png_thumb.decode_rgb(made[0]) is None or png_thumb.decode_rgb(made[0])[1:] != (160, 100):
         fail("缩小后的小图解不开")
-    if "commit_version" in server._PANEL_LIBRARY_OPS or not {"delete_version", "delete_image"} <= set(server._PANEL_LIBRARY_OPS):
-        fail(f"面板 op 白名单不对：{sorted(server._PANEL_LIBRARY_OPS)}")
+    if hasattr(server, "_PANEL_LIBRARY_OPS"):
+        fail("宿主不该再留一份写死的面板 op 名单")
     if png_thumb.thumbnail_png(b"not-a-png") is not None:
         fail("坏字节不该变成小图")
     sub = bytes([1, 10, 20, 30, 30, 30, 30])
@@ -8215,28 +8222,29 @@ def _thumb_units() -> None:
     if server._thumb_limit() != png_thumb.THUMB_MAX_BYTES:
         fail("宿主小图上限和生成时不一致")
     thumb_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (24 * 1024)).decode("ascii")
-    many_rows = {"revision": 1, "keyframes": [{"data_url": thumb_url} for _ in range(60)]}
-    status, body = server._library_http_result(many_rows)
+    marker = {"blob": "blobs/" + "ab" * 32 + ".png", "preview": "thumb", "data_url": thumb_url}
+    many_rows = {"revision": 1, "rows": [dict(marker) for _ in range(60)]}
+    status, body = server._library_http_result({"revision": 1, "rows": [{"data_url": thumb_url} for _ in range(60)]})
     if status != 400 or body.get("code") != "response_too_large":
         fail(f"没有宿主预览标志时，超过 1 MiB 的 data_url 应拒绝：{status}")
-    status, body = server._library_http_result(many_rows, preview="rows")
-    if status != 200 or len(body.get("keyframes") or []) != 60:
-        fail(f"行上的小图应放到 12 MiB：{status}")
-    status, body = server._library_http_result({"note": thumb_url * 60}, preview="rows")
+    status, body = server._library_http_result(many_rows)
+    if status != 200 or len(body.get("rows") or []) != 60:
+        fail(f"标记上的小图应放到 12 MiB：{status}")
+    status, body = server._library_http_result({"note": thumb_url * 60})
     if status != 400 or body.get("code") != "response_too_large":
         fail(f"其它键上的 data_url 不该放开 12 MiB：{status} {body}")
-    nested_thumb = {"keyframes": [{"thumb": {"data_url": thumb_url * 60}}]}
-    status, body = server._library_http_result(nested_thumb, preview="rows")
+    nested_thumb = {"rows": [{"note": {"data_url": thumb_url * 60}}]}
+    status, body = server._library_http_result(nested_thumb)
     if status != 400 or body.get("code") != "response_too_large":
-        fail(f"thumb.data_url 不该放开 12 MiB：{status} {body}")
+        fail(f"没有 preview 标记的 data_url 不该放开 12 MiB：{status} {body}")
     fat_thumb = "data:image/png;base64," + base64.b64encode(b"\x00" * (32 * 1024 + 1)).decode("ascii")
-    status, body = server._library_http_result({"keyframes": [{"data_url": fat_thumb}]}, preview="rows")
+    status, body = server._library_http_result({"rows": [{"blob": marker["blob"], "preview": "thumb", "data_url": fat_thumb}]})
     if status != 400 or body.get("code") != "response_too_large":
-        fail(f"超过 32 KiB 的行小图应拒绝：{status} {body}")
+        fail(f"超过 32 KiB 的小图应拒绝：{status} {body}")
     bare = "x" * (server._LIBRARY_RESPONSE_MAX + 20)
-    status, body = server._library_http_result({"note": bare, "keyframes": [{"data_url": thumb_url}]}, preview="rows")
+    status, body = server._library_http_result({"note": bare, "rows": [dict(marker)]})
     if status != 400 or body.get("code") != "response_too_large":
-        fail(f"去掉行预览后仍超过 1 MiB 应拒绝：{status} {body}")
+        fail(f"去掉预览后仍超过 1 MiB 应拒绝：{status} {body}")
 
     directory = tempfile.mkdtemp(prefix="mas-thumb-")
     saved_data = sandbox.DATA_DIR
@@ -8257,7 +8265,7 @@ def _thumb_units() -> None:
             name = "thumb_copy"
 
         image_run.artifact_store = lambda: _Store()
-        record = chat_run._copy_keyframe_blob(
+        record = chat_run._copy_library_blob(
             _Pack(), "s_" + "ab" * 16, {"artifact_id": "art_" + "cd" * 16},
             {"latent": {"width": 1024, "height": 1280}},
         )
@@ -8273,7 +8281,7 @@ def _thumb_units() -> None:
             raise RuntimeError("thumb failed")
 
         png_thumb.thumbnail_png = _boom
-        skipped = chat_run._copy_keyframe_blob(
+        skipped = chat_run._copy_library_blob(
             _Pack(), "s_" + "ab" * 16, {"artifact_id": "art_" + "cd" * 16},
             {"latent": {"width": 1024, "height": 1280}},
         )
@@ -8290,7 +8298,7 @@ def _thumb_units() -> None:
             return {"ok": True}
 
         chat_run._library_call = reject_thumb
-        chat_run._commit_library(None, None, {
+        chat_run._commit_library(None, None, "save_library", {
             "version_id": "ver_x",
             "status": "generated",
             "image": {
@@ -8309,7 +8317,7 @@ def _thumb_units() -> None:
             return {"status": "generated"}
 
         chat_run._library_call = accept
-        chat_run._commit_library(None, None, {"version_id": "ver_x", "status": "generated", "image": {"blob": record["blob"], "thumb": thumb}})
+        chat_run._commit_library(None, None, "save_library", {"version_id": "ver_x", "status": "generated", "image": {"blob": record["blob"], "thumb": thumb}})
         if calls != ["ok"]:
             fail("库收下 thumb 时不该再提交一次")
 
@@ -8326,32 +8334,41 @@ def _thumb_units() -> None:
             thumb_file = handle.read()
         full_url = "data:image/png;base64," + base64.b64encode(full_file).decode("ascii")
         thumb_url = "data:image/png;base64," + base64.b64encode(thumb_file).decode("ascii")
-        version_preview = server._attach_version_preview("thumb_copy", {
-            "version": {"image": {"blob": record["blob"], "sha256": record["sha256"], "thumb": thumb}},
+        version_preview = server._attach_library_previews("thumb_copy", {
+            "version": {"image": {
+                "blob": record["blob"], "sha256": record["sha256"], "preview": "full",
+                "thumb": dict(thumb, preview="thumb"),
+            }},
         })
-        if version_preview.get("data_url") != full_url or version_preview.get("image_state"):
-            fail("read_version 应仍贴全图，不改去贴 thumb")
-        scene = server._attach_scene_thumbs("thumb_copy", {"keyframes": [
-            {"id": "kf_ok", "status": "generated", "thumb": dict(thumb), "image": {"blob": record["blob"]}},
+        image = (version_preview.get("version") or {}).get("image") or {}
+        if image.get("data_url") != full_url or image.get("image_state") or version_preview.get("data_url"):
+            fail("全图应贴在带 preview=full 的对象上")
+        if (image.get("thumb") or {}).get("data_url") != thumb_url:
+            fail("小图应贴在带 preview=thumb 的对象上")
+        scene = server._attach_library_previews("thumb_copy", {"keyframes": [
+            {"id": "kf_ok", "status": "generated", "thumb": dict(thumb, preview="thumb"), "image": {"blob": record["blob"]}},
             {"id": "kf_none", "status": "pending", "prompt_preview": "待生成"},
             {"id": "kf_miss", "status": "generated", "thumb": {
-                "blob": "blobs/" + "ab" * 32 + ".png", "sha256": "ab" * 32, "width": 1, "height": 1,
+                "blob": "blobs/" + "ab" * 32 + ".png", "sha256": "ab" * 32, "width": 1, "height": 1, "preview": "thumb",
             }, "image": {"blob": record["blob"]}},
             {"id": "kf_fat", "status": "generated", "thumb": {
-                "blob": f"blobs/{fat_sha}.png", "sha256": fat_sha, "width": 1, "height": 1,
+                "blob": f"blobs/{fat_sha}.png", "sha256": fat_sha, "width": 1, "height": 1, "preview": "thumb",
             }},
             {"id": "kf_bad", "status": "generated", "thumb": {
-                "blob": record["blob"], "sha256": "cd" * 32, "width": 1, "height": 1,
+                "blob": "not-a-blob", "sha256": "cd" * 32, "width": 1, "height": 1, "preview": "thumb",
             }},
         ]})
         rows = {row["id"]: row for row in scene["keyframes"]}
         scene_text = json.dumps(scene)
-        if rows["kf_ok"].get("data_url") != thumb_url or rows["kf_ok"].get("image_state") \
-                or rows["kf_none"].get("data_url") or rows["kf_miss"].get("image_state") != "missing" \
-                or rows["kf_miss"].get("data_url") or rows["kf_fat"].get("image_state") != "too_large" \
-                or rows["kf_fat"].get("data_url") or rows["kf_bad"].get("data_url") \
+        ok_thumb = rows["kf_ok"].get("thumb") or {}
+        miss_thumb = rows["kf_miss"].get("thumb") or {}
+        fat_row = rows["kf_fat"].get("thumb") or {}
+        if ok_thumb.get("data_url") != thumb_url or rows["kf_ok"].get("data_url") or rows["kf_ok"].get("image_state") \
+                or rows["kf_none"].get("data_url") or miss_thumb.get("image_state") != "missing" \
+                or miss_thumb.get("data_url") or fat_row.get("image_state") != "too_large" \
+                or fat_row.get("data_url") or (rows["kf_bad"].get("thumb") or {}).get("data_url") \
                 or full_url in scene_text:
-            fail("列表没有只按 thumb.blob 贴小图")
+            fail("列表没有只按 thumb 标记贴小图")
     finally:
         png_thumb.thumbnail_png = saved_thumb
         chat_run._library_call = saved_call
@@ -8390,9 +8407,11 @@ def _library_thumb_http(base: str) -> None:
         marker = json.load(handle)
     thumb_bytes = blob_bytes(marker["thumb"])
     full_bytes = blob_bytes(marker["full"])
-    if status != 200 or preview.get("data_url") != data_url(full_bytes) or preview.get("image_state") \
-            or preview.get("data_url") == data_url(thumb_bytes):
-        fail(f"read_version 应仍贴全图：{status} {preview.get('image_state')}")
+    image = (preview.get("version") or {}).get("image") or {}
+    if status != 200 or image.get("data_url") != data_url(full_bytes) or image.get("image_state") \
+            or preview.get("data_url") or image.get("data_url") == data_url(thumb_bytes) \
+            or (image.get("thumb") or {}).get("data_url") != data_url(thumb_bytes):
+        fail(f"全图应贴在 preview=full 的对象上，小图贴在 thumb 上：{status} {image.get('image_state')}")
     before = bodies()
     status, raw = request(
         "POST", base + "/api/tools/kf_bridge/library",
@@ -8401,12 +8420,14 @@ def _library_thumb_http(base: str) -> None:
     scene = json.loads(raw)
     frames = {row.get("id"): row for row in scene.get("keyframes") or []}
     added = bodies()[len(before):]
-    if status != 200 or frames.get("kf_a", {}).get("data_url") != data_url(thumb_bytes) \
-            or frames.get("kf_b", {}).get("data_url") or frames.get("kf_c", {}).get("data_url") \
-            or frames.get("kf_c", {}).get("image_state") != "missing" \
+    thumb_a = (frames.get("kf_a") or {}).get("thumb") or {}
+    thumb_c = (frames.get("kf_c") or {}).get("thumb") or {}
+    if status != 200 or thumb_a.get("data_url") != data_url(thumb_bytes) \
+            or frames.get("kf_a", {}).get("data_url") or frames.get("kf_b", {}).get("data_url") \
+            or thumb_c.get("data_url") or thumb_c.get("image_state") != "missing" \
             or data_url(full_bytes) in raw or "FULLPROMPT-SHOULD-NOT-LEAK" in raw \
             or added.strip() != "read_scene scene_id":
-        fail(f"列表没有只贴 thumb.blob：{status} {added!r} {frames.get('kf_c', {}).get('image_state')}")
+        fail(f"列表没有只贴 thumb 标记：{status} {added!r} {thumb_c.get('image_state')}")
     before = bodies()
     status, raw = request(
         "POST", base + "/api/tools/kf_bridge/library",
@@ -8417,13 +8438,16 @@ def _library_thumb_http(base: str) -> None:
     added = bodies()[len(before):]
     first_frames = (scenes[0].get("keyframes") if scenes else None) or []
     thumb_sha = ((first_frames[0].get("thumb") or {}) if first_frames else {}).get("sha256")
+    listed_thumb = (first_frames[0].get("thumb") or {}) if first_frames else {}
+    missing_thumb = (first_frames[2].get("thumb") or {}) if len(first_frames) > 2 else {}
     if status != 200 or len(scenes) != 2 or "keyframes" in scenes[1] \
             or len(first_frames) != 3 or not thumb_sha \
-            or first_frames[0].get("data_url") != data_url(blob_bytes(thumb_sha)) \
-            or first_frames[1].get("data_url") or first_frames[2].get("image_state") != "missing" \
-            or first_frames[2].get("data_url") or "U0FORA" in raw or data_url(full_bytes) in raw \
+            or listed_thumb.get("data_url") != data_url(blob_bytes(thumb_sha)) \
+            or first_frames[0].get("data_url") or first_frames[1].get("data_url") \
+            or missing_thumb.get("image_state") != "missing" or missing_thumb.get("data_url") \
+            or "U0FORA" in raw or data_url(full_bytes) in raw \
             or "read_version" in added or added.strip() != "list_scenes preview":
-        fail(f"list_scenes 没有只贴每行小图：{status} {added!r}")
+        fail(f"list_scenes 没有只贴每行小图标记：{status} {added!r}")
     blob_keys = ["blobs/" + "ab" * 32 + ".png", "blobs/" + "cd" * 32 + ".png"]
     for op in ("delete_version", "delete_image"):
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": op, "body": {"unlink": blob_keys}})
@@ -8452,22 +8476,34 @@ def _library_bridge(base: str, box) -> None:
     if not frame_calls or '"library"' not in frame_calls.group(1) or "commit_version" in frame_calls.group(1) \
             or "draft" in frame_calls.group(1):
         fail(f"FRAME_CALLS 应增加 library，且不含 commit_version：{frame_calls.group(1) if frame_calls else ''}")
-    host_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", host)
-    frame_ops = re.search(r"LIBRARY_OPS = new Set\(\[([^\]]*)\]\)", frame)
-    if not host_ops or not frame_ops or host_ops.group(1) != frame_ops.group(1):
-        fail("面板和 iframe 的 library op 白名单不一致")
-    if "commit_version" in host_ops.group(1) or '"assets"' not in host_ops.group(1) or '"list_scenes"' not in host_ops.group(1):
-        fail(f"library op 白名单不对：{host_ops.group(1)}")
-    if set(re.findall(r'"([a-z_]+)"', host_ops.group(1))) != set(server._PANEL_LIBRARY_OPS):
-        fail("页面白名单和路由白名单不一致")
+    kfm_names = (
+        "list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene",
+        "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe",
+        "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active",
+        "save_version", "commit_version",
+    )
+    server_src = open(os.path.join(WEB_DIR, "server.py"), encoding="utf-8").read()
+    for label, text in (("server.py", server_src), ("panels.js", host), ("panel_frame.js", frame)):
+        found = [name for name in kfm_names if name in text]
+        if found:
+            fail(f"{label} 仍写死了库操作名：{found}")
+    if "library_ops" not in host or "host_ops" not in host or "library_ops" not in frame or "host_ops" not in frame:
+        fail("面板没有使用宿主下发的授权名单")
+    run_src = open(os.path.join(WEB_DIR, "chat_run.py"), encoding="utf-8").read()
+    for name in ("_commit_keyframe", "_copy_keyframe_blob", "_try_keyframe_thumb", "_keyframe_preflight", "_keyframe_fail_reason"):
+        if name in run_src:
+            fail(f"出图收尾仍使用关键帧专用函数 {name}")
     if "event.reason" not in script or "RUN_FAILED_REASON" not in script or "种子超出范围。" not in script:
         fail("runFormTool 没有按 reason 显示中文")
+    if "用此路径重新安装" not in script or "installToolPack()" not in script:
+        fail("设置页没有用保存的路径重新走检查和勾选")
     big = "x" * (server._LIBRARY_RESPONSE_MAX + 50)
     full_url = "data:image/png;base64," + base64.b64encode(b"\x00" * (2 * 1024 * 1024)).decode("ascii")
+    full_marker = {"blob": "blobs/" + "cd" * 32 + ".png", "preview": "full", "data_url": full_url}
     over, over_body = server._library_http_result({"note": big})
     smuggled, smuggled_body = server._library_http_result({"data_url": full_url})
-    hosted, hosted_body = server._library_http_result({"data_url": full_url}, preview="version")
-    fat, fat_body = server._library_http_result({"note": big, "data_url": full_url}, preview="version")
+    hosted, hosted_body = server._library_http_result(dict(full_marker))
+    fat, fat_body = server._library_http_result({"note": big, **full_marker})
     if over != 400 or over_body.get("code") != "response_too_large" \
             or smuggled != 400 or smuggled_body.get("code") != "response_too_large" \
             or hosted != 200 or "data_url" not in hosted_body \
@@ -8529,6 +8565,28 @@ def _library_bridge(base: str, box) -> None:
         pack = module_tools.get("kf_bridge")
         if pack is None or pack.builtin:
             fail("库夹具没有装成已安装的 module 工具")
+        grant_path = os.path.join(os.environ["MAS_TOOLPACKS_DIR"], "kf_bridge", ".granted.json")
+        with open(grant_path, encoding="utf-8") as handle:
+            installed_grant = json.load(handle)
+        origin = installed_grant.get("source")
+        library_grant = installed_grant.get("library") if isinstance(installed_grant.get("library"), dict) else {}
+        if not isinstance(origin, str) or not origin or not os.path.isfile(os.path.join(origin, "tool.json")) \
+                or os.path.realpath(origin) == os.path.realpath(os.path.join(os.environ["MAS_TOOLPACKS_DIR"], "kf_bridge")) \
+                or library_grant.get("host_ops") != ["commit_version"] \
+                or "assets" not in (library_grant.get("panel_ops") or []) \
+                or "list_scenes" not in (library_grant.get("panel_ops") or []):
+            fail(f"安装没有把原始路径和库名单写入授权：{installed_grant}")
+        config_view = json.loads(request("GET", base + "/api/tools/kf_bridge/config")[1])
+        if (config_view.get("pack") or {}).get("source") != origin:
+            fail(f"设置里的工具详情没有安装路径：{config_view.get('pack')}")
+        if origin in request("GET", base + "/api/tools")[1]:
+            fail("工具列表把安装路径发出去了")
+        panel_blob = json.dumps((json.loads(request("GET", base + "/api/tools")[1]).get("form_tools") or []))
+        if origin in panel_blob:
+            fail("面板描述里出现了安装路径")
+        exported = request_bytes("GET", base + "/api/toolpacks/kf_bridge/export")[1]
+        if b".granted.json" in exported or origin.encode("utf-8") in exported:
+            fail("导出的 zip 带了授权记录或安装路径")
         composed = module_tools.compose(pack, {}, {})
         if composed.get("local_resource") is not True or "generation" in composed or composed.get("prompt") != _LIBRARY_PROMPT:
             fail(f"compose 没有只附上 local_resource：{composed}")
@@ -8637,16 +8695,18 @@ def _library_bridge(base: str, box) -> None:
             fail("普通 privacy=local 仍应登记句柄")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_pic"}})
         preview = json.loads(raw)
-        pic_blob = ((preview.get("version") or {}).get("image") or {}).get("blob")
-        if status != 200 or not str(preview.get("data_url") or "").startswith("data:image/png;base64,") \
-                or preview.get("data_url") == "data:image/png;base64,AAAA" or preview.get("image_state") \
-                or not str(pic_blob).endswith("ab" * 32 + ".png") or (preview.get("image") or {}).get("blob", "").endswith("ab" * 32 + ".png"):
-            fail(f"read_version 没有按 version.image.blob 贴上 data_url：{status} {raw[:240]}")
+        pic = ((preview.get("version") or {}).get("image") or {})
+        if status != 200 or not str(pic.get("data_url") or "").startswith("data:image/png;base64,") \
+                or pic.get("data_url") == "data:image/png;base64,AAAA" or preview.get("data_url") or pic.get("image_state") \
+                or not str(pic.get("blob") or "").endswith("ab" * 32 + ".png") \
+                or str((preview.get("image") or {}).get("blob") or "").endswith("ab" * 32 + ".png"):
+            fail(f"全图没有贴在 preview=full 的对象上：{status} {raw[:240]}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_miss"}})
         missing = json.loads(raw)
-        if status != 200 or missing.get("image_state") != "missing" or missing.get("data_url") \
+        missing_image = ((missing.get("version") or {}).get("image") or {})
+        if status != 200 or missing_image.get("image_state") != "missing" or missing_image.get("data_url") \
                 or ((missing.get("version") or {}).get("prompt") != "pic"):
-            fail(f"缺图应是 image_state=missing：{status} {raw[:240]}")
+            fail(f"缺图应是标记上的 image_state=missing：{status} {raw[:240]}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "read_version", "body": {"version_id": "ver_empty"}})
         empty = json.loads(raw)
         if status != 200 or empty.get("image_state") != "none" or empty.get("data_url") or "version" not in empty:
@@ -8696,6 +8756,25 @@ def _library_bridge(base: str, box) -> None:
             if committed.get("status") != "generated" or set(committed.get("expect") or {}) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
                     or type(got) is not kind or got != strength:
                 fail(f"{trick} 的 expect 不对：{committed.get('expect')} status={committed.get('status')}")
+        before = _ops_text("kf_bridge")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "rename_scene", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+            fail(f"未声明的库操作应拒绝且不起沙箱：{status} {raw[:200]}")
+        with open(grant_path, encoding="utf-8") as handle:
+            stripped = json.load(handle)
+        stripped.pop("library", None)
+        with open(grant_path, "w", encoding="utf-8") as handle:
+            json.dump(stripped, handle)
+        before = _ops_text("kf_bridge")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "list_scenes", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+            fail(f"授权里没有库名单时不能调用面板操作：{status} {raw[:200]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "assets", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+            fail(f"没有授权时 assets 不该由宿主回答：{status} {raw[:200]}")
+        status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "commit_version", "body": {}})
+        if status != 400 or json.loads(raw).get("code") == "host_only" or _ops_text("kf_bridge") != before:
+            fail(f"没有授权名单时不该把某个操作名当成宿主后门：{status} {raw[:200]}")
     finally:
         if saved is None:
             os.environ.pop("MAS_TOOLPACKS_DIR", None)

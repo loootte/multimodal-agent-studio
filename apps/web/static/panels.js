@@ -10,7 +10,7 @@
 //                         inline:true 时不关面板，返回 {images:[{data_url}]}；否则关掉面板，返回是否已提交。
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
-//   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。op 白名单不含 commit_version。
+//   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。能调用哪些 op 由宿主给的授权名单决定。
 //   api.close()           关掉面板
 //   api.handle.is(value)  value 是不是本地内容句柄（面板只会见到句柄，拿不到本地内容本身）
 //   api.draft             只给内置、声明了 ui.panel.local_draft、并且是从对话里（tool.panel 事件）打开的面板：
@@ -33,8 +33,6 @@
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
   const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
-  // 面板 op。不含 commit_version（宿主专用）。assets 在白名单里，由宿主直接回答。
-  const LIBRARY_OPS = new Set(["list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene", "set_scene_description", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe", "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version", "assets"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");
@@ -194,12 +192,14 @@
       },
       library(op, body) {
         const name = typeof op === "string" ? op : "";
-        if (name === "commit_version") {
+        const allowed = new Set(Array.isArray(tool.panel && tool.panel.library_ops) ? tool.panel.library_ops : []);
+        const hostOnly = new Set(Array.isArray(tool.panel && tool.panel.host_ops) ? tool.panel.host_ops : []);
+        if (hostOnly.has(name)) {
           const error = new Error("这个操作只能由宿主调用。");
           error.code = "host_only";
           throw error;
         }
-        if (!LIBRARY_OPS.has(name)) {
+        if (!allowed.has(name)) {
           const error = new Error("不认识的操作。");
           error.code = "invalid_parameter";
           throw error;
@@ -260,7 +260,13 @@
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (data.mas === "panel-ready") {
-        frame.contentWindow.postMessage({ mas: "panel-init", tool: { ...api.tool } }, "*");
+        const panel = tool.panel || {};
+        frame.contentWindow.postMessage({
+          mas: "panel-init",
+          tool: { ...api.tool },
+          library_ops: Array.isArray(panel.library_ops) ? panel.library_ops : [],
+          host_ops: Array.isArray(panel.host_ops) ? panel.host_ops : [],
+        }, "*");
       } else if (data.mas === "panel-size") {
         const height = Math.max(120, Math.min(2000, Number(data.height) || 0));
         frame.style.height = `${height}px`;

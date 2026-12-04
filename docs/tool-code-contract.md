@@ -64,15 +64,47 @@ my_tool/
 
 调用形式是 `library({"op", "body", "revision"}, ctx)`。面板经 `api.library(op, body)` 发到 `POST /api/tools/<name>/library`。这条路由写在现有 `server._dispatch` 里，桌面令牌仍只在进路由前检查一次。路由自己记 `telemetry.record("web.request", ..., op=op)`，不记 body，不记提示词。
 
-路由只在工具同时具备生效的 `permissions.ui`、`permissions.write_files`，并且沙箱能调用 `library` 时存在，否则 404。宿主不 import 已安装的 `tool.py`。面板 op 白名单不含 `commit_version`：这种请求 400 `host_only`，不起沙箱。`assets` 由宿主直接回答，同样不起沙箱，不进工具。
+路由只在工具同时具备生效的 `permissions.ui`、`permissions.write_files`，并且（已安装工具）沙箱能调用 `library` 时存在，否则 404。宿主不 import 已安装的 `tool.py`。内置 module 工具没有声明 `library` 时也不开放这条路由。
 
-`read_version` 仍只贴一张全图：宿主读 `version.image.blob`（文件不超过 8 MiB），响应里恰好一个顶层 `data_url`。不读 `image.thumb`。
+### 库操作名单（`library`）
 
-`read_scene` 和成功的 `list_scenes` 一样贴小图。`read_scene` 的行在 `keyframes`。`list_scenes` 每个场景在原有字段之外带 `keyframes`，行与 `read_scene` 相同；没有 `keyframes` 的场景原样留下。宿主只按该行 `thumb.blob` 贴 `data_url`（`data:image/png;base64,...`）。sha 必须等于路径。文件不在是该行 `image_state=missing`，超过 32 KiB 是 `too_large`，都不编码。没有 `thumb` 的帧不贴 `data_url`。不为列表调用 `read_version`，也不打开全图。
+`tool.json` 可以多一个对象 `library`，只有两个键：
 
-任何 library 操作在贴预览之前，先丢掉沙箱结果里每一层 `data_url`（包括 `thumb.data_url`）。没有宿主预览时响应不超过 1 MiB，沙箱自己的 `data_url` 不能把上限放到 12 MiB。12 MiB 只用于宿主贴上的两类预览：`read_version` 的那一张顶层全图（文件不超过 8 MiB），以及 `read_scene` / `list_scenes` 行上的小图（每张文件不超过 32 KiB）。其它键上的 `data_url` 不算这类预览。
+| 键 | 说明 |
+| --- | --- |
+| `panel_ops` | 面板可以调用的操作名。字符串列表，可省略，省略当作空列表 |
+| `host_ops` | 只有宿主能调用的操作名。面板来调是 400 `host_only`，不起沙箱。出图写回库时，宿主调用这份名单里的**第一项** |
 
-生成成功且即将以 `generated` 提交 `image` 时，宿主另写一份小 PNG 到同一 `blobs/<sha256>.png`（先 fsync），并放进同一次 `commit_version` 的 `image.thumb`：`{blob, sha256, width, height}`，`blob` 与 `sha256` 一致。最长边 160。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。旧库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`delete_version` / `delete_image` 在面板白名单里；`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。LoRA 的 `listed_names` 保留 Comfy 相对子目录并把 `\` 收成 `/`；模型名仍丢掉带分隔符的项。不在这份列表里的 LoRA 名仍是 `lora_not_listed`。写进工作流的 `lora_name` 用 `/object_info` 里的原始字符串：优先与库存的 `/` 名完全相同的项，否则用第一条把 `\` 换成 `/` 后相等的原始项。`Prompt outputs failed validation` 或 `Value not in list` 的建议不再是「确认 ComfyUI 已启动」。
+操作名和路由用的是同一条：`^[a-z][a-z0-9_]{0,40}$`。每一边最多 40 个，不能重复，两边也不能有同一个名字。其它键是 `invalid_manifest`。
+
+`assets` 若在 `panel_ops` 里，仍由宿主直接回答，不起沙箱：列出 Comfy 模型名和 LoRA 名，响应里没有地址、令牌和工作流路径。相对路径（含子目录）允许，一次定死：LoRA 的 `listed_names` 保留 Comfy 相对子目录并把 `\` 收成 `/`；模型名仍丢掉带分隔符的项。不在这份列表里的 LoRA 名仍是 `lora_not_listed`。写进工作流的 `lora_name` 用 `/object_info` 里的原始字符串：优先与库存的 `/` 名完全相同的项，否则用第一条把 `\` 换成 `/` 后相等的原始项。`assets` 不在授权的 `panel_ops` 里时，宿主不回答。
+
+安装审阅把这些操作逐项列出来（面板操作、仅宿主操作各要勾选）。用户接受后，宿主把当时的两份名单原样抄进 `.granted.json` 的 `library`。运行时白名单**只读这份授权记录**。之后改磁盘上的 `tool.json` 不会让新操作生效；授权记录里没有 `library` 的已安装包，面板库操作都不能调用（包括以前装的包，不会偷偷沿用旧名单）。新操作要改清单并重新安装、重新勾选。内置 module 工具没有安装授权文件，名单来自仓库里的 `tool.json`。
+
+`comfy_image` 出图前，宿主若要核对版本，会调用授权名单里的 `read_version`（body 为 `{version_id}`），从返回的 `version` 取 `prompt`、`model`、`lora`、`steps`、`latent`、`seed` 六个不可变字段。这个名字是 `comfy_image` 契约的一部分。它不在授权名单里时，宿主不调用，按 `library_conflict` 拒绝，也不提交。
+
+### 请宿主贴预览
+
+不要按操作名分支。库的读结果里，一个对象同时满足下面两点，就是「请宿主贴预览」的标记：
+
+- `blob` 匹配 `blobs/<64 位小写十六进制>.png`
+- `preview` 是 `full`（全图）或 `thumb`（小图）
+
+宿主先丢掉沙箱结果里每一层 `data_url`，再按先序（对象自身，然后按键的顺序；数组按顺序）走这棵树，把 `data_url` 贴在**标记对象自己**上。全图最多一张，文件不超过 8 MiB；小图可以多张，每张不超过 32 KiB。文件不在，标记上 `image_state` 为 `missing`；超过上限为 `too_large`；都不编码。第一张 `full` 用掉全图名额（即使文件不在或太大），后面的 `full` 不再贴。没有标记的对象，宿主不加 `data_url`，也不改它自己的 `image_state`。
+
+没有宿主实际贴上的预览时，响应不超过 1 MiB，沙箱自己的 `data_url` 不能把上限放到 12 MiB。只有宿主贴上了预览，整段响应才可以到 12 MiB。请求仍是 256 KiB。其它键上的 `data_url` 不算宿主预览。
+
+Key Frame Manager 要在自己的读结果里把全图标在版本图片对象上（`preview: "full"`），把行小图标在小图对象上（`preview: "thumb"`）。宿主不认识 `version.image.blob` 或 `keyframes[i].thumb` 这些路径。
+
+### 出图写回库
+
+任何 `local_resource` 且要写回库的工具走同一套，不按工具名分支：宿主把这一次的新图写入该工具数据目录的 `blobs/<sha256>.png`（先 fsync，再核对哈希），可选再写一份小 PNG（最长边 160，同一套内容寻址）。小图记录是 `{blob, sha256, width, height}`。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。然后调用授权记录 `host_ops` 的第一项，正文仍是：
+
+`{version_id, expect, status, reason, resolved_seed, image}`
+
+`status` 为 `generated`、`cancelled` 或 `failed`。`image` 成功时带 `blob`、`sha256`、`width`、`height`、`artifact_id`、`session_id`、`prompt_id`，以及可选的 `thumb`。失败和取消的 `reason` 只能是：`comfy_unreachable`、`workflow_missing`、`missing_nodes`、`comfy_rejected`、`comfy_timeout`、`cancelled`、`template_rejected`、`model_not_listed`、`lora_not_listed`、`model_slot_mismatch`、`lora_slot_missing`、`blob_copy_failed`、`seed_out_of_range`、`hash_mismatch`、`immutable_mismatch`、`image_too_large`。不在这张表里的失败，提交时收成 `template_rejected`。库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。`Prompt outputs failed validation` 或 `Value not in list` 的建议不再是「确认 ComfyUI 已启动」。
+
+`ui.panel.comfy_image` 仍只把 generation 交给本机 `generate_image`，不放宽。没有 `host_ops` 时，宿主不调用提交操作。
 
 ### `local_resource`
 
@@ -96,7 +128,7 @@ my_tool/
 | `ui`“网页面板” | 清单声明了 `ui.panel`（就是一项普通权限，和 `network` 等一样写在 `permissions`） | `permission_not_accepted` |
 | `rating_adult`“成人分级” | `content.rating=adult`；审阅里写明年龄下限、只能本机出图、确认文字 | `rating_not_accepted` |
 
-`POST /api/toolpacks/inspect` 返回 `code`、`rating`、`min_age`、`label`、`confirm`、`ui`、`target`（装到哪）和 `accept`（要勾的全部项）。授权记录 `.granted.json` 记下代码、分级和包内容摘要；装好后改了任何文件（包括把分级改掉），授权作废，工具不可用（`permission_denied`），要重新安装。
+`POST /api/toolpacks/inspect` 返回 `code`、`rating`、`min_age`、`label`、`confirm`、`ui`、`target`（装到哪）和 `accept`（要勾的全部项）。声明了 `library` 时，`accept` 里还会多出 `library.panel:<操作名>` 和 `library.host:<操作名>`，审阅里逐项列出，少一项多一项都不装（`library_not_accepted`）。授权记录 `.granted.json` 记下代码、分级、包内容摘要、当时接受的库操作名单，以及用户填写的原始 `source` 字符串。装好后改了任何文件（包括把分级或库操作改掉），授权作废，工具不可用（`permission_denied`），要重新安装。设置里的工具详情能看到这条安装路径；用它重新安装仍要先检查、再逐项勾选，不能跳过审阅。路径只在本机授权记录里：不发给对话模型，不进沙箱参数或标准输出，不给面板当可取的地址。导出的 zip 仍不含授权记录。以前装的、记录里没有路径的，不猜、不扫盘。
 
 只有 `pack.json` 的旧“预设包”不再支持：检查和安装都返回 400 `preset_pack_unsupported`，请改成本页的工具包。
 
@@ -180,7 +212,7 @@ def preview(fields, ctx):
 | `api.run({fields, count, aspect_ratio, backend, privacy, seed?, character?, inline?})` | 在当前会话里出图（`count` 1–20）；宿主自己加分级确认标记、强制只能本机、拼对话里的标签。`inline: true` 时面板保持打开，返回 `{images:[{data_url}]}`（宿主页面去取图，面板自己不取）；否则关掉面板，返回是否已提交。`character` 只给角色图：宿主把检查过的表单文字写进 PNG 的 `mas.character`，不写拼好的提示词 |
 | `api.confirm(text)` | → true / false，宿主弹的确认框 |
 | `api.notify(text)` | 在对话框底部显示一行宿主提示 |
-| `api.library(op, body)` | 已安装面板的库操作，`POST /api/tools/<name>/library`。`op` 必须在面板白名单里；`commit_version` 不在白名单里（400 `host_only`）。iframe 与其它方法一样走 `postMessage`，不新增 `fetch` |
+| `api.library(op, body)` | 已安装面板的库操作，`POST /api/tools/<name>/library`。`op` 必须在宿主下发的授权名单里；仅宿主操作是 400 `host_only`。iframe 与其它方法一样走 `postMessage`，不新增 `fetch`。名单来自 `panel-init` 的 `library_ops` / `host_ops`，源码里不写死某个工具的操作名 |
 | `api.close()` | 关面板 |
 | `api.handle.is(value)` | 是不是本地内容句柄 |
 | `api.draft`（只有内置 + `local_draft` + 从对话打开） | `handle`；`read()` → 草稿正文；`save(text)` 原句柄保存；`generate({text, count, aspect_ratio, backend})` 先保存再出图。正文只在本机网页和宿主之间，不经对话模型 |
@@ -199,12 +231,12 @@ def preview(fields, ctx):
 
 | 接口 | 作用 |
 | --- | --- |
-| `GET /api/tools` | 多了 `form_tools`：`[{name, title, builtin, form, preview, run_label, rating, version, label?, min_age?, confirm?, local_only?, unavailable?, panel?}]`；`panel` 是 `{title, mount, isolated, launcher, local_draft?, script?, style?, frame?}`（内置给 `script`/`style`，安装的给 `frame`） |
+| `GET /api/tools` | 多了 `form_tools`：`[{name, title, builtin, form, preview, run_label, rating, version, label?, min_age?, confirm?, local_only?, unavailable?, panel?}]`；`panel` 是 `{title, mount, isolated, launcher, local_draft?, script?, style?, frame?, library_ops, host_ops}`（内置给 `script`/`style`，安装的给 `frame`）。`library_ops` / `host_ops` 是授权名单，不是磁盘上后来改过的清单 |
 | `GET /api/tools/<name>/ui/<file>`、`/ui/frame` | 面板文件 / 沙箱文档，见上面「网页面板」 |
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
-| `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且沙箱能调用 `library` 的已安装工具；否则 404。`commit_version` 为 400 `host_only`。`delete_version` 与 `delete_image` 在面板白名单里。先丢掉沙箱 `data_url`。`read_version` 贴全图；`read_scene` 与 `list_scenes` 只按每行 `thumb.blob` 贴小图。没有宿主预览时响应 1 MiB；12 MiB 只给上述宿主预览 |
+| `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且（已安装时）沙箱能调用 `library` 的工具；没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，面板库操作都不能调用。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |
 
 旧接口 `/api/character`、`/api/character/preview`、`/api/sessions/<id>/character` 保留，等于 `character_image` 的这三个。
