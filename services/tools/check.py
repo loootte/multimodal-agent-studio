@@ -371,10 +371,25 @@ def _check_keyframe_workflow() -> None:
         if loras != ["lora-a.safetensors", "chars/hero.safetensors"] or models != ["unet-a.safetensors"]:
             comfy_poc.fail(f"LoRA 相对路径或模型过滤不对：{loras} {models}")
         captured.clear()
-        nested = dict(generation, lora={"mode": "set", "name": "chars\\hero.safetensors", "strength": 0.55})
-        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
-        if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars/hero.safetensors":
-            comfy_poc.fail("反斜杠 LoRA 名没有收成正斜杠再提交")
+        for stored in ("chars/hero.safetensors", "chars\\hero.safetensors"):
+            nested = dict(generation, lora={"mode": "set", "name": stored, "strength": 0.55})
+            call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
+            if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars\\hero.safetensors":
+                comfy_poc.fail(f"列表是反斜杠时没有提交原始名：{stored} {captured}")
+            captured.clear()
+        slash_only = {
+            "LoraLoader": {"input": {"required": {"lora_name": [["chars/hero.safetensors"], {}]}}},
+        }
+        both = {
+            "LoraLoader": {"input": {"required": {"lora_name": [[
+                "chars\\hero.safetensors",
+                "chars/hero.safetensors",
+            ], {}]}}},
+        }
+        if comfy_client.lora_workflow_name(slash_only, "chars\\hero.safetensors") != "chars/hero.safetensors" \
+                or comfy_client.lora_workflow_name(both, "chars/hero.safetensors") != "chars/hero.safetensors" \
+                or comfy_client.lora_workflow_name(sample, "missing.safetensors") is not None:
+            comfy_poc.fail("提交名没有优先用与库存名相同的原始项")
         captured.clear()
         missing = dict(generation, lora={"mode": "set", "name": "not-listed.safetensors", "strength": 1})
         refused = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": missing})

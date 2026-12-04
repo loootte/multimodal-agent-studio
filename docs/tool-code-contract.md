@@ -72,7 +72,7 @@ my_tool/
 
 任何 library 操作在贴预览之前，先丢掉沙箱结果里每一层 `data_url`（包括 `thumb.data_url`）。没有宿主预览时响应不超过 1 MiB，沙箱自己的 `data_url` 不能把上限放到 12 MiB。12 MiB 只用于宿主贴上的两类预览：`read_version` 的那一张顶层全图（文件不超过 8 MiB），以及 `read_scene` / `list_scenes` 行上的小图（每张文件不超过 32 KiB）。其它键上的 `data_url` 不算这类预览。
 
-生成成功且即将以 `generated` 提交 `image` 时，宿主另写一份小 PNG 到同一 `blobs/<sha256>.png`（先 fsync），并放进同一次 `commit_version` 的 `image.thumb`：`{blob, sha256, width, height}`，`blob` 与 `sha256` 一致。最长边 160。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。旧库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`delete_version` / `delete_image` 在面板白名单里；`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。LoRA 的 `listed_names` 保留 Comfy 相对子目录并把 `\` 收成 `/`；模型名仍丢掉带分隔符的项。不在这份列表里的 LoRA 名仍是 `lora_not_listed`。
+生成成功且即将以 `generated` 提交 `image` 时，宿主另写一份小 PNG 到同一 `blobs/<sha256>.png`（先 fsync），并放进同一次 `commit_version` 的 `image.thumb`：`{blob, sha256, width, height}`，`blob` 与 `sha256` 一致。最长边 160。写失败、文件不在或哈希对不上就省略 `thumb`，仍提交全图。旧库若不认识 `thumb` 而返回 `invalid_parameter`，宿主去掉小图再提交一次。`delete_version` / `delete_image` 在面板白名单里；`unlink` 里引用计数降到 0 的全图和小图都是 `blobs/<sha>.png`，由工具在写库成功后按原路径删除。LoRA 的 `listed_names` 保留 Comfy 相对子目录并把 `\` 收成 `/`；模型名仍丢掉带分隔符的项。不在这份列表里的 LoRA 名仍是 `lora_not_listed`。写进工作流的 `lora_name` 用 `/object_info` 里的原始字符串：优先与库存的 `/` 名完全相同的项，否则用第一条把 `\` 换成 `/` 后相等的原始项。`Prompt outputs failed validation` 或 `Value not in list` 的建议不再是「确认 ComfyUI 已启动」。
 
 ### `local_resource`
 

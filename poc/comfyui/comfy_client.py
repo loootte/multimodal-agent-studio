@@ -734,17 +734,12 @@ def listed_names(info: dict, class_type: str, field: str) -> list[str]:
     返回值：按原顺序去重后的名字。列表不存在时为空。
     副作用：无。
     """
-    node = info.get(class_type) if isinstance(info, dict) else None
-    if not isinstance(node, dict):
-        return []
-    required = node.get("input") if isinstance(node.get("input"), dict) else {}
-    required = required.get("required") if isinstance(required.get("required"), dict) else {}
-    spec = required.get(field)
-    if not (isinstance(spec, list) and spec and isinstance(spec[0], list)):
+    names = _combo_names(info, class_type, field)
+    if not names:
         return []
     if class_type == "LoraLoader" and field == "lora_name":
-        return _lora_listed_names(spec[0])
-    return [item for item in spec[0] if isinstance(item, str) and item and "/" not in item and "\\" not in item]
+        return _lora_listed_names(names)
+    return [item for item in names if isinstance(item, str) and item and "/" not in item and "\\" not in item]
 
 
 def _lora_listed_names(names) -> list[str]:
@@ -769,6 +764,53 @@ def _lora_listed_names(names) -> list[str]:
         seen.add(name)
         found.append(name)
     return found
+
+
+def lora_workflow_name(info: dict, stored: str) -> str | None:
+    """找出要写进工作流的 LoRA 原文字符串。
+
+    职责：库和 ``listed_names`` 仍用 ``/``。提交时用 ``/object_info`` 里的原始项。
+    优先与库存名（``\\`` 已收成 ``/``）完全相同的项，否则用第一条规范化后相等的原始项。
+    参数：``info`` 是 object_info；``stored`` 是库或请求里的名字。
+    返回值：Comfy 的原始字符串。找不到、或不是相对名时为 None。
+    副作用：不扫磁盘，不改 ``info``。
+    """
+    if not isinstance(stored, str) or not stored:
+        return None
+    canonical = stored.replace("\\", "/")
+    if not _relative_lora_name(canonical):
+        return None
+    exact = None
+    folded = None
+    for item in _combo_names(info, "LoraLoader", "lora_name"):
+        if not isinstance(item, str) or not item:
+            continue
+        if item.replace("\\", "/") != canonical:
+            continue
+        if item == canonical and exact is None:
+            exact = item
+        if folded is None:
+            folded = item
+    return exact or folded
+
+
+def _combo_names(info: dict, class_type: str, field: str) -> list:
+    """取出 combo 的原始名字列表，不改写分隔符。
+
+    职责：给 ``listed_names`` 和提交名查找共用同一次解析。
+    参数：``info`` 是 object_info；``class_type`` 与 ``field`` 是节点和输入名。
+    返回值：原始列表。没有时为空。
+    副作用：无。
+    """
+    node = info.get(class_type) if isinstance(info, dict) else None
+    if not isinstance(node, dict):
+        return []
+    required = node.get("input") if isinstance(node.get("input"), dict) else {}
+    required = required.get("required") if isinstance(required.get("required"), dict) else {}
+    spec = required.get(field)
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        return spec[0]
+    return []
 
 
 def _relative_lora_name(name: str) -> bool:

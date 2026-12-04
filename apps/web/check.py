@@ -708,6 +708,7 @@ def self_check() -> None:
     saved = {name: os.environ.pop(name, None) for name in ("XAI_API_KEY", "LLM_API_KEY")}
     try:
         _thumb_units()
+        _workflow_hint_unit()
         _mcp_projection()
         _saved_env_rules()
         _provider_input_rules()
@@ -8147,6 +8148,30 @@ def _ops_text(name: str) -> str:
 
 def _chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _workflow_hint_unit() -> None:
+    """工作流校验失败不再建议确认 ComfyUI 已启动。"""
+    import chat_run
+
+    validation = chat_run._public_generate_result({
+        "ok": False,
+        "error": {
+            "code": "comfyui_error",
+            "message": "Prompt outputs failed validation\nValue not in list: lora_name: 'a' not in []",
+        },
+    }, "")
+    hint = (validation.get("error") or {}).get("hint") or ""
+    if "已启动" in hint or "校验失败" not in hint:
+        fail(f"校验失败仍用了启动提示：{hint}")
+    offline = chat_run._public_generate_result({
+        "ok": False,
+        "error": {"code": "comfyui_error", "message": "连不上 ComfyUI。"},
+    }, "")
+    offline_hint = (offline.get("error") or {}).get("hint") or ""
+    if "已启动" not in offline_hint:
+        fail(f"连不上时仍应提示确认 ComfyUI 已启动：{offline_hint}")
+    print("workflow hint ok")
 
 
 def _thumb_units() -> None:

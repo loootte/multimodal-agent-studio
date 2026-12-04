@@ -106,9 +106,8 @@ def _apply_generation(tool: str, workflow: dict, fields: dict, generation: dict,
     elif lora["mode"] == "set":
         if "lora_name" not in fields or "lora_strength_model" not in fields:
             return _generation_error(tool, "当前工作流没有 LoRA 槽。", "lora_slot_missing")
-        names = comfy_client.listed_names(info or {}, "LoraLoader", "lora_name")
-        lora_name = lora["name"].replace("\\", "/") if isinstance(lora.get("name"), str) else ""
-        if lora_name not in names:
+        lora_name = comfy_client.lora_workflow_name(info or {}, lora.get("name") if isinstance(lora.get("name"), str) else "")
+        if not lora_name:
             return _generation_error(tool, "LoRA 不在本机列表里。", "lora_not_listed", "comfyui_error")
         comfy_poc.set_inputs(workflow, fields["lora_name"], lora_name)
         comfy_poc.set_inputs(workflow, fields["lora_strength_model"], lora["strength"])

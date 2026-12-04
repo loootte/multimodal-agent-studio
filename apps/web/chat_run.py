@@ -213,6 +213,24 @@ _HINTS = {
     "handle_forbidden": "出图要用 purpose=image_prompt 的句柄；keep 只存不用。需要时调用 accept_local_content（purpose=image_prompt）。",
     "user_declined": "你没有同意打开这段本地文字，正文没有发给模型。",
 }
+# 工作流校验失败说明 ComfyUI 已经连上，不能再建议「确认已启动」。
+_WORKFLOW_VALIDATION_HINT = "这是工作流校验失败，不是没连上 ComfyUI。核对模型或 LoRA 名是否和本机列表里的原始项完全一致。"
+
+
+def _comfy_hint(code: str, message: str) -> str | None:
+    """按错误码选给出图失败的建议。
+
+    职责：``Prompt outputs failed validation`` / ``Value not in list`` 用校验提示。
+    其它 ``comfyui_error`` 仍提示确认本机 ComfyUI 已启动。
+    参数：``code`` 是错误码；``message`` 是已经给用户看的说明。
+    返回值：建议文字。没有对应建议时为 None。
+    副作用：无。
+    """
+    if code == "comfyui_error" and (
+        "Prompt outputs failed validation" in message or "Value not in list" in message
+    ):
+        return _WORKFLOW_VALIDATION_HINT
+    return _HINTS.get(code)
 _HANDLE_CODES = ("handle_not_found", "handle_expired", "handle_forbidden")
 
 
@@ -3044,7 +3062,7 @@ def _public_generate_result(result: dict, handle: str) -> dict:
             "tool": "generate_image",
             "error": {"code": code, "message": message},
         }
-        hint = error.get("hint") or _HINTS.get(code)
+        hint = error.get("hint") or _comfy_hint(code, message)
         if hint:
             public["error"]["hint"] = str(hint)
         reason = error.get("reason")
