@@ -2017,6 +2017,18 @@ def _check_director_inject() -> None:
     builder = {"duration": 1, "simple_prompt": "old-line", "keep_me": "stay"}
     timeline_builder = {"duration": 1, "simple_prompt": "old-line", "other": 7}
 
+    def timeline_body():
+        return {
+            "resolution": "auto",
+            "resolved_prompt": "old-line",
+            "builder_state": dict(timeline_builder),
+            "continuity": {"continuation_prompt": "old-line", "note": "keep"},
+            "items": [
+                {"value": "old-a.png", "duration": 3},
+                {"value": "old-b.png", "duration": 9},
+            ],
+        }
+
     def graph():
         return {
             "h3": {
@@ -2028,21 +2040,18 @@ def _check_director_inject() -> None:
                     "width": 100,
                     "height": 80,
                     "builder_state": _json.dumps(builder, ensure_ascii=False),
-                    "timeline_data": {
-                        "resolution": "auto",
-                        "resolved_prompt": "old-line",
-                        "builder_state": dict(timeline_builder),
-                        "continuity": {"continuation_prompt": "old-line", "note": "keep"},
-                        "items": [
-                            {"value": "old-a.png", "duration": 3},
-                            {"value": "old-b.png", "duration": 9},
-                        ],
-                    },
+                    "timeline_data": _json.dumps(timeline_body(), ensure_ascii=False),
                 },
                 "_meta": {"title": "fixture"},
             },
             "note": {"class_type": "Note", "inputs": {"text": "leave-this"}},
         }
+
+    def read_timeline(node_inputs):
+        raw = node_inputs["timeline_data"]
+        if not isinstance(raw, str):
+            comfy_poc.fail(f"timeline_data 写回后应该仍是 JSON 字符串：{type(raw).__name__}")
+        return _json.loads(raw)
 
     original = graph()
     snapshot = _json.dumps(original, ensure_ascii=False, sort_keys=True)
@@ -2053,7 +2062,7 @@ def _check_director_inject() -> None:
     if _json.dumps(original, ensure_ascii=False, sort_keys=True) != snapshot:
         comfy_poc.fail("注入改动了调用方原来的图")
     node = edited["h3"]["inputs"]
-    timeline = node["timeline_data"]
+    timeline = read_timeline(node)
     parsed = _json.loads(node["builder_state"])
     if node["width"] != 768 or node["height"] != 1152 or timeline["resolution"] != "auto":
         comfy_poc.fail(f"竖图 768P 算错，或写进了 resolution：{node['width']} {node['height']} {timeline['resolution']}")
@@ -2079,6 +2088,48 @@ def _check_director_inject() -> None:
     )
     if wide["h3"]["inputs"]["width"] != 1368 or wide["h3"]["inputs"]["height"] != 768:
         comfy_poc.fail(f"横图 768P 算错：{wide['h3']['inputs']['width']} {wide['h3']['inputs']['height']}")
+    if not isinstance(wide["h3"]["inputs"]["timeline_data"], str):
+        comfy_poc.fail("横图夹具的 timeline_data 没有写回 JSON 字符串")
+    as_object = graph()
+    as_object["h3"]["inputs"]["timeline_data"] = timeline_body()
+    object_before = _json.dumps(as_object, ensure_ascii=False, sort_keys=True)
+    from_object = director_inject.apply_director_inject(
+        as_object, duration=5, frame_rate=24, prompt="fixture-line",
+        image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+    )
+    object_timeline = read_timeline(from_object["h3"]["inputs"])
+    if object_timeline["items"][0]["value"] != "ref-a.png" or object_timeline["resolution"] != "auto" \
+            or object_timeline["items"][0]["duration"] != 3:
+        comfy_poc.fail("对象形式的 timeline_data 没有按同一套字段写回字符串")
+    if _json.dumps(as_object, ensure_ascii=False, sort_keys=True) != object_before:
+        comfy_poc.fail("对象形式的注入改动了调用方原来的图")
+    broken = graph()
+    broken["h3"]["inputs"]["timeline_data"] = "not-json"
+    broken_before = _json.dumps(broken, ensure_ascii=False, sort_keys=True)
+    try:
+        director_inject.apply_director_inject(
+            broken, duration=5, frame_rate=24, prompt="fixture-line",
+            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+        )
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"坏的 timeline_data 错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("无法解析的 timeline_data 仍被写入")
+    if _json.dumps(broken, ensure_ascii=False, sort_keys=True) != broken_before:
+        comfy_poc.fail("失败的注入改动了原图")
+    missing = graph()
+    missing["h3"]["inputs"]["timeline_data"] = _json.dumps({"resolution": "auto"})
+    try:
+        director_inject.apply_director_inject(
+            missing, duration=5, frame_rate=24, prompt="fixture-line",
+            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+        )
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"缺字段的 timeline_data 错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("缺字段的 timeline_data 仍被写入")
     square = director_inject.resolution_768(400, 400)
     if square != (768, 768):
         comfy_poc.fail(f"方图不是 768x768：{square}")

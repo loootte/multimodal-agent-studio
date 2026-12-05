@@ -149,7 +149,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 跑视频用的是用户选定的 DaSiWa MiniMaxH3 Director **参考包**，不是 Comfy 工作流。身份是顶层标记 `dasiwa_minimax_h3_reference_pack`、`schema_version` 为 1、`model_mode` 为 `REF2VA`，并且没有 `nodes` / `links`。空的 `nodes` / `links` 也不补。不把参考包 POST 到 Comfy `/prompt`。
 
-API 图按 `class_type` 为 `MiniMaxH3Director` 的节点写入，不写死节点号。短边锁定 768，另一边按第一张参考图的像素比例计算，长边收到 8 的倍数。时长、帧率和提示词写入该节点的 `inputs`，并同步已锁定的副本。参考图只准备不含路径的 PNG 文件名。这些文件该放到哪个目录还没有验证，所以加入队列仍返回 `inject_field_unknown`，说明落点尚未验证。不 POST `/prompt`，不把 `VERIFIED_INJECT_FIELDS` 当成可以提交。它保持为空。`submit_prompt` 与 `inject_verified` 仍是 false。Save/Load 参考包仍不是这次要提交的对象；不是这份参考包时返回 `pack_not_director`。
+API 图按 `class_type` 为 `MiniMaxH3Director` 的节点写入，不写死节点号。`inputs.timeline_data` 与 `inputs.builder_state` 一样是 JSON 字符串：先解析，改完再写回字符串。进来若已是对象，写回同样是 JSON 字符串。短边锁定 768，另一边按第一张参考图的像素比例计算，长边收到 8 的倍数。时长、帧率和提示词写入该节点的 `inputs`，并同步已锁定的副本。参考图只准备不含路径的 PNG 文件名。这些文件该放到哪个目录还没有验证，所以加入队列仍返回 `inject_field_unknown`，说明落点尚未验证。不 POST `/prompt`，不把 `VERIFIED_INJECT_FIELDS` 当成可以提交。它保持为空。`submit_prompt` 与 `inject_verified` 仍是 false。Save/Load 参考包仍不是这次要提交的对象；不是这份参考包时返回 `pack_not_director`。
 
 参考包文件和成片目录都由宿主选择并写入授权记录（句柄 `pk_` / `od_`）。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时文件名使用 `adult_` 前缀。
 

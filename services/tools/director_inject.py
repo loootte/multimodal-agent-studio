@@ -104,9 +104,11 @@ def apply_director_inject(graph, *, duration, frame_rate, prompt, image_names, w
     时长同步 ``inputs.duration``、``inputs.builder_state`` 里的 ``duration``、``timeline_data.builder_state.duration``。
     提示词同步 ``inputs.prompt``、``resolved_prompt``、两处 ``simple_prompt`` 和 ``continuation_prompt``。
     帧率只写 ``inputs.frame_rate``。不改 ``timeline_data.resolution``，也不改时间轴条目的 ``duration``。
+    ``inputs.timeline_data`` 与 ``inputs.builder_state`` 一样，是 JSON 字符串。解析后改副本，再写回字符串。
+    进来若已是对象，同样写回 JSON 字符串。
     参数：``graph`` 是节点号到 ``{class_type, inputs, _meta}`` 的映射；其余是要写入的值。
     ``width`` 与 ``height`` 是第一张参考图的实际像素。``image_names`` 与时间轴条目一一对应。
-    返回值：写入后的新图。
+    返回值：写入后的新图。``timeline_data`` 一定是 JSON 字符串。
     副作用：不修改 ``graph``。不写磁盘，不提交 ``/prompt``。失败时抛 ``VideoError``。
     """
     if not isinstance(graph, dict):
@@ -132,9 +134,7 @@ def apply_director_inject(graph, *, duration, frame_rate, prompt, image_names, w
     inputs = edited[node_id].get("inputs")
     if not isinstance(inputs, dict):
         raise VideoError("inject_field_unknown", "注入所需的字段不在这个节点上。")
-    timeline = inputs.get("timeline_data")
-    if not isinstance(timeline, dict):
-        raise VideoError("inject_field_unknown", "注入所需的字段不在这个节点上。")
+    timeline = _object(inputs.get("timeline_data"), "注入所需的字段不在这个节点上。")
     items = timeline.get("items")
     continuity = timeline.get("continuity")
     if not isinstance(items, list) or not isinstance(continuity, dict) or "resolved_prompt" not in timeline:
@@ -160,4 +160,5 @@ def apply_director_inject(graph, *, duration, frame_rate, prompt, image_names, w
         if not isinstance(item, dict) or "value" not in item:
             raise VideoError("inject_field_unknown", "注入所需的字段不在这个节点上。")
         item["value"] = name
+    inputs["timeline_data"] = json.dumps(timeline, ensure_ascii=False)
     return edited
