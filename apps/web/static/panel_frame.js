@@ -7,6 +7,7 @@
   // 授权名单由宿主在 panel-init 里给出。没有名单就不能调用库操作。
   let libraryOps = new Set();
   let hostOps = new Set();
+  let protocolCall = new Set();
   const pending = new Map();
   let seq = 0;
   let info = null;
@@ -29,7 +30,11 @@
       info = Object.freeze({ ...data.tool });
       libraryOps = new Set(Array.isArray(data.library_ops) ? data.library_ops.filter((name) => typeof name === "string") : []);
       hostOps = new Set(Array.isArray(data.host_ops) ? data.host_ops.filter((name) => typeof name === "string") : []);
+      protocolCall = new Set(Array.isArray(data.protocol_call) ? data.protocol_call.filter((name) => typeof name === "string") : []);
       start();
+    } else if (data.mas === "panel-event" && data.event === "video_task" && data.task && typeof data.task === "object") {
+      // 面板直接监听上面这条消息。这里不再改写成另一批任务，只补一条单任务事件。
+      window.dispatchEvent(new CustomEvent("mas-video-task", { detail: data.task }));
     } else if (data.mas === "panel-reply" && pending.has(data.id)) {
       const waiter = pending.get(data.id);
       pending.delete(data.id);
@@ -73,6 +78,23 @@
         }
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         return call("library", name, payload);
+      },
+      protocol(message) {
+        const msg = message && typeof message === "object" ? message : {};
+        const method = typeof msg.method === "string" ? msg.method : "";
+        const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+        const name = typeof params.name === "string" ? params.name : "";
+        if (method !== "tools/list" && method !== "tools/call") {
+          const error = new Error("这个协议方法没有实现。");
+          error.code = "protocol_not_implemented";
+          return Promise.reject(error);
+        }
+        if (method === "tools/call" && !protocolCall.has(name)) {
+          const error = new Error("这项协议能力没有授权。");
+          error.code = "protocol_not_granted";
+          return Promise.reject(error);
+        }
+        return call("protocol", msg);
       },
       confirm: (text) => call("confirm", String(text || "")),
       notify: (text) => call("notify", String(text || "")),

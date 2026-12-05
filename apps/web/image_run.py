@@ -72,8 +72,14 @@ def generate(session_id: str, arguments: dict, on_event) -> dict:
         try:
             if backend == "remote":
                 return _remote(arguments)
-            with agent_tools.listen_run(on_event):
-                return agent_tools.call_tool("generate_image", arguments)
+            # 和 Director 出视频共用宿主这一条队列。远程出图不进这条队列。
+            from services.tools.comfy_queue import shared_queue
+
+            def _once():
+                with agent_tools.listen_run(on_event):
+                    return agent_tools.call_tool("generate_image", arguments)
+
+            return shared_queue.run("image", _once)
         finally:
             if previous is None:
                 os.environ.pop("COMFY_SESSION", None)

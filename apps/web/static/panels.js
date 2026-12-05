@@ -11,6 +11,9 @@
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
 //   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。能调用哪些 op 由宿主给的授权名单决定。
+//   api.protocol(message) 本机协议（MCP 形状的 JSON-RPC）→ POST /api/tools/<name>/protocol。
+//                         能调用哪些名字由授权记录里的 protocol.call 决定。需要确认的调用由宿主弹窗。
+//                         不把路径和像素交给面板。iframe 只经 postMessage，不自己 fetch。
 //   api.close()           关掉面板
 //   api.handle.is(value)  value 是不是本地内容句柄（面板只会见到句柄，拿不到本地内容本身）
 //   api.draft             只给内置、声明了 ui.panel.local_draft、并且是从对话里（tool.panel 事件）打开的面板：
@@ -32,7 +35,7 @@
   const FIELD = /^[a-z][a-z0-9_]{0,47}$/;
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
-  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
+  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library", "protocol"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");
@@ -76,6 +79,35 @@
   function say(text) {
     hostNote.textContent = text ? String(text).slice(0, 500) : "";
     hostNote.hidden = !text;
+  }
+
+  function choiceError(kind, message, code) {
+    const error = new Error(message);
+    error.code = code || (kind === "pick_comfy_api_graph" ? "pack_not_director" : "output_dir_not_granted");
+    return error;
+  }
+
+  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph"]);
+
+  async function chooseHostGrant(kind, posted, base) {
+    // 只有选目录和选 API 图才走系统选择。读偏好不弹窗。路径只留在宿主进程。
+    if (!HOST_PICK_KINDS.has(kind)) {
+      throw choiceError(kind, "未知的宿主请求。", "request_invalid");
+    }
+    const which = kind;
+    const chosen = await call("POST", "/api/host/choose", { kind: which });
+    const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
+    if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")
+        || chosen.path || chosen.host_path) {
+      throw choiceError(which, "还没有选择。");
+    }
+    if (!window.confirm("确认由宿主保存这项授权。路径不会进入面板。")) {
+      await call("POST", "/api/host/choose/cancel", { choice: chosen.choice }).catch(() => {});
+      throw choiceError(which, "这次选择需要确认。", "confirm_required");
+    }
+    posted.host_choice = chosen.choice;
+    posted.confirmed = true;
+    return call("POST", `${base}/library`, posted);
   }
 
   function characterPayload(value) {
@@ -205,7 +237,64 @@
           throw error;
         }
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-        return call("POST", `${base}/library`, { op: name, body: payload });
+        const posted = { op: name, body: payload };
+        if (name === "host_request" && HOST_PICK_KINDS.has(payload.kind)) {
+          return chooseHostGrant(payload.kind, posted, base);
+        }
+        if (name === "resource_request" && payload.op === "delete") {
+          const status = payload.body && payload.body.status;
+          let text = "确认删除这条任务记录。正在生成的任务不能删除，输出目录里的成品会保留。";
+          if (status === "draft") text = "确认删除这个草稿任务。";
+          if (status === "queued") text = "确认把这条任务移出队列并删除记录。这不会取消正在生成的视频。";
+          if (status === "done" || status === "failed") text = "确认删除这条任务记录。输出目录里的成品会保留。";
+          if (!window.confirm(text)) {
+            const error = new Error("这次删除需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.confirmed = true;
+        }
+        if (name === "resource_request" && (payload.op === "execute" || payload.op === "execute_batch")) {
+          if (!window.confirm("确认提交到本机 Comfy。像素只发给本机 Comfy。")) {
+            const error = new Error("提交到本机 Comfy 需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.confirmed = true;
+        }
+        return call("POST", `${base}/library`, posted);
+      },
+      protocol(message) {
+        const msg = message && typeof message === "object" ? message : {};
+        const method = typeof msg.method === "string" ? msg.method : "";
+        const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+        const name = typeof params.name === "string" ? params.name : "";
+        const allowed = new Set(Array.isArray(tool.panel && tool.panel.protocol_call) ? tool.panel.protocol_call : []);
+        const needsConfirm = new Set(Array.isArray(tool.panel && tool.panel.protocol_confirm) ? tool.panel.protocol_confirm : []);
+        if (method !== "tools/list" && method !== "tools/call") {
+          const error = new Error("这个协议方法没有实现。");
+          error.code = "protocol_not_implemented";
+          throw error;
+        }
+        if (method === "tools/call" && !allowed.has(name)) {
+          const error = new Error("这项协议能力没有授权。");
+          error.code = "protocol_not_granted";
+          throw error;
+        }
+        const payload = { jsonrpc: "2.0", id: msg.id == null ? 1 : msg.id, method };
+        if (method === "tools/call") {
+          const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+          payload.params = { name, arguments: args };
+          if (needsConfirm.has(name)) {
+            if (!window.confirm("这次会在本机读取或写入。像素和目录不会交给面板。")) {
+              const error = new Error("这次协议调用需要确认。");
+              error.code = "confirm_required";
+              throw error;
+            }
+            payload.confirmed = true;
+          }
+        }
+        return call("POST", `${base}/protocol`, payload);
       },
       confirm: (text) => window.confirm(String(text || "").slice(0, 1000)),
       notify: (text) => say(text),
@@ -266,6 +355,8 @@
           tool: { ...api.tool },
           library_ops: Array.isArray(panel.library_ops) ? panel.library_ops : [],
           host_ops: Array.isArray(panel.host_ops) ? panel.host_ops : [],
+          protocol_call: Array.isArray(panel.protocol_call) ? panel.protocol_call : [],
+          protocol_confirm: Array.isArray(panel.protocol_confirm) ? panel.protocol_confirm : [],
         }, "*");
       } else if (data.mas === "panel-size") {
         const height = Math.max(120, Math.min(2000, Number(data.height) || 0));
@@ -283,7 +374,21 @@
     window.addEventListener("message", listener);
     frame.src = tool.panel.frame;
     body.append(frame);
-    return () => window.removeEventListener("message", listener);
+    const timer = window.setInterval(() => {
+      if (!frame.contentWindow) return;
+      call("GET", `/api/tools/${encodeURIComponent(tool.name)}/task-status`).then((data) => {
+        if (!frame.contentWindow) return;
+        const tasks = data && Array.isArray(data.tasks) ? data.tasks : [];
+        for (const task of tasks) {
+          if (!task || typeof task !== "object") continue;
+          frame.contentWindow.postMessage({ mas: "panel-event", event: "video_task", task }, "*");
+        }
+      }).catch(() => {});
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("message", listener);
+    };
   }
 
   async function lookup(name) {

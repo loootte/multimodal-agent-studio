@@ -115,10 +115,27 @@ STATIC_BUILD = _static_build()
 _MAX_ATTACHMENT_BODY = 12_000_000
 
 
+def _bind_tool_data_dir(data_dir: str) -> str:
+    """把场景视频的任务和偏好绑到宿主数据目录。
+
+    职责：重启后仍能读到 ``video_tasks.json`` 和 ``scene_video_prefs.json``。
+    沙箱仍然不能读这个目录。面板只看句柄和显示名。
+    参数：``data_dir`` 是 ``App`` 的数据目录。
+    返回值：真实路径。
+    副作用：设置 ``sandbox.DATA_DIR``。不新增环境变量，也不放宽写文件或联网。
+    """
+    from services.tools import sandbox
+
+    real = os.path.realpath(data_dir)
+    sandbox.DATA_DIR = real
+    return real
+
+
 class App:
     def __init__(self, data_dir: str, timeout_sec: float = 120.0, storage=None, desktop_token: str | None = None):
         os.makedirs(data_dir, exist_ok=True)
         self.data_dir = data_dir
+        _bind_tool_data_dir(self.data_dir)
         # 13.A（#74）：桌面壳启动令牌。None / 空 = Web 模式，不校验；非空则无令牌请求 401。
         self.desktop_token = (desktop_token or "").strip() or None
         telemetry.configure(os.path.join(data_dir, "telemetry.jsonl"))
@@ -127,6 +144,8 @@ class App:
         self.provider = store.ProviderStore(os.path.join(data_dir, "provider.json"))
         self.tools = tool_config.ToolConfigStore(os.path.join(data_dir, "tools.json"))
         tool_config.install(self.tools)
+        # install 会把沙箱数据目录设成 tools.json 所在目录；这里再绑一次真实路径，避免被非真实路径盖掉。
+        _bind_tool_data_dir(self.data_dir)
         self.identity = store.IdentityStore(os.path.join(data_dir, "identity.json"))
         # 14.B（#79）：上下文压缩设置，非法项回退默认值。
         self.context = store.ContextSettingsStore(os.path.join(data_dir, "context.json"))
@@ -942,6 +961,15 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
         if path == "/api/agents" or path.startswith("/api/agents/"):
             _agent_route(handler, method, path)
             return
+        if path == "/api/host/choose" and method == "POST":
+            _host_choose_route(handler)
+            return
+        if path == "/api/host/choose/cancel" and method == "POST":
+            _host_choose_cancel_route(handler)
+            return
+        if path in ("/api/host/grants/directory", "/api/host/grants/pack") and method == "POST":
+            _host_grant_route(handler, path.rsplit("/", 1)[-1])
+            return
         if path.startswith("/api/tools/"):
             parts = path[len("/api/tools/"):].split("/")
             name = urllib.parse.unquote(parts[0]) if parts else ""
@@ -951,8 +979,14 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
             if len(parts) > 1 and parts[1] == "ui":  # 工具自带的网页面板（ui.panel）
                 _tool_panel_route(handler, method, name, parts[2:])
                 return
+            if len(parts) > 1 and parts[1] == "task-status" and parts[2:] == [] and method == "GET":
+                _video_task_status_route(handler, name)
+                return
             if len(parts) > 1 and parts[1] == "library" and parts[2:] == []:
                 _tool_library_route(handler, app, method, name)
+                return
+            if len(parts) > 1 and parts[1] == "protocol" and parts[2:] == []:
+                _tool_protocol_route(handler, method, name)
                 return
             if name not in tool_config.declarations():  # 工具名或后端名
                 _send_json(handler, 404, {"code": "not_found", "message": "没有这个工具。"})
@@ -1174,10 +1208,11 @@ def _tool_panel_route(handler: BaseHTTPRequestHandler, method: str, name: str, r
 
 
 def _library_pack(name: str):
-    """带库声明、且生效权限里同时有 ui 和 write_files 的 module 工具。
+    """有面板、且授权记录里有库操作的 module 工具。
 
-    职责：已安装工具走沙箱 library。内置 module 工具只有清单里声明了库操作才走这条路由，
-    调用在宿主进程里（内置代码本来就在进程内）。没有声明的内置工具仍是 404。
+    职责：打开 ``POST /api/tools/<name>/library`` 只看生效的 ``ui``，以及授权记录里的
+    ``panel_ops`` / ``host_ops``。不要求 ``write_files``。往工具数据目录写文件仍要
+    ``write_files``，由沙箱在调用时单独放行。没有这些操作的工具仍是 404。
     不 import 已安装的 tool.py。
     参数：``name`` 是工具名。
     返回值：工具包。不能走这条路由时为 None。
@@ -1186,12 +1221,12 @@ def _library_pack(name: str):
     pack = module_tools.get(name)
     if pack is None:
         return None
-    if "ui" not in pack.effective() or "write_files" not in pack.effective():
+    if "ui" not in pack.effective():
         return None
     from services.tools import packs as tool_packs
 
     lists = tool_packs.authorized_library(pack)
-    if pack.builtin and not lists["panel_ops"] and not lists["host_ops"]:
+    if not lists["panel_ops"] and not lists["host_ops"]:
         return None
     if not pack.builtin:
         from services.tools import sandbox
@@ -1285,7 +1320,9 @@ def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
 
     def walk(value):
         if isinstance(value, dict):
-            marker = _is_preview_marker(value)
+            marker = _is_preview_marker(value) or (
+                value.get("host_preview") is True and value.get("preview") in _PREVIEW_KINDS
+            )
             url = value.get("data_url") if marker else None
             exempt = False
             if isinstance(url, str) and url:
@@ -1316,19 +1353,153 @@ def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
     return bare, state["attached"], state["problem"]
 
 
-def _without_data_urls(value):
+def _without_data_urls(value, *, keep_host_preview: bool = False):
     """去掉对象和数组里每一层的 data_url。
 
-    职责：沙箱结果里的预览（含 ``thumb.data_url``）在宿主贴图之前全部丢掉。
-    参数：``value`` 是 JSON 值。
-    返回值：不含 data_url 键的副本。
+    职责：沙箱自己带的预览在宿主贴图之前丢掉。已经由宿主按资源授权贴上的预览
+    （``host_preview`` 为真，且 ``preview`` 为 full 或 thumb）可以留下。
+    参数：``value`` 是 JSON 值；``keep_host_preview`` 为真时保留已授权的宿主预览。
+    返回值：去掉未授权 data_url 的副本。
     副作用：无。
     """
     if isinstance(value, dict):
-        return {key: _without_data_urls(item) for key, item in value.items() if key != "data_url"}
+        keep = keep_host_preview and value.get("host_preview") is True and value.get("preview") in _PREVIEW_KINDS
+        out = {}
+        for key, item in value.items():
+            if key == "data_url" and not keep:
+                continue
+            out[key] = _without_data_urls(item, keep_host_preview=keep_host_preview)
+        return out
     if isinstance(value, list):
-        return [_without_data_urls(item) for item in value]
+        return [_without_data_urls(item, keep_host_preview=keep_host_preview) for item in value]
     return value
+
+
+def _host_choose_route(handler: BaseHTTPRequestHandler) -> None:
+    """宿主页面弹出系统文件选择，只回选择号和显示名。
+
+    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框。路径留在宿主进程。
+    参数：``handler`` 是 HTTP 请求，正文只有 ``kind``。
+    返回值：无。
+    副作用：可能弹出系统对话框，并暂存路径。响应里没有路径。
+    """
+    from services.tools.host_choice import choose
+    from services.tools.video_host import VideoError
+
+    body = _read_json(handler)
+    try:
+        chosen = choose(body.get("kind") if isinstance(body, dict) else None)
+    except VideoError as exc:
+        _send_json(handler, 400, {"code": exc.code, "message": exc.message})
+        return
+    _send_json(handler, 200, chosen)
+
+
+def _host_choose_cancel_route(handler: BaseHTTPRequestHandler) -> None:
+    """放弃一次还没确认的系统选择。
+
+    职责：删掉暂存的路径。响应里没有路径。
+    参数：``handler`` 的正文带 ``choice``。
+    返回值：无。
+    副作用：丢掉这条选择。
+    """
+    from services.tools.host_choice import drop
+
+    body = _read_json(handler)
+    drop(body.get("choice") if isinstance(body, dict) else None)
+    _send_json(handler, 200, {"ok": True})
+
+
+def _host_grant_route(handler: BaseHTTPRequestHandler, kind: str) -> None:
+    """宿主收下用户选定的目录或参考包，只回句柄。
+
+    职责：路径留在授权记录里。响应、审计都不带路径。不扫盘。
+    参数：``handler`` 是 HTTP 请求；``kind`` 是 directory 或 pack。
+    返回值：无。
+    副作用：可能更新授权记录。
+    """
+    body = _read_json(handler)
+    chosen = body.get("path")
+    from services.tools.output_grant import grants
+    from services.tools.video_host import VideoError
+
+    try:
+        if kind == "directory":
+            handle = grants().grant_directory(chosen if isinstance(chosen, str) else "")
+        else:
+            handle = grants().grant_pack_file(chosen if isinstance(chosen, str) else "")
+    except VideoError as exc:
+        _send_json(handler, 400, exc.payload())
+        return
+    telemetry.record("web.request", trace_id="grant_" + uuid.uuid4().hex, method="POST",
+                     path=f"/api/host/grants/{kind}", op=kind)
+    _send_json(handler, 200, {"handle": handle})
+
+
+def _tool_protocol_route(handler: BaseHTTPRequestHandler, method: str, name: str) -> None:
+    """POST /api/tools/<name>/protocol。本机 JSON-RPC，不是网络 MCP。
+
+    职责：调用方是这个工具。确认标记只认宿主页面加上的 confirmed。结果里不带路径和像素。
+    参数：``handler`` 是 HTTP 请求；``method`` 是 HTTP 方法；``name`` 是调用方工具名。
+    返回值：无。
+    副作用：可能读提供方库、占队列或写已授权目录。
+    """
+    from services.tools import packs as tool_packs
+    from services.tools import protocol as host_protocol
+
+    pack = tool_packs.find(name)
+    if pack is None:
+        _send_json(handler, 404, {"code": "not_found", "message": "没有这个接口。"})
+        return
+    if method != "POST":
+        _send_json(handler, 405, {"code": "method_not_allowed", "message": "只能 POST。"})
+        return
+    length = _content_length(handler)
+    if length < 0 or length > _LIBRARY_BODY_MAX:
+        raise chat_run.RequestError(400, "payload_too_large", "协议请求太大。")
+    body = _read_json(handler, max_body=_LIBRARY_BODY_MAX)
+    confirmed = body.get("confirmed") is True
+    message = {key: value for key, value in body.items() if key != "confirmed"}
+    op = ""
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    if isinstance(params.get("name"), str):
+        op = params["name"]
+    elif message.get("method") == "tools/list":
+        op = "tools/list"
+    telemetry.record(
+        "web.request", trace_id="proto_" + uuid.uuid4().hex, method="POST",
+        path=f"/api/tools/{name}/protocol", op=op[:80],
+    )
+    problem = tool_packs.gate(pack)
+    if problem:
+        error = problem.get("error") if isinstance(problem.get("error"), dict) else {}
+        _send_json(handler, 403, {
+            "code": str(error.get("code") or "permission_denied"),
+            "message": str(error.get("message") or "工具不可用。"),
+        })
+        return
+    result = host_protocol.handle(name, message, confirm=True if confirmed else None)
+    if isinstance(result, dict) and isinstance(result.get("error"), dict):
+        data = result["error"].get("data") if isinstance(result["error"].get("data"), dict) else {}
+        _send_json(handler, 400, {
+            "code": str(data.get("code") or "invalid_parameter"),
+            "message": str(result["error"].get("message") or "协议调用失败。"),
+        })
+        return
+    _send_json(handler, 200, result)
+
+
+def _video_task_status_route(handler: BaseHTTPRequestHandler, name: str) -> None:
+    """把这个工具的任务状态交给宿主页面。
+
+    职责：只返回公开视图。没有路径、像素、文案和图正文。面板不直接请求这条接口。
+    参数：``handler`` 是 HTTP 请求；``name`` 是工具名。
+    返回值：无。
+    副作用：可能读任务表。
+    """
+    from services.tools import video_tasks
+
+    _send_json(handler, 200, video_tasks.list_tasks(name))
 
 
 def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name: str) -> None:
@@ -1384,7 +1555,24 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         })
         return
     result = chat_run._library_call(pack, app, op, raw_body, revision=revision)
-    if isinstance(result, dict):
+    envelope = isinstance(result, dict) and (
+        isinstance(result.get("protocol"), dict)
+        or isinstance(result.get("host_request"), dict)
+        or isinstance(result.get("resource"), dict)
+    )
+    if envelope:
+        from services.tools import protocol as host_protocol
+
+        result = _without_data_urls(result)
+        result = host_protocol.fulfill_library_result(
+            pack.name, result,
+            confirm=True if body.get("confirmed") is True else None,
+            host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
+            host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
+        )
+        if isinstance(result, dict):
+            result = _without_data_urls(result, keep_host_preview=True)
+    elif isinstance(result, dict):
         # 沙箱自带的 data_url 一律丢掉，再由宿主按标记贴预览。
         result = _without_data_urls(result)
     if _library_result_ok(result):
@@ -1522,6 +1710,16 @@ def _attach_one_preview(name: str, obj: dict, state: dict) -> None:
     返回值：无。
     副作用：可能读取一张 PNG，并改 ``obj`` 的 data_url 或 image_state。
     """
+    if obj.get("host_preview") is True and obj.get("preview") in _PREVIEW_KINDS:
+        size = _data_url_size(obj.get("data_url"))
+        limit = _PNG_MAX if obj.get("preview") == "full" else _thumb_limit()
+        if isinstance(size, int) and size <= limit:
+            if obj.get("preview") == "full":
+                if state["full_used"]:
+                    obj.pop("data_url", None)
+                    return
+                state["full_used"] = True
+            return
     if not _is_preview_marker(obj):
         return
     kind = obj.get("preview")

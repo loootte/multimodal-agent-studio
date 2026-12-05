@@ -1,0 +1,166 @@
+"""宿主页面上的系统文件选择。
+
+职责：输出目录用系统文件夹选择，Director 包用系统的单个 JSON 文件选择。
+路径只留在宿主进程。交给页面的是一次性选择号和显示名，显示名只有文件夹名或文件名。
+参数：无。本模块没有进程入口。
+返回值：无。
+副作用：在内存里暂存选中的路径，直到被取走或放弃。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import uuid
+
+from services.tools.video_host import VideoError
+
+_CHOICE = "hc_"
+_lock = threading.Lock()
+_pending: dict[str, str] = {}
+_opener = None
+
+
+def set_opener(opener) -> None:
+    """检查时换成不弹窗的选择函数。
+
+    职责：测试传入 ``kind -> 路径或 None``。传 None 恢复系统对话框。
+    参数：``opener`` 是可调用对象或 None。
+    返回值：无。
+    副作用：替换进程内的选择函数。
+    """
+    global _opener
+    _opener = opener
+
+
+def reset_for_tests() -> None:
+    """清空还没取走的选择。
+
+    职责：检查之间使用。不删已经写入的授权记录。
+    参数：无。
+    返回值：无。
+    副作用：清空内存里的待选路径，并恢复系统对话框。
+    """
+    global _opener
+    with _lock:
+        _pending.clear()
+        _opener = None
+
+
+def display_name(path: str) -> str:
+    """从路径取出给面板看的名字。
+
+    职责：只留最后一段。没有分隔符、没有 ``..``、没有换行。
+    参数：``path`` 是宿主自己的路径。
+    返回值：文件夹名或文件名。取不出来时是空字符串。
+    副作用：无。
+    """
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    name = os.path.basename(path.rstrip("/\\"))
+    if not name or name in (".", ".."):
+        return ""
+    if any(mark in name for mark in ("/", "\\", "\n", "\r", "..")):
+        return ""
+    return name[:80]
+
+
+def choose(kind: str) -> dict:
+    """弹出一次系统选择并暂存路径。
+
+    职责：目录必须已存在。包必须是一个已存在的 ``.json`` 文件。取消时不暂存。
+    参数：``kind`` 是 ``pick_output_directory`` 或 ``pick_comfy_api_graph``。
+    返回值：``choice`` 和 ``display_name``。没有路径。
+    副作用：可能弹出系统对话框，并在内存里记下路径。
+    """
+    if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
+        raise VideoError("request_invalid", "未知的宿主请求。")
+    path = _open(kind)
+    if not isinstance(path, str) or not path.strip():
+        code = "output_dir_not_granted" if kind == "pick_output_directory" else "pack_not_director"
+        raise VideoError(code, "还没有选择。")
+    chosen = path.strip()
+    if kind == "pick_output_directory":
+        if not os.path.isdir(chosen):
+            raise VideoError("output_dir_not_granted", "选定的输出目录不存在。")
+    elif not os.path.isfile(chosen) or not chosen.lower().endswith(".json"):
+            raise VideoError("pack_not_director", "选定的 API 图不存在。")
+    name = display_name(chosen)
+    if not name:
+        raise VideoError("path_forbidden", "选择结果没有可以显示的名字。")
+    token = _CHOICE + uuid.uuid4().hex
+    with _lock:
+        _pending[token] = os.path.realpath(chosen)
+    return {"choice": token, "display_name": name}
+
+
+def take(choice) -> str | None:
+    """取走一次选择的路径。
+
+    职责：选择号只能用一次。没有这条选择就返回 None，不猜路径。
+    参数：``choice`` 是 ``hc_`` 选择号。
+    返回值：宿主路径，或 None。
+    副作用：从内存里删掉这条选择。
+    """
+    if not isinstance(choice, str) or not choice.startswith(_CHOICE):
+        return None
+    with _lock:
+        return _pending.pop(choice, None)
+
+
+def drop(choice) -> None:
+    """放弃一次还没确认的选择。
+
+    职责：用户取消确认时调用。不把路径交出去。
+    参数：``choice`` 是选择号。
+    返回值：无。
+    副作用：从内存里删掉这条选择。
+    """
+    take(choice)
+
+
+def _open(kind: str):
+    """调用当前的选择函数。
+
+    职责：测试替换过就用替换的。否则用系统对话框。
+    参数：``kind`` 是选择种类。
+    返回值：路径或 None。
+    副作用：可能弹出对话框。
+    """
+    opener = _opener or _system_open
+    try:
+        return opener(kind)
+    except VideoError:
+        raise
+    except Exception as exc:
+        raise VideoError("request_invalid", "系统选择没有打开。") from exc
+
+
+def _system_open(kind: str):
+    """打开系统的文件夹或 JSON 文件对话框。
+
+    职责：对话框跑在宿主进程里。取消时返回 None。
+    参数：``kind`` 是选择种类。
+    返回值：选中的路径，或 None。
+    副作用：弹出系统文件选择窗口。
+    """
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        if kind == "pick_output_directory":
+            chosen = filedialog.askdirectory(title="选择输出目录")
+        else:
+            chosen = filedialog.askopenfilename(
+                title="选择 Comfy API 图",
+                filetypes=[("JSON", "*.json")],
+            )
+    finally:
+        root.destroy()
+    return chosen or None

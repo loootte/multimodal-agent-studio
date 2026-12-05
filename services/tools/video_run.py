@@ -1,0 +1,386 @@
+"""把已入队的场景视频任务交给本机 Comfy。
+
+职责：在后台占用共用队列，上传参考图，注入 API 图，提交 ``{"prompt": 图}``，
+再把 history 里能下载的成品拷到授权目录。不走 ``run_director_pack``，也不取消。
+参数：无。本模块没有进程入口。
+返回值：无。
+副作用：可能上传图片、提交本机 Comfy，并在授权目录写文件。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+
+from services.tools.director_inject import apply_director_inject, apply_enqueue_seed, validate_api_graph
+from services.tools.output_grant import audit, grants
+from services.tools.video_host import VideoError
+
+_ILLEGAL = set('<>\\/:*?"|')
+_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+_lock = threading.Lock()
+_threads: list[threading.Thread] = []
+_client_factory = None
+_base_override = None
+
+
+def set_client_factory(factory) -> None:
+    """检查时换成不连网的客户端。
+
+    职责：传入 ``base -> 客户端``。传 None 恢复真正的 Comfy 客户端。
+    参数：``factory`` 是可调用对象或 None。
+    返回值：无。
+    副作用：替换进程内的客户端工厂。
+    """
+    global _client_factory
+    _client_factory = factory
+
+
+def set_base_override(base) -> None:
+    """检查时指定本机 Comfy 地址。
+
+    职责：不读用户配置。传 None 恢复按配置读取。
+    参数：``base`` 是地址或 None。
+    返回值：无。
+    副作用：替换进程内的地址覆盖。
+    """
+    global _base_override
+    _base_override = base
+
+
+def reset_for_tests() -> None:
+    """清掉检查用的替换，并等后台线程结束。
+
+    职责：避免一条测试的客户端漏到下一条。
+    参数：无。
+    返回值：无。
+    副作用：等待已经启动的后台线程，最多几秒。
+    """
+    global _client_factory, _base_override
+    wait_background()
+    _client_factory = None
+    _base_override = None
+
+
+def wait_background(timeout: float = 5) -> None:
+    """等后台入队线程结束。
+
+    职责：检查用来观察成品是否落地。正式页面不等这条。
+    参数：``timeout`` 是每条线程最多等的秒数。
+    返回值：无。
+    副作用：阻塞到线程结束或超时。
+    """
+    with _lock:
+        pending = list(_threads)
+        _threads.clear()
+    for thread in pending:
+        thread.join(timeout)
+
+
+def product_stem(display_name: str) -> str:
+    """从任务展示名得到可以落盘的文件名主干。
+
+    职责：去掉 Windows 非法字符和控制字符，收起空白，去掉首尾空格和末尾点。
+    展示名本身不改。空结果失败，不另起名字。
+    参数：``display_name`` 是任务公开视图里的展示名。
+    返回值：不含扩展名的文件名。
+    副作用：空名时抛 ``VideoError(request_invalid)``。
+    """
+    if not isinstance(display_name, str):
+        raise VideoError("request_invalid", "成品文件名是空的。")
+    kept = []
+    for char in display_name:
+        if ord(char) < 32 or char in _ILLEGAL:
+            continue
+        kept.append(char)
+    name = " ".join("".join(kept).split()).strip().rstrip(".")
+    if not name:
+        raise VideoError("request_invalid", "成品文件名是空的。")
+    return name
+
+
+def product_filename(display_name: str, source_name: str) -> str:
+    """接上成品自己的扩展名。
+
+    职责：扩展名跟 Comfy 返回的文件名，不写死成某一种容器。
+    参数：``display_name`` 是展示名；``source_name`` 是 history 里的文件名。
+    返回值：授权目录里使用的文件名。
+    副作用：扩展名不能用时抛 ``VideoError(request_invalid)``。
+    """
+    stem = product_stem(display_name)
+    ext = os.path.splitext(source_name if isinstance(source_name, str) else "")[1]
+    if _EXT.fullmatch(ext or "") is None:
+        raise VideoError("request_invalid", "成品没有可用的扩展名。")
+    return stem + ext
+
+
+def comfy_base() -> str:
+    """本机 Comfy 的地址。
+
+    职责：沿用出图同一份配置。检查可以覆盖。没有地址就失败，不猜安装目录。
+    参数：无。
+    返回值：基址。
+    副作用：可能读取配置。失败时抛 ``VideoError(request_invalid)``。
+    """
+    if isinstance(_base_override, str) and _base_override:
+        return _base_override
+    _ensure_poc()
+    import comfy_poc
+
+    try:
+        config = comfy_poc.load_config()
+    except Exception as exc:
+        raise VideoError("request_invalid", "本机 Comfy 还没有配置。") from exc
+    base = config.get("comfy_url") if isinstance(config, dict) else None
+    if not isinstance(base, str) or not base:
+        raise VideoError("request_invalid", "本机 Comfy 还没有配置。")
+    return base
+
+
+def prepare(owner: str, task: dict, *, seed: int) -> dict:
+    """在标成 queued 之前核对这一次能不能跑。
+
+    职责：输出目录、API 图、文案、参考图、种子节点和成品文件名都要先过。
+    任务必须已经是排队中。参考包身份失败关闭。这里不上传，也不提交。
+    参数：``owner`` 是调用方；``task`` 是公开任务视图；``seed`` 是这次的非 0 种子。
+    返回值：后台线程使用的快照。不含路径给面板。
+    副作用：读授权文件、关键帧图和 API 图。失败时抛 ``VideoError``。
+    """
+    from services.tools import protocol
+
+    if task.get("status") != "queued":
+        raise VideoError("request_invalid", "只有排队中的任务可以提交。")
+    output = task.get("output_grant")
+    pack_handle = task.get("graph_grant")
+    if not isinstance(output, str) or not output:
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    if isinstance(task.get("pack_grant"), str) and str(task.get("pack_grant")).startswith("pk_"):
+        raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
+    if not isinstance(pack_handle, str) or not pack_handle.startswith("ag_"):
+        raise VideoError("pack_not_director", "还没有 Comfy API 图授权。")
+    directory = grants().directory(output)
+    graph = grants().read_graph(pack_handle)
+    validate_api_graph(graph)
+    handles = task.get("image_handles")
+    if not isinstance(handles, list) or not handles:
+        raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+    images = []
+    for handle in handles:
+        raw, width, height = protocol.load_referable_png(handle)
+        images.append({"bytes": raw, "width": width, "height": height})
+    text = protocol.load_segment_text(task.get("segment_handle"))
+    duration = task.get("duration_sec")
+    if duration is None:
+        raise VideoError("duration_invalid", "时长还不是一个正数。")
+    product_stem(task.get("display_name"))
+    apply_enqueue_seed(graph, seed)
+    base = comfy_base()
+    return {
+        "owner": owner,
+        "id": task["id"],
+        "graph": graph,
+        "images": images,
+        "prompt": text,
+        "duration": duration,
+        "frame_rate": task.get("fps"),
+        "display_name": task.get("display_name"),
+        "output_dir": directory,
+        "seed": seed,
+        "base": base,
+    }
+
+
+def start(snapshot: dict) -> None:
+    """在后台跑这一份快照。
+
+    职责：调用方立刻返回。共用队列会堵住后台线程，不会堵住面板请求。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：启动一条后台线程。
+    """
+    thread = threading.Thread(target=_guarded, args=(snapshot,), daemon=True)
+    with _lock:
+        _threads.append(thread)
+    thread.start()
+
+
+def _guarded(snapshot: dict) -> None:
+    """跑完或失败后改任务状态。
+
+    职责：成功留在 ``done``。失败退回 ``draft``，方便再删或再入队。不实现取消。
+    参数：``snapshot`` 是后台快照。
+    返回值：无。
+    副作用：可能改任务状态，并记审计。审计不带文案和路径。
+    """
+    from services.tools import video_tasks
+
+    try:
+        from services.tools.comfy_queue import shared_queue
+
+        shared_queue.run("video", lambda: _execute(snapshot))
+    except VideoError as exc:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        return
+    except Exception:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="request_invalid")
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="request_invalid")
+        return
+    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
+    audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=True)
+
+
+def _execute(snapshot: dict) -> None:
+    """上传、注入、提交并拷贝成品。
+
+    职责：只使用 history 里能下载的文件。发现不了就失败，不猜 Comfy 磁盘目录。
+    不改 ``filename_prefix``。
+    参数：``snapshot`` 是后台快照。
+    返回值：无。
+    副作用：上传图片，提交本机 Comfy，在授权目录写文件。
+    """
+    client = _open_client(snapshot["base"])
+    names = []
+    sizes = []
+    for image in snapshot["images"]:
+        uploaded = _upload_png(client, image["bytes"])
+        names.append(uploaded)
+        sizes.append((image["width"], image["height"]))
+    first_w, first_h = sizes[0]
+    graph = apply_director_inject(
+        snapshot["graph"],
+        duration=snapshot["duration"],
+        frame_rate=snapshot["frame_rate"],
+        prompt=snapshot["prompt"],
+        image_names=names,
+        image_sizes=sizes,
+        width=first_w,
+        height=first_h,
+    )
+    graph = apply_enqueue_seed(graph, snapshot["seed"])
+    prompt_id = client.submit(graph)
+    from services.tools import video_tasks
+
+    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
+
+    def _on_event(event):
+        if not isinstance(event, dict) or event.get("type") != "progress":
+            return
+        percent = event.get("percent")
+        if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+            return
+        video_tasks.mark_status(
+            snapshot["owner"], snapshot["id"], "running", progress=int(percent),
+        )
+
+    entry = client.wait(prompt_id, 600, on_event=_on_event)
+    product = _choose_product(entry)
+    _copy_product(client, product, snapshot["output_dir"], snapshot["display_name"])
+
+
+def _upload_png(client, raw: bytes) -> str:
+    """把 PNG 字节交给已有的上传接口。
+
+    职责：临时文件只存在宿主侧，上传时不带目录。返回值必须是文件名。
+    参数：``client`` 有 ``upload_image``；``raw`` 是 PNG 字节。
+    返回值：不含分隔符的文件名。
+    副作用：可能向本机 Comfy 上传。临时文件会删掉。
+    """
+    temporary = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    try:
+        temporary.write(raw)
+        temporary.close()
+        uploaded = client.upload_image(temporary.name)
+    finally:
+        try:
+            os.unlink(temporary.name)
+        except OSError:
+            pass
+    if not isinstance(uploaded, str) or not uploaded or "/" in uploaded or "\\" in uploaded:
+        raise VideoError("path_forbidden", "上传结果不是文件名。")
+    return uploaded
+
+
+def _choose_product(entry: dict) -> dict:
+    """从 history 里挑一个可下载的成品。
+
+    职责：先视频，再动图，再音频，最后图片。都没有就失败。
+    参数：``entry`` 是 history 的一条记录。
+    返回值：带 ``filename`` 的对象。
+    副作用：找不到时抛 ``VideoError(request_invalid)``。
+    """
+    outputs = entry.get("outputs") if isinstance(entry, dict) else None
+    if not isinstance(outputs, dict):
+        raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+    for bucket in ("videos", "gifs", "audio", "images"):
+        for node_out in outputs.values():
+            if not isinstance(node_out, dict):
+                continue
+            items = node_out.get(bucket)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("filename"), str) and item.get("filename"):
+                    return item
+    raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+
+
+def _copy_product(client, product: dict, directory: str, display_name: str) -> None:
+    """把下载到的成品换成授权目录里的文件名。
+
+    职责：同名覆盖。扩展名跟实际文件。不把 Comfy 的相对前缀当成输出目录。
+    参数：``client`` 有 ``download``；``product`` 是 history 条目；``directory`` 是授权目录；
+    ``display_name`` 是展示名。
+    返回值：无。
+    副作用：在授权目录写一个文件。
+    """
+    filename = product_filename(display_name, product.get("filename"))
+    temporary = tempfile.mkdtemp(prefix="mas-video-")
+    try:
+        saved = client.download(product, temporary)
+        if not isinstance(saved, str) or not os.path.isfile(saved):
+            raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+        target = os.path.join(directory, filename)
+        real_dir = os.path.realpath(directory)
+        real_target = os.path.realpath(target)
+        if os.path.dirname(real_target) != real_dir:
+            raise VideoError("output_dir_not_granted", "这个输出目录没有授权。")
+        part = target + ".part"
+        shutil.copyfile(saved, part)
+        os.replace(part, target)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def _open_client(base: str):
+    """打开本机 Comfy 客户端。
+
+    职责：检查工厂优先。否则用现成的 ``ComfyClient``。
+    参数：``base`` 是基址。
+    返回值：客户端。
+    副作用：可能把 PoC 目录放进导入路径。
+    """
+    if _client_factory is not None:
+        return _client_factory(base)
+    _ensure_poc()
+    import comfy_client
+
+    return comfy_client.ComfyClient(base)
+
+
+def _ensure_poc() -> None:
+    """让本机 Comfy 客户端可以被导入。
+
+    职责：只加入仓库里的 PoC 目录。
+    参数：无。
+    返回值：无。
+    副作用：可能修改 ``sys.path``。
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    poc = os.path.join(root, "poc", "comfyui")
+    if poc not in sys.path:
+        sys.path.insert(0, poc)
