@@ -2291,9 +2291,9 @@ def _check_director_inject() -> None:
             "builder_state": dict(timeline_builder),
             "continuity": {"continuation_prompt": "old-line", "note": "keep"},
             "items": [
-                {"id": "image-old-0", "value": "old-a.png", "duration": 3},
-                {"id": "video-old-0", "value": "clip.bin", "duration": 9},
-                {"id": "image-old-1", "value": "old-b.png", "duration": 4},
+                {"id": "image-old-0", "type":"image", "value": "old-a.png", "duration": 3},
+                {"id": "video-old-0", "type":"image", "value": "clip.bin", "duration": 9},
+                {"id": "image-old-1", "type":"image", "value": "old-b.png", "duration": 4},
             ],
         }
 
@@ -2336,6 +2336,8 @@ def _check_director_inject() -> None:
         comfy_poc.fail(f"竖图 768P 算错，或写进了 resolution：{node['width']} {node['height']} {timeline['resolution']}")
     if timeline["items"][1].get("id") != "video-old-0" or timeline["items"][1].get("duration") != 9:
         comfy_poc.fail("非图片条目被改掉了")
+    if timeline["items"][1].get("type") != "image":
+        comfy_poc.fail("参考图类型必须为image")
     if timeline["items"][0].get("type") != "image" or timeline["items"][1].get("type") == "image":
         comfy_poc.fail(f"图片条目必须带 type=image，非图片条目不能改成图片：{timeline['items']}")
     if timeline["items"][0].get("duration") != 1 or timeline["items"][2].get("duration") != 1 \

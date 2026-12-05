@@ -161,6 +161,7 @@ def _sync_image_items(items: list, names: list[str], sizes: list[tuple[int, int]
             "id": f"image-{now_ms}-{index}",
             "type": "image",
             "enabled": True,
+            "type":"image",
             "order": index,
             "slot": index,
             "start": index,
