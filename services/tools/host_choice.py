@@ -69,11 +69,11 @@ def choose(kind: str) -> dict:
     """弹出一次系统选择并暂存路径。
 
     职责：目录必须已存在。包必须是一个已存在的 ``.json`` 文件。取消时不暂存。
-    参数：``kind`` 是 ``pick_output_directory`` 或 ``pick_director_pack``。
+    参数：``kind`` 是 ``pick_output_directory`` 或 ``pick_comfy_api_graph``。
     返回值：``choice`` 和 ``display_name``。没有路径。
     副作用：可能弹出系统对话框，并在内存里记下路径。
     """
-    if kind not in ("pick_output_directory", "pick_director_pack"):
+    if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
         raise VideoError("request_invalid", "未知的宿主请求。")
     path = _open(kind)
     if not isinstance(path, str) or not path.strip():
@@ -84,7 +84,7 @@ def choose(kind: str) -> dict:
         if not os.path.isdir(chosen):
             raise VideoError("output_dir_not_granted", "选定的输出目录不存在。")
     elif not os.path.isfile(chosen) or not chosen.lower().endswith(".json"):
-        raise VideoError("pack_not_director", "选定的参考包不存在。")
+            raise VideoError("pack_not_director", "选定的 API 图不存在。")
     name = display_name(chosen)
     if not name:
         raise VideoError("path_forbidden", "选择结果没有可以显示的名字。")

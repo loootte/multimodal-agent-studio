@@ -133,13 +133,13 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 | `get_scene_video_copy` | 没有 `scene_video_copy_text` 授权时只有句柄、分级和是否有字。有这项授权时，面板响应带这段 `text` |
 | `set_scene_video_copy` | 把一段或多段写回关键帧场景的 `video_segments`。要同时勾选这项调用和 `scene_video_copy_write`。空段和只有小节头的段丢掉。每场最多 32 段，每段最多 8000 字。分级只能是 `general` / `adult`。返回值不带正文 |
 
-`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。关键帧管理器保存后，段在场景的 `video_segments` 里：有序列表，每段是 `id`（`vs_` 加 32 位小写 hex）、`rating` 和一整段 `text`。宿主优先读这份列表。没有它时，才把旧的 `video_copy` 收成段：数组里的 `sg_` 句柄仍认，六节对象合成一段并用场景 id（`sc_`）。没有正文授权时，面板只看句柄、分级、`has_text` 和展示标签。空段和只有小节头的段不列出。`label` 的形状是 `<{场景标题} {两位序号}>`，序号按该场景内有正文的段从 01 起。它由宿主按 `scene.title` 和段序派生，不写入 `video_segments`，不当提示词标记，宿主也不改写用户文案。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。包授权是 `pk_` 加 32 位小写 hex。任务包是 `vt_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
+`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。关键帧管理器保存后，段在场景的 `video_segments` 里：有序列表，每段是 `id`（`vs_` 加 32 位小写 hex）、`rating` 和一整段 `text`。宿主优先读这份列表。没有它时，才把旧的 `video_copy` 收成段：数组里的 `sg_` 句柄仍认，六节对象合成一段并用场景 id（`sc_`）。没有正文授权时，面板只看句柄、分级、`has_text` 和展示标签。空段和只有小节头的段不列出。`label` 的形状是 `<{场景标题} {两位序号}>`，序号按该场景内有正文的段从 01 起。它由宿主按 `scene.title` 和段序派生，不写入 `video_segments`，不当提示词标记，宿主也不改写用户文案。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。场景视频的 API 图授权是 `ag_` 加 32 位小写 hex，字段名是 `graph_grant`。`run_director_pack` 仍用 `pk_`。任务包是 `vt_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
 
 资源授权按种类勾选，写在 `protocol.resources`，安装时抄进授权记录。运行时只认记录里的种类，不表示可以拿任意宿主资源。种类是 `referable_image_preview`、`scene_video_copy_text`、`scene_video_copy_write`、`video_task_pack`。勾了的种类不再逐次弹确认，网关仍审计每一次。没勾的种类拒绝或只给句柄。审计不记路径、文案正文和像素。
 
 任务包由宿主持有，不进关键帧库，也不进调用方自己的库文件。字段是有序图片句柄、段句柄、帧率意图、可选时长意图、输出目录授权、参考包授权和状态。沙箱用 `resource` 信封请求 `video_task_pack` 的 `create` / `read` / `update` / `list` / `delete` / `enqueue` / `enqueue_batch`。宿主必须真正写入任务表，并回含 `vt_` 的公开视图。公开视图另有展示时派生的 `display_name`，形状是 `<{场景标题} {两位序号}> {时长}秒 {帧率}帧`；没有时长就写成 `<咖啡店 01> 24帧` 这种。前半段就是该任务 `segment_handle` 对应的文案段 `label`。解析不到时用「文案」，不用 `vs_` 做标题。这个名字不另存，也不写入 API 图。段、时长或帧率一改，下次读到的展示名跟着变。新建要已选参考图句柄、段句柄和帧率意图。输出目录和包授权可以后补。`delete` 的正文是 `{id}`。只删除 `draft`。宿主页面确认后才删，并记审计。状态是 `queued` 时拒绝，不把它当成取消。取消仍未实现。协议操作 `create_video_task`、`get_video_task`、`update_video_task`、`list_video_tasks`、`enqueue_video_task`、`enqueue_video_task_batch` 仍可用。
 
-输出目录和 Director 包由宿主页面弹出系统文件选择（文件夹，或单个 JSON 文件），不是路径输入框，也不在面板 iframe 里选。选后仍要确认，并写入授权记录、记审计。路径只留在宿主。回给面板的是不透明句柄（目录 `output_grant`，包必须是 `pack_grant`）和 `display_name`（只有文件夹名或包文件名）。真正跑参考包（`run_director_pack`，`confirm: always`）保持不变。勾了预览、文案或任务包，也不能跳过这两项确认。
+输出目录和 Comfy API 图由宿主页面弹出系统文件选择（文件夹，或单个 JSON 文件），不是路径输入框，也不在面板 iframe 里选。选 API 图的种类是 `pick_comfy_api_graph`。选后仍要确认，并写入授权记录、记审计。路径只留在宿主。回给面板的只有 `output_grant` 或 `graph_grant`，外加 `display_name`（只有文件夹名或文件名），没有路径，也没有图正文。`host_execution.submit_prompt` 和 `inject_verified` 可以是 true 或 false。`cancel` 仍必须是 false。勾了它们也不会打开 `network` 或 `write_files`。真正跑参考包（`run_director_pack`，`confirm: always`）保持不变。勾了预览、文案或任务包，也不能跳过输出目录、选图和入队的确认。
 
 另有由宿主执行、调用方 `calls` 里要勾上的：`run_director_pack`、`write_video_output`、`set_scene_video_copy`。写盘和跑包仍要确认。`set_scene_video_copy` 在有写回授权时不逐次确认，但仍审计。
 
@@ -153,7 +153,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 API 图按 `class_type` 写入，不写死节点号。`inputs.timeline_data` 与 `inputs.builder_state` 一样是 JSON 字符串：先解析，改完再写回字符串。进来若已是对象，写回同样是 JSON 字符串。短边锁定 768，另一边按第一张参考图的像素比例计算，长边收到 8 的倍数。时长、帧率和提示词写入 `inputs`，并同步已锁定的副本。图片条目按任务句柄增删，新条目长度是 1，并写入该 PNG 的实际像素；非图片条目保留。参考图经已有的 `/upload/image` 上传，不猜 Comfy 的磁盘目录。每次入队给 `DaSiWa_SeedControl` 写一个非 0 的种子。不改 `filename_prefix`。跑完后若 history 能列出成品，就按展示名去掉 Windows 非法字符后的文件名拷到 `od_` 目录，扩展名跟成品，同名覆盖。history 列不出文件时失败，不猜路径。取消仍不实现。
 
-参考包文件和成片目录都由宿主选择并写入授权记录（句柄 `pk_` / `od_`）。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时文件名使用 `adult_` 前缀。
+`run_director_pack` 的参考包句柄仍是 `pk_`。场景视频选中的 API 图句柄是 `ag_`。成片目录是 `od_`。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时，旧的写目录文件名仍使用 `adult_` 前缀。场景视频成品文件名另按展示名清理。
 
 出图和这条出视频共用宿主的一条 Comfy 队列（`services/tools/comfy_queue.py`）。沙箱不能提交。批量视频可以等指定的出图任务结束后再占队列。现有内置 `generate_video` 的单图参数不变。
 

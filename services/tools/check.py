@@ -832,6 +832,20 @@ def _check_host_video() -> None:
         comfy_poc.fail(f"视频错误码和出图错误码重叠：{set(VIDEO_ERRORS) & IMAGE_FAIL_REASONS}")
     if director.VERIFIED_INJECT_FIELDS:
         comfy_poc.fail("注入白名单在字段核对前必须是空的")
+    opened_flags = packs._host_execution_problems({
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True,
+        "inject_verified": True, "cancel": False,
+    })
+    closed_flags = packs._host_execution_problems({
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": False,
+        "inject_verified": False, "cancel": False,
+    })
+    cancelled = packs._host_execution_problems({
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True,
+        "inject_verified": True, "cancel": True,
+    })
+    if opened_flags or closed_flags or not any("cancel" in item for item in cancelled):
+        comfy_poc.fail(f"host_execution 开关不对：{opened_flags} {closed_flags} {cancelled}")
     marker = director.MARKER
     good = {marker: True, "schema_version": 1, "model_mode": "REF2VA"}
     if not director.is_director_pack(good):
@@ -1472,7 +1486,7 @@ def _check_library_protocol_fulfillment() -> None:
                 "            'transport': 'in_process', 'network': False, 'kind': body.get('kind'),\n"
                 "            'op': body.get('op'), 'body': body.get('body') or {},\n"
                 "            'confirm': False, 'audit': True, 'grant': 'grant_record_only',\n"
-                "            'submit_prompt': False}}\n"
+                "            'submit_prompt': body.get('op') in ('enqueue', 'enqueue_batch')}}\n"
                 "    return {'op': op, 'saw_data': saw}\n"
             )
         for folder in (provider_src, caller_src):
@@ -1650,10 +1664,10 @@ def _check_library_protocol_fulfillment() -> None:
             json.dump({"h3": {"class_type": "MiniMaxH3Director", "inputs": {}}}, handle)
         status, held, raw = post({
             "op": "host_request", "confirmed": True, "host_path": pack_file,
-            "body": {"kind": "pick_director_pack"},
+            "body": {"kind": "pick_comfy_api_graph"},
         })
-        pack_grant = held.get("pack_grant")
-        if status != 200 or not isinstance(pack_grant, str) or len(pack_grant) != 35 or not pack_grant.startswith("pk_") \
+        pack_grant = held.get("graph_grant")
+        if status != 200 or not isinstance(pack_grant, str) or len(pack_grant) != 35 or not pack_grant.startswith("ag_") \
                 or held.get("display_name") != "pack.json" or held.get("held") is not None or "pack" in held \
                 or pack_file in raw or "nodes" in raw:
             comfy_poc.fail(f"包确认不该带回正文或路径：{status} {raw[:240]}")
@@ -1662,10 +1676,10 @@ def _check_library_protocol_fulfillment() -> None:
             json.dump({"dasiwa_minimax_h3_reference_pack": True, "schema_version": 1, "model_mode": "REF2VA"}, handle)
         status, rejected_pack, raw = post({
             "op": "host_request", "confirmed": True, "host_path": ref_file,
-            "body": {"kind": "pick_director_pack"},
+            "body": {"kind": "pick_comfy_api_graph"},
         })
         if rejected_pack.get("code") != "pack_not_director" or "参考包" not in (rejected_pack.get("message") or "") \
-                or ref_file in raw or rejected_pack.get("pack_grant"):
+                or ref_file in raw or rejected_pack.get("graph_grant"):
             comfy_poc.fail(f"参考包不该被授权：{status} {raw[:240]}")
         from services.tools import host_choice
 
@@ -1693,12 +1707,12 @@ def _check_library_protocol_fulfillment() -> None:
         })
         if replayed.get("code") != "output_dir_not_granted" or chosen_dir in raw:
             comfy_poc.fail(f"用过的选择号不该再次授权：{status} {raw[:240]}")
-        pending_pack = host_choice.choose("pick_director_pack")
+        pending_pack = host_choice.choose("pick_comfy_api_graph")
         status, skipped, raw = post({
             "op": "host_request", "host_choice": pending_pack["choice"],
-            "body": {"kind": "pick_director_pack"},
+            "body": {"kind": "pick_comfy_api_graph"},
         })
-        if skipped.get("code") != "confirm_required" or pack_file in raw or skipped.get("pack_grant"):
+        if skipped.get("code") != "confirm_required" or pack_file in raw or skipped.get("graph_grant"):
             comfy_poc.fail(f"未确认的包选择不该授权：{status} {raw[:240]}")
         panels_js = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
         if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js \
@@ -1820,7 +1834,7 @@ def _check_library_protocol_fulfillment() -> None:
         resource_id = resource_task.get("id") if isinstance(resource_task, dict) else None
         if status != 200 or "resource" in resource_created or not isinstance(resource_id, str) \
                 or not resource_id.startswith("vt_") or resource_task.get("status") != "draft" \
-                or resource_task.get("output_grant") not in (None, "") or resource_task.get("pack_grant") not in (None, ""):
+                or resource_task.get("output_grant") not in (None, "") or resource_task.get("graph_grant") not in (None, ""):
             comfy_poc.fail(f"resource 信封没有把新建任务落库：{status} {raw[:300]}")
         if video_tasks.get("sv_panel", resource_id).get("image_handles") != [version_id]:
             comfy_poc.fail("新建任务没有写进宿主任务表")
@@ -1925,12 +1939,16 @@ def _check_library_protocol_fulfillment() -> None:
                 or video_tasks.get("sv_panel", resource_id).get("status") != "draft":
             comfy_poc.fail("失败的入队改了任务状态")
         ref_grant = output_grant.grants().grant_pack_file(ref_file)
-        status, tied, raw = post({
-            "op": "protocol_request",
-            "body": {"op": "update_video_task", "body": {
-                "id": task_id, "output_grant": grant, "pack_grant": ref_grant,
-            }},
-        })
+        stale_path = os.path.join(sandbox.DATA_DIR, "video_tasks.json")
+        stale_tasks = json.load(open(stale_path, encoding="utf-8"))
+        for item in stale_tasks["tasks"]:
+            if item.get("id") == task_id:
+                item["output_grant"] = grant
+                item["pack_grant"] = ref_grant
+                item.pop("graph_grant", None)
+        with open(stale_path, "w", encoding="utf-8") as handle:
+            json.dump(stale_tasks, handle)
+        video_tasks.reset_for_tests()
         status, refused_pack, raw = post({
             "op": "protocol_request",
             "confirmed": True,
@@ -1938,7 +1956,7 @@ def _check_library_protocol_fulfillment() -> None:
         })
         if refused_pack.get("code") != "pack_not_director" or "参考包" not in (refused_pack.get("message") or "") \
                 or video_tasks.get("sv_panel", task_id).get("status") != "draft":
-            comfy_poc.fail(f"绑着参考包的草稿不该入队：{refused_pack}")
+            comfy_poc.fail(f"绑着旧参考包句柄的草稿不该入队：{refused_pack}")
         api_path = os.path.join(root, "api.json")
         api_graph = {
             "h3": {
@@ -1965,13 +1983,23 @@ def _check_library_protocol_fulfillment() -> None:
         }
         with open(api_path, "w", encoding="utf-8") as handle:
             json.dump(api_graph, handle)
-        api_grant = output_grant.grants().grant_pack_file(api_path)
+        api_grant = output_grant.grants().grant_api_graph(api_path)
         status, bound, raw = post({
             "op": "resource_request",
             "body": {"kind": "video_task_pack", "op": "update", "body": {
-                "id": resource_id, "output_grant": grant, "pack_grant": api_grant,
+                "id": resource_id, "output_grant": grant, "graph_grant": api_grant,
             }},
         })
+        if not str(bound.get("task", {}).get("graph_grant") or "").startswith("ag_"):
+            comfy_poc.fail(f"任务没有记下 API 图授权：{bound}")
+        held_off = protocol.fulfill_library_result("sv_panel", {
+            "resource": {
+                "kind": "video_task_pack", "op": "enqueue", "submit_prompt": False,
+                "body": {"id": resource_id},
+            },
+        }, confirm=True)
+        if held_off.get("queued") is True or video_tasks.get("sv_panel", resource_id).get("status") != "draft":
+            comfy_poc.fail(f"没有 submit_prompt 不该入队：{held_off}")
         from services.tools import video_run
 
         recorded = {}
@@ -2003,7 +2031,8 @@ def _check_library_protocol_fulfillment() -> None:
                 "confirmed": True,
                 "body": {"kind": "video_task_pack", "op": "enqueue", "body": {"id": resource_id}},
             })
-            if status != 200 or started.get("task", {}).get("status") != "queued":
+            if status != 200 or started.get("ok") is not True or started.get("queued") is not True \
+                    or started.get("task", {}).get("status") != "queued":
                 comfy_poc.fail(f"确认后没有立刻标成 queued：{status} {raw[:300]}")
             video_run.wait_background()
         finally:

@@ -19,6 +19,7 @@ from services.tools.video_host import VideoError, ink, known_rating
 _GRANT_SCHEMA = "mas.host_grant/1"
 _HANDLE_DIR = "od_"
 _HANDLE_PACK = "pk_"
+_HANDLE_GRAPH = "ag_"
 _lock = threading.Lock()
 _by_root: dict[str, "HostGrants"] = {}
 
@@ -266,6 +267,28 @@ class HostGrants:
         audit("output.grant", op="grant_pack_file", ok=True, handle_kind="pack")
         return handle
 
+    def grant_api_graph(self, path: str) -> str:
+        """记下用户选定的 Comfy API 图。
+
+        职责：只核对这一个文件存在。句柄是 ``ag_``。不把旧的 ``pk_`` 参考包句柄当成 API 图。
+        参数：``path`` 是宿主拿到的文件。
+        返回值：``ag_`` 句柄。
+        副作用：更新授权记录。
+        """
+        if not isinstance(path, str) or not path:
+            raise VideoError("pack_not_director", "还没有选择 API 图。")
+        real = os.path.realpath(path)
+        if not os.path.isfile(real):
+            raise VideoError("pack_not_director", "选定的 API 图不存在。")
+        for handle, saved in self._packs.items():
+            if handle.startswith(_HANDLE_GRAPH) and os.path.realpath(saved) == real:
+                return handle
+        handle = _handle(_HANDLE_GRAPH)
+        self._packs[handle] = real
+        self._save()
+        audit("output.grant", op="grant_api_graph", ok=True, handle_kind="graph")
+        return handle
+
     def directory(self, handle: str) -> str:
         """宿主自己解析输出目录。
 
@@ -287,6 +310,8 @@ class HostGrants:
         返回值：JSON 对象。
         副作用：读文件。
         """
+        if not isinstance(handle, str) or not handle.startswith(_HANDLE_PACK):
+            raise VideoError("pack_not_director", "这个参考包没有授权。")
         path = self._packs.get(handle)
         if not path or not os.path.isfile(path):
             raise VideoError("pack_not_director", "这个参考包没有授权。")
@@ -297,6 +322,28 @@ class HostGrants:
             raise VideoError("pack_not_director", "参考包读不出来。") from exc
         if not isinstance(data, dict):
             raise VideoError("pack_not_director", "参考包不是 JSON 对象。")
+        return data
+
+    def read_graph(self, handle: str) -> dict:
+        """宿主读取已授权的 Comfy API 图。
+
+        职责：只接受 ``ag_`` 句柄。``pk_`` 参考包句柄不能拿来当 API 图。
+        参数：``handle`` 是 ``ag_`` 句柄。
+        返回值：JSON 对象。
+        副作用：读文件。
+        """
+        if not isinstance(handle, str) or not handle.startswith(_HANDLE_GRAPH):
+            raise VideoError("pack_not_director", "还没有 Comfy API 图授权。")
+        path = self._packs.get(handle)
+        if not path or not os.path.isfile(path):
+            raise VideoError("pack_not_director", "这个 API 图没有授权。")
+        try:
+            with open(path, encoding="utf-8") as handle_io:
+                data = json.load(handle_io)
+        except (OSError, ValueError) as exc:
+            raise VideoError("pack_not_director", "API 图读不出来。") from exc
+        if not isinstance(data, dict):
+            raise VideoError("pack_not_director", "API 图不是 JSON 对象。")
         return data
 
     def stage(self, handle: str, payload: bytes) -> None:

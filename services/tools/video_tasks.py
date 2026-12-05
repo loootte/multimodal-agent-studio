@@ -24,7 +24,7 @@ _ID = "vt_"
 _IMAGE = re.compile(r"^ver_[0-9a-f]{32}$")
 _SEGMENT = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
 _GRANT = re.compile(r"^od_[0-9a-f]{32}$")
-_PACK = re.compile(r"^pk_[0-9a-f]{32}$")
+_GRAPH = re.compile(r"^ag_[0-9a-f]{32}$")
 _lock = threading.Lock()
 _tasks: dict[str, dict] = {}
 _loaded = False
@@ -143,7 +143,7 @@ def _public(task: dict) -> dict:
         "fps": task["fps"],
         "duration_sec": task.get("duration_sec"),
         "output_grant": task.get("output_grant"),
-        "pack_grant": task.get("pack_grant"),
+        "graph_grant": task.get("graph_grant"),
         "status": task["status"],
         "display_name": _display_name(task),
     }
@@ -244,7 +244,7 @@ def create(owner: str, body: dict) -> dict:
         "fps": _fps(body.get("fps")),
         "duration_sec": _duration(body.get("duration_sec")),
         "output_grant": _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted"),
-        "pack_grant": _grant(body.get("pack_grant"), _PACK, "pack_not_director"),
+        "graph_grant": _grant(body.get("graph_grant"), _GRAPH, "pack_not_director"),
         "status": "draft",
     }
     with _lock:
@@ -308,8 +308,8 @@ def update(owner: str, body: dict) -> dict:
             task["duration_sec"] = _duration(body.get("duration_sec"))
         if "output_grant" in body:
             task["output_grant"] = _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted")
-        if "pack_grant" in body:
-            task["pack_grant"] = _grant(body.get("pack_grant"), _PACK, "pack_not_director")
+        if "graph_grant" in body:
+            task["graph_grant"] = _grant(body.get("graph_grant"), _GRAPH, "pack_not_director")
         _save()
         return _public(task)
 
@@ -407,13 +407,23 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
         raise VideoError("request_invalid", "批量入队要给任务列表。")
     if not ids:
         raise VideoError("request_invalid", "批量入队要给任务列表。")
-    views = [get(owner, item) for item in ids]
+    raws = []
+    for item in ids:
+        with _lock:
+            _load()
+            task = _tasks.get(item) if isinstance(item, str) else None
+            if not isinstance(item, str) or not task or task.get("owner") != owner:
+                raise VideoError("handle_invalid", "没有这个任务。")
+            raws.append(dict(task))
+    for raw in raws:
+        if raw.get("pack_grant") and not raw.get("graph_grant"):
+            raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
     seed = secrets.randbits(64) or 1
-    prepared = [video_run.prepare(owner, view, seed=seed) for view in views]
+    prepared = [video_run.prepare(owner, _public(raw), seed=seed) for raw in raws]
     queued = _mark_queued(owner, [item["id"] for item in prepared])
     for snapshot in prepared:
         video_run.start(snapshot)
-    return {"tasks": queued}
+    return {"ok": True, "queued": True, "tasks": queued}
 
 
 def reset_for_tests() -> None:

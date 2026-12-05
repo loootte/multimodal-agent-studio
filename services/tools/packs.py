@@ -518,7 +518,8 @@ def _protocol_problems(protocol) -> list[str]:
 def _host_execution_problems(value) -> list[str]:
     """检查清单里的 host_execution。
 
-    职责：出视频仍由宿主排队。沙箱不能提交 Comfy。注入未核对时 ``inject_verified`` 不能是 true。
+    职责：出视频由宿主排队。``submit_prompt`` 和 ``inject_verified`` 可以为 true，表示宿主可以提交 API 图。
+    ``cancel`` 仍必须是 false。沙箱不会因此获得 ``network`` 或 ``write_files``。
     参数：``value`` 是 tool.json 的 host_execution；没有这个字段时为 None。
     返回值：问题列表。
     副作用：无。
@@ -539,10 +540,10 @@ def _host_execution_problems(value) -> list[str]:
         problems.append("host_execution.queue 只能是 shared_comfy。")
     if value.get("queue_owner") != "host":
         problems.append("host_execution.queue_owner 只能是 host。")
-    if value.get("submit_prompt") is not False:
-        problems.append("host_execution.submit_prompt 必须是 false。")
-    if "inject_verified" in value and value.get("inject_verified") is not False:
-        problems.append("host_execution.inject_verified 在字段核对前必须是 false。")
+    if value.get("submit_prompt") not in (True, False):
+        problems.append("host_execution.submit_prompt 必须是 true 或 false。")
+    if "inject_verified" in value and value.get("inject_verified") not in (True, False):
+        problems.append("host_execution.inject_verified 必须是 true 或 false。")
     if "cancel" in value and value.get("cancel") is not False:
         problems.append("host_execution.cancel 必须是 false。")
     if "resolves_pixels" in value and not isinstance(value.get("resolves_pixels"), bool):

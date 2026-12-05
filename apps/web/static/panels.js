@@ -83,13 +83,13 @@
 
   function choiceError(kind, message, code) {
     const error = new Error(message);
-    error.code = code || (kind === "pick_director_pack" ? "pack_not_director" : "output_dir_not_granted");
+    error.code = code || (kind === "pick_comfy_api_graph" ? "pack_not_director" : "output_dir_not_granted");
     return error;
   }
 
   async function chooseHostGrant(kind, posted, base) {
     // 系统文件选择在宿主页面触发，不在面板 iframe 里。路径只留在宿主进程。
-    const which = kind === "pick_director_pack" ? "pick_director_pack" : "pick_output_directory";
+    const which = kind === "pick_comfy_api_graph" ? "pick_comfy_api_graph" : "pick_output_directory";
     const chosen = await call("POST", "/api/host/choose", { kind: which });
     const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
     if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")

@@ -293,8 +293,8 @@ def _fulfill_host_request(
 ) -> dict:
     """完成一次宿主选择。
 
-    职责：输出目录回 ``output_grant``。参考包回 ``pack_grant``（``pk_``）。
-    两者都带不含完整路径的 ``display_name``。不回包正文。
+    职责：输出目录回 ``output_grant``。API 图回 ``graph_grant``（``ag_``）和 ``display_name``。
+    不回路径，也不回图正文。
     参数：``request`` 是沙箱的 ``host_request``；``confirm`` 必须已确认；
     ``host_path`` 或 ``host_choice`` 是宿主页面已经拿到的选择，不来自沙箱。
     返回值：句柄和显示名。没有路径。
@@ -303,7 +303,7 @@ def _fulfill_host_request(
     from services.tools import host_choice as choices
 
     kind = request.get("kind")
-    if kind not in ("pick_output_directory", "pick_director_pack"):
+    if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
         return {"error": {"code": "request_invalid", "message": "未知的宿主请求。"}}
     path = choices.take(host_choice) if host_choice else None
     if path is None and isinstance(host_path, str) and host_path.strip():
@@ -333,11 +333,11 @@ def _fulfill_host_request(
         from services.tools.director_inject import validate_api_graph
 
         validate_api_graph(selected)
-        grant = store.grant_pack_file(path.strip())
+        grant = store.grant_api_graph(path.strip())
     except VideoError as exc:
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}
-    return {"pack_grant": grant, "display_name": name}
+    return {"graph_grant": grant, "display_name": name}
 
 
 def segment_display_label(handle) -> str | None:
@@ -391,6 +391,15 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     if op_name in ("enqueue", "enqueue_batch") and confirm is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
         return {"error": {"code": "confirm_required", "message": "加入队列需要确认。"}}
+    if op_name in ("enqueue", "enqueue_batch") and resource.get("submit_prompt") is not True:
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
+        if op_name == "enqueue":
+            try:
+                current = video_tasks.get(caller, body.get("id"))
+            except VideoError as exc:
+                return {"error": {"code": exc.code, "message": exc.message}}
+            return {"ok": False, "queued": False, "task": current}
+        return {"ok": False, "queued": False}
     try:
         if op_name == "create":
             result = {"task": video_tasks.create(caller, body)}
@@ -404,7 +413,7 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             result = video_tasks.delete(caller, body.get("id"))
         elif op_name == "enqueue":
             queued = video_tasks.enqueue(caller, body.get("id"), batch=False)
-            result = {"task": queued["tasks"][0]}
+            result = {"ok": True, "queued": True, "task": queued["tasks"][0]}
         else:
             tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
             if not isinstance(tasks, list):
@@ -412,7 +421,7 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             queued = video_tasks.enqueue(
                 caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True,
             )
-            result = {"tasks": queued["tasks"]}
+            result = {"ok": True, "queued": True, "tasks": queued["tasks"]}
     except VideoError as exc:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}

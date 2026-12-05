@@ -155,13 +155,15 @@ def prepare(owner: str, task: dict, *, seed: int) -> dict:
     if task.get("status") != "draft":
         raise VideoError("request_invalid", "任务已经在队列里。")
     output = task.get("output_grant")
-    pack_handle = task.get("pack_grant")
+    pack_handle = task.get("graph_grant")
     if not isinstance(output, str) or not output:
         raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
-    if not isinstance(pack_handle, str) or not pack_handle:
-        raise VideoError("pack_not_director", "还没有选择 API 图。")
+    if isinstance(task.get("pack_grant"), str) and str(task.get("pack_grant")).startswith("pk_"):
+        raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
+    if not isinstance(pack_handle, str) or not pack_handle.startswith("ag_"):
+        raise VideoError("pack_not_director", "还没有 Comfy API 图授权。")
     directory = grants().directory(output)
-    graph = grants().read_pack(pack_handle)
+    graph = grants().read_graph(pack_handle)
     validate_api_graph(graph)
     handles = task.get("image_handles")
     if not isinstance(handles, list) or not handles:
