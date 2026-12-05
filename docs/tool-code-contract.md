@@ -106,6 +106,46 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 `ui.panel.comfy_image` 仍只把 generation 交给本机 `generate_image`，不放宽。没有 `host_ops` 时，宿主不调用提交操作。
 
+### 跨工具协议（`protocol`）
+
+出视频工具和关键帧工具不互相读库文件。宿主提供本机协议：消息形状对齐 MCP 的 `tools/list` 和 `tools/call`，传输只在宿主进程内。已安装工具的沙箱不是网络 MCP 客户端，`network` 保持 false，也不能连接本机 Comfy。
+
+`tool.json` 可以多一个对象 `protocol`，只有两个键：
+
+| 键 | 说明 |
+| --- | --- |
+| `provide` | 这个工具对其他工具提供的操作。字符串列表，可省略 |
+| `call` | 这个工具被允许调用的操作。字符串列表，可省略 |
+
+操作名和库操作用同一条：`^[a-z][a-z0-9_]{0,40}$`。每一边最多 40 个，不能重复，两边也不能有同一个名字。其它键是 `invalid_manifest`。
+
+安装审阅逐项列出 `protocol.provide:<操作名>` 和 `protocol.call:<操作名>`。用户接受后，宿主把两份名单原样抄进 `.granted.json` 的 `protocol`。运行时白名单**只读这份授权记录**。新操作要改清单并重新安装、重新勾选。授权记录里没有 `protocol` 时，协议调用都不放行。
+
+提供方把这四项写在 `library.protocol_ops`（不暴露任意库读写、出图、改卡、`commit_version`）。调用方把同一批名字写在 `protocol.calls`。运行时两份名单都只读授权记录：
+
+| 操作 | 调用方沙箱看见的结果 |
+| --- | --- |
+| `list_referable_images` | 句柄、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。没有像素，没有 blob |
+| `get_referable_image` | 同上。宿主另用 `host_resolution`（`blob` 与 `sha256`）从该工具数据目录读取 PNG。交给沙箱前去掉 `host_resolution`、blob、像素和 data URL |
+| `list_video_copy_scenes` | 场景句柄、`rating`，以及六节是否有字。没有文案正文 |
+| `get_scene_video_copy` | 同上。宿主自己读六节正文，沙箱只留下分级和 `sections` 布尔值 |
+
+视频文案在场景对象的 `video_copy`（`rating` 加六个小节字符串）。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex，场景句柄是 `sc_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
+
+另有两项由宿主执行，调用方的 `call` 名单里要勾上：`run_director_pack`、`write_video_output`。每次会得到文案、像素或写盘的调用都要确认，并记 gateway 审计。审计不记路径、文案正文和像素。
+
+面板经 `api.protocol(message)` 发到 `POST /api/tools/<name>/protocol`，仍走 `postMessage`，不新增 `fetch`。名单来自 `panel-init` 的 `protocol_call`。
+
+### Director 参考包和输出目录
+
+跑视频用的是用户选定的 DaSiWa MiniMaxH3 Director **参考包**，不是 Comfy 工作流。身份是顶层标记 `dasiwa_minimax_h3_reference_pack`、`schema_version` 为 1、`model_mode` 为 `REF2VA`，并且没有 `nodes` / `links`。空的 `nodes` / `links` 也不补。不把参考包 POST 到 Comfy `/prompt`。
+
+768P、时长、参考图要写进包的哪个字段，还没有核对。`VERIFIED_INJECT_FIELDS` 保持为空。想替换未核对的字段返回 `inject_field_unknown`。不是这份参考包返回 `pack_not_director`。跑法未核对时返回 `director_unverified`。这些都是视频自己的错误码，不复用出图错误码。
+
+参考包文件和成片目录都由宿主选择并写入授权记录（句柄 `pk_` / `od_`）。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时文件名使用 `adult_` 前缀。
+
+出图和这条出视频共用宿主的一条 Comfy 队列（`services/tools/comfy_queue.py`）。沙箱不能提交。批量视频可以等指定的出图任务结束后再占队列。现有内置 `generate_video` 的单图参数不变。
+
 ### `local_resource`
 
 `run()` 可以返回 `local_resource: true`。`compose()` 看到这个布尔值就附在结果上，不看 `comfy_image`。其它未知键仍然丢掉。`generation` 只在 `comfy_image` 为真时校验并附上，见下一节。
@@ -213,6 +253,7 @@ def preview(fields, ctx):
 | `api.confirm(text)` | → true / false，宿主弹的确认框 |
 | `api.notify(text)` | 在对话框底部显示一行宿主提示 |
 | `api.library(op, body)` | 已安装面板的库操作，`POST /api/tools/<name>/library`。`op` 必须在宿主下发的授权名单里；仅宿主操作是 400 `host_only`。iframe 与其它方法一样走 `postMessage`，不新增 `fetch`。名单来自 `panel-init` 的 `library_ops` / `host_ops`，源码里不写死某个工具的操作名 |
+| `api.protocol(message)` | 本机协议，`POST /api/tools/<name>/protocol`。`message` 是 `tools/list` 或 `tools/call`。名字必须在 `protocol_call` 里。会读像素、文案或写盘的调用由宿主确认。iframe 只走 `postMessage` |
 | `api.close()` | 关面板 |
 | `api.handle.is(value)` | 是不是本地内容句柄 |
 | `api.draft`（只有内置 + `local_draft` + 从对话打开） | `handle`；`read()` → 草稿正文；`save(text)` 原句柄保存；`generate({text, count, aspect_ratio, backend})` 先保存再出图。正文只在本机网页和宿主之间，不经对话模型 |
@@ -231,12 +272,14 @@ def preview(fields, ctx):
 
 | 接口 | 作用 |
 | --- | --- |
-| `GET /api/tools` | 多了 `form_tools`：`[{name, title, builtin, form, preview, run_label, rating, version, label?, min_age?, confirm?, local_only?, unavailable?, panel?}]`；`panel` 是 `{title, mount, isolated, launcher, local_draft?, script?, style?, frame?, library_ops, host_ops}`（内置给 `script`/`style`，安装的给 `frame`）。`library_ops` / `host_ops` 是授权名单，不是磁盘上后来改过的清单 |
+| `GET /api/tools` | 多了 `form_tools`：`[{name, title, builtin, form, preview, run_label, rating, version, label?, min_age?, confirm?, local_only?, unavailable?, panel?}]`；`panel` 是 `{title, mount, isolated, launcher, local_draft?, script?, style?, frame?, library_ops, host_ops, protocol_call, protocol_confirm}`（内置给 `script`/`style`，安装的给 `frame`）。`library_ops` / `host_ops` / `protocol_call` 是授权名单，不是磁盘上后来改过的清单 |
 | `GET /api/tools/<name>/ui/<file>`、`/ui/frame` | 面板文件 / 沙箱文档，见上面「网页面板」 |
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
 | `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且（已安装时）沙箱能调用 `library` 的工具；没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，面板库操作都不能调用。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
+| `POST /api/tools/<name>/protocol` | 本机 JSON-RPC（`tools/list`、`tools/call`）。白名单只读该工具授权记录的 `protocol.call`。不因此声明 `network`。像素不进响应 |
+| `POST /api/host/grants/directory`、`POST /api/host/grants/pack` | 宿主记下用户选定的目录或参考包文件，响应只有句柄，没有路径 |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |
 
 旧接口 `/api/character`、`/api/character/preview`、`/api/sessions/<id>/character` 保留，等于 `character_image` 的这三个。

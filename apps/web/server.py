@@ -942,6 +942,9 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
         if path == "/api/agents" or path.startswith("/api/agents/"):
             _agent_route(handler, method, path)
             return
+        if path in ("/api/host/grants/directory", "/api/host/grants/pack") and method == "POST":
+            _host_grant_route(handler, path.rsplit("/", 1)[-1])
+            return
         if path.startswith("/api/tools/"):
             parts = path[len("/api/tools/"):].split("/")
             name = urllib.parse.unquote(parts[0]) if parts else ""
@@ -953,6 +956,9 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
                 return
             if len(parts) > 1 and parts[1] == "library" and parts[2:] == []:
                 _tool_library_route(handler, app, method, name)
+                return
+            if len(parts) > 1 and parts[1] == "protocol" and parts[2:] == []:
+                _tool_protocol_route(handler, method, name)
                 return
             if name not in tool_config.declarations():  # 工具名或后端名
                 _send_json(handler, 404, {"code": "not_found", "message": "没有这个工具。"})
@@ -1329,6 +1335,85 @@ def _without_data_urls(value):
     if isinstance(value, list):
         return [_without_data_urls(item) for item in value]
     return value
+
+
+def _host_grant_route(handler: BaseHTTPRequestHandler, kind: str) -> None:
+    """宿主收下用户选定的目录或参考包，只回句柄。
+
+    职责：路径留在授权记录里。响应、审计都不带路径。不扫盘。
+    参数：``handler`` 是 HTTP 请求；``kind`` 是 directory 或 pack。
+    返回值：无。
+    副作用：可能更新授权记录。
+    """
+    body = _read_json(handler)
+    chosen = body.get("path")
+    from services.tools.output_grant import grants
+    from services.tools.video_host import VideoError
+
+    try:
+        if kind == "directory":
+            handle = grants().grant_directory(chosen if isinstance(chosen, str) else "")
+        else:
+            handle = grants().grant_pack_file(chosen if isinstance(chosen, str) else "")
+    except VideoError as exc:
+        _send_json(handler, 400, exc.payload())
+        return
+    telemetry.record("web.request", trace_id="grant_" + uuid.uuid4().hex, method="POST",
+                     path=f"/api/host/grants/{kind}", op=kind)
+    _send_json(handler, 200, {"handle": handle})
+
+
+def _tool_protocol_route(handler: BaseHTTPRequestHandler, method: str, name: str) -> None:
+    """POST /api/tools/<name>/protocol。本机 JSON-RPC，不是网络 MCP。
+
+    职责：调用方是这个工具。确认标记只认宿主页面加上的 confirmed。结果里不带路径和像素。
+    参数：``handler`` 是 HTTP 请求；``method`` 是 HTTP 方法；``name`` 是调用方工具名。
+    返回值：无。
+    副作用：可能读提供方库、占队列或写已授权目录。
+    """
+    from services.tools import packs as tool_packs
+    from services.tools import protocol as host_protocol
+
+    pack = tool_packs.find(name)
+    if pack is None:
+        _send_json(handler, 404, {"code": "not_found", "message": "没有这个接口。"})
+        return
+    if method != "POST":
+        _send_json(handler, 405, {"code": "method_not_allowed", "message": "只能 POST。"})
+        return
+    length = _content_length(handler)
+    if length < 0 or length > _LIBRARY_BODY_MAX:
+        raise chat_run.RequestError(400, "payload_too_large", "协议请求太大。")
+    body = _read_json(handler, max_body=_LIBRARY_BODY_MAX)
+    confirmed = body.get("confirmed") is True
+    message = {key: value for key, value in body.items() if key != "confirmed"}
+    op = ""
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    if isinstance(params.get("name"), str):
+        op = params["name"]
+    elif message.get("method") == "tools/list":
+        op = "tools/list"
+    telemetry.record(
+        "web.request", trace_id="proto_" + uuid.uuid4().hex, method="POST",
+        path=f"/api/tools/{name}/protocol", op=op[:80],
+    )
+    problem = tool_packs.gate(pack)
+    if problem:
+        error = problem.get("error") if isinstance(problem.get("error"), dict) else {}
+        _send_json(handler, 403, {
+            "code": str(error.get("code") or "permission_denied"),
+            "message": str(error.get("message") or "工具不可用。"),
+        })
+        return
+    result = host_protocol.handle(name, message, confirm=True if confirmed else None)
+    if isinstance(result, dict) and isinstance(result.get("error"), dict):
+        data = result["error"].get("data") if isinstance(result["error"].get("data"), dict) else {}
+        _send_json(handler, 400, {
+            "code": str(data.get("code") or "invalid_parameter"),
+            "message": str(result["error"].get("message") or "协议调用失败。"),
+        })
+        return
+    _send_json(handler, 200, result)
 
 
 def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name: str) -> None:

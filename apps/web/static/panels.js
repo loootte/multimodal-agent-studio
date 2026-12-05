@@ -11,6 +11,9 @@
 //   api.confirm(text)     → true/false（宿主弹的确认框）
 //   api.notify(text)      在对话框底部显示一行宿主提示
 //   api.library(op, body) 已安装面板的库操作 → POST /api/tools/<name>/library。能调用哪些 op 由宿主给的授权名单决定。
+//   api.protocol(message) 本机协议（MCP 形状的 JSON-RPC）→ POST /api/tools/<name>/protocol。
+//                         能调用哪些名字由授权记录里的 protocol.call 决定。需要确认的调用由宿主弹窗。
+//                         不把路径和像素交给面板。iframe 只经 postMessage，不自己 fetch。
 //   api.close()           关掉面板
 //   api.handle.is(value)  value 是不是本地内容句柄（面板只会见到句柄，拿不到本地内容本身）
 //   api.draft             只给内置、声明了 ui.panel.local_draft、并且是从对话里（tool.panel 事件）打开的面板：
@@ -32,7 +35,7 @@
   const FIELD = /^[a-z][a-z0-9_]{0,47}$/;
   const SESSION = /^s_[0-9a-f]{32}$/;
   const DRAFT_MAX = 8000;
-  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library"]);
+  const FRAME_CALLS = new Set(["catalog", "preview", "run", "confirm", "notify", "close", "library", "protocol"]);
   const dialog = document.querySelector("#tool-panel");
   const body = document.querySelector("#tool-panel-body");
   const hostNote = document.querySelector("#tool-panel-note");
@@ -207,6 +210,38 @@
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         return call("POST", `${base}/library`, { op: name, body: payload });
       },
+      protocol(message) {
+        const msg = message && typeof message === "object" ? message : {};
+        const method = typeof msg.method === "string" ? msg.method : "";
+        const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+        const name = typeof params.name === "string" ? params.name : "";
+        const allowed = new Set(Array.isArray(tool.panel && tool.panel.protocol_call) ? tool.panel.protocol_call : []);
+        const needsConfirm = new Set(Array.isArray(tool.panel && tool.panel.protocol_confirm) ? tool.panel.protocol_confirm : []);
+        if (method !== "tools/list" && method !== "tools/call") {
+          const error = new Error("这个协议方法没有实现。");
+          error.code = "protocol_not_implemented";
+          throw error;
+        }
+        if (method === "tools/call" && !allowed.has(name)) {
+          const error = new Error("这项协议能力没有授权。");
+          error.code = "protocol_not_granted";
+          throw error;
+        }
+        const payload = { jsonrpc: "2.0", id: msg.id == null ? 1 : msg.id, method };
+        if (method === "tools/call") {
+          const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+          payload.params = { name, arguments: args };
+          if (needsConfirm.has(name)) {
+            if (!window.confirm("这次会在本机读取或写入。像素和目录不会交给面板。")) {
+              const error = new Error("这次协议调用需要确认。");
+              error.code = "confirm_required";
+              throw error;
+            }
+            payload.confirmed = true;
+          }
+        }
+        return call("POST", `${base}/protocol`, payload);
+      },
       confirm: (text) => window.confirm(String(text || "").slice(0, 1000)),
       notify: (text) => say(text),
       close: () => dialog.close(),
@@ -266,6 +301,8 @@
           tool: { ...api.tool },
           library_ops: Array.isArray(panel.library_ops) ? panel.library_ops : [],
           host_ops: Array.isArray(panel.host_ops) ? panel.host_ops : [],
+          protocol_call: Array.isArray(panel.protocol_call) ? panel.protocol_call : [],
+          protocol_confirm: Array.isArray(panel.protocol_confirm) ? panel.protocol_confirm : [],
         }, "*");
       } else if (data.mas === "panel-size") {
         const height = Math.max(120, Math.min(2000, Number(data.height) || 0));

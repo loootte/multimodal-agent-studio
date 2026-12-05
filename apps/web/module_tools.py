@@ -82,10 +82,15 @@ def panel_info(pack) -> dict | None:
         return None
     base = f"/api/tools/{pack.name}/"
     lists = _packs().authorized_library(pack)
+    protocol = _packs().authorized_protocol(pack)
+    from services.tools.protocol import CONFIRM_OPS
+
+    confirm_ops = [name for name in protocol["calls"] if name in CONFIRM_OPS]
     out = {"title": str(spec.get("title") or (pack.manifest.get("ui") or {}).get("title") or pack.name),
            "mount": spec.get("mount", "dialog"), "isolated": not pack.builtin,
            "launcher": spec.get("launcher", "sidebar"),
-           "library_ops": list(lists["panel_ops"]), "host_ops": list(lists["host_ops"])}
+           "library_ops": list(lists["panel_ops"]), "host_ops": list(lists["host_ops"]),
+           "protocol_call": list(protocol["calls"]), "protocol_confirm": confirm_ops}
     if pack.builtin and spec.get("local_draft") is True:
         out["local_draft"] = True  # 只给内置面板：可按句柄读写本机草稿（宿主接口另行核对来源）
     if pack.builtin:

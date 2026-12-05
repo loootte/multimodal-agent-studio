@@ -161,6 +161,7 @@ def self_check() -> None:
     _check_video_whitelist()
     artifacts.self_check()
     _check_artifact_handoff()
+    _check_host_video()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -299,7 +300,7 @@ def _check_library_grant() -> None:
         record.pop("library")
         with open(os.path.join(pack.folder, ".granted.json"), "w", encoding="utf-8") as handle:
             json.dump(record, handle)
-        if packs.authorized_library(pack) != {"panel_ops": [], "host_ops": []}:
+        if packs.authorized_library(pack) != {"panel_ops": [], "host_ops": [], "protocol_ops": []}:
             comfy_poc.fail("授权里没有库名单时不该回读 tool.json")
         builtin = packs.Pack(dict(manifest, name="lib_builtin"), folder, True)
         if packs.authorized_library(builtin)["host_ops"] != ["save_row"] or packs.install_source(builtin) is not None:
@@ -807,6 +808,436 @@ def _check_artifact_handoff() -> None:
             comfy_poc.fail("下一轮视频工件能被别的会话读到。")
     finally:
         temporary.cleanup()
+
+
+def _check_host_video() -> None:
+    """出视频宿主接缝：协议不回像素、网络仍关闭、参考包和注入失败关闭、队列顺序、输出目录要授权和确认。"""
+    import hashlib
+    import shutil
+    import tempfile
+    import threading
+    import time
+    import urllib.request
+
+    from services.tools import director, output_grant, protocol, sandbox
+    from services.tools.comfy_queue import SharedComfyQueue
+    from services.tools.packs import PackError
+    from services.tools.video_host import IMAGE_FAIL_REASONS, VIDEO_ERRORS, VideoError
+    import services.tools.packs as packs
+
+    if set(VIDEO_ERRORS) & IMAGE_FAIL_REASONS:
+        comfy_poc.fail(f"视频错误码和出图错误码重叠：{set(VIDEO_ERRORS) & IMAGE_FAIL_REASONS}")
+    if director.VERIFIED_INJECT_FIELDS:
+        comfy_poc.fail("注入白名单在字段核对前必须是空的")
+    marker = director.MARKER
+    good = {marker: True, "schema_version": 1, "model_mode": "REF2VA"}
+    if not director.is_director_pack(good):
+        comfy_poc.fail("身份齐全的参考包应被认出来")
+    padded = dict(good, nodes=[], links=[])
+    workflow = {"class_type": "KSampler", "nodes": {}, "links": []}
+    bare = {"schema_version": 1, "model_mode": "REF2VA"}
+    for pack in (padded, workflow, bare, {"nodes": [], "links": []}):
+        if director.is_director_pack(pack):
+            comfy_poc.fail(f"不是 Director 参考包却被接受：{pack}")
+        try:
+            director.reject_inject(pack, {})
+        except VideoError as exc:
+            if exc.code != "pack_not_director":
+                comfy_poc.fail(f"非参考包的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("非参考包没有被拒绝")
+    try:
+        director.reject_inject(good, {"duration": 4, "resolution": "768P", "items": ["picture"]})
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"未核对字段的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("未核对的注入字段没有被拒绝")
+    if "nodes" in good or "links" in good:
+        comfy_poc.fail("拒绝注入时补上了 nodes 或 links")
+    calls = {"urlopen": 0}
+    original_urlopen = urllib.request.urlopen
+
+    def _block_urlopen(*_args, **_kwargs):
+        calls["urlopen"] += 1
+        raise AssertionError("urlopen")
+
+    urllib.request.urlopen = _block_urlopen
+    private = SharedComfyQueue()
+    try:
+        director.run_pack(good, {"duration": 6}, queue=private)
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"跑包时未核对字段的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("未核对字段时跑包没有被拒绝")
+    try:
+        director.run_pack(good, {}, queue=private)
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"字段未核对时的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("字段未核对时仍然提交了")
+    urllib.request.urlopen = original_urlopen
+    if calls["urlopen"]:
+        comfy_poc.fail("Director 参考包被提交到了网络")
+    if "nodes" in good or "links" in good:
+        comfy_poc.fail("跑包失败后补上了 nodes 或 links")
+
+    order: list[str] = []
+    release = threading.Event()
+    queue = SharedComfyQueue()
+    image_id = queue.reserve("image")
+
+    def _go_image() -> None:
+        def _fn():
+            order.append("image")
+            release.wait(2)
+
+        queue.run_reserved(image_id, _fn)
+
+    image_thread = threading.Thread(target=_go_image)
+    image_thread.start()
+    deadline = time.monotonic() + 2
+    while "image" not in order and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if order != ["image"]:
+        comfy_poc.fail(f"出图没有先占住共用队列：{order}")
+    video_id = queue.reserve("video", wait_for=[image_id])
+    video_thread = threading.Thread(target=lambda: queue.run_reserved(video_id, lambda: order.append("video")))
+    video_thread.start()
+    time.sleep(0.1)
+    if order != ["image"]:
+        comfy_poc.fail(f"图还没好时视频已经开始：{order}")
+    release.set()
+    image_thread.join(2)
+    video_thread.join(2)
+    if image_thread.is_alive() or video_thread.is_alive() or order != ["image", "video"]:
+        comfy_poc.fail(f"共用队列没有按出图然后出视频的顺序：{order}")
+
+    # 视频先占位，但要等后占位的出图。图可以先跑。
+    waited: list[str] = []
+    held = threading.Event()
+    waiting_queue = SharedComfyQueue()
+    hold_id = waiting_queue.reserve("image")
+
+    def _go_hold() -> None:
+        def _fn():
+            waited.append("hold")
+            held.wait(2)
+
+        waiting_queue.run_reserved(hold_id, _fn)
+
+    hold_thread = threading.Thread(target=_go_hold)
+    hold_thread.start()
+    deadline = time.monotonic() + 2
+    while "hold" not in waited and time.monotonic() < deadline:
+        time.sleep(0.02)
+    earlier_video = waiting_queue.reserve("video", wait_for=["cq_00000003"])
+    later_image = waiting_queue.reserve("image")
+    if later_image != "cq_00000003" or earlier_video != "cq_00000002" or hold_id != "cq_00000001":
+        comfy_poc.fail(f"队列编号和等待目标对不上：{hold_id} {earlier_video} {later_image}")
+    video_wait_thread = threading.Thread(
+        target=lambda: waiting_queue.run_reserved(earlier_video, lambda: waited.append("video")))
+    image_wait_thread = threading.Thread(
+        target=lambda: waiting_queue.run_reserved(later_image, lambda: waited.append("image")))
+    video_wait_thread.start()
+    image_wait_thread.start()
+    time.sleep(0.1)
+    if waited != ["hold"]:
+        comfy_poc.fail(f"占住队列时后面的任务不该开始：{waited}")
+    held.set()
+    hold_thread.join(2)
+    image_wait_thread.join(2)
+    video_wait_thread.join(2)
+    if waited != ["hold", "image", "video"]:
+        comfy_poc.fail(f"批量视频没有等选定的出图结束：{waited}")
+
+    if "enqueue" in sandbox.FUNCTIONS:
+        comfy_poc.fail("沙箱可以提交共用队列")
+
+    root = tempfile.mkdtemp(prefix="mas-host-video-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        provider_src = os.path.join(root, "provider")
+        caller_src = os.path.join(root, "caller")
+        os.makedirs(provider_src)
+        os.makedirs(caller_src)
+        kfm_ops = list(protocol.PROVIDER_OPS)
+        host_ops = list(protocol.HOST_OPS)
+
+        def _manifest(folder, name, protocol_body, library=None):
+            manifest = {
+                "schema": packs.SCHEMA, "name": name, "version": "0.1.0", "description": "协议夹具。",
+                "mutating": False, "confirm": "never",
+                "entry": {"kind": "module", "module": "tool.py"},
+                "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+                "permissions": {
+                    "network": False, "read_local_content": False, "write_files": True,
+                    "send_local_to_model": False,
+                },
+                "content": {"rating": "general"},
+                "protocol": protocol_body,
+            }
+            if library is not None:
+                manifest["library"] = library
+            with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+                handle.write("def call(arguments, config):\n    return {'ok': True}\n")
+            return manifest
+
+        _manifest(
+            provider_src, "kf_host_150",
+            {"role": "provider", "transport": "in_process", "network": False},
+            {"protocol_ops": kfm_ops},
+        )
+        _manifest(caller_src, "video_host_150", {
+            "role": "consumer", "transport": "in_process", "network": False,
+            "provider": "keyframe_manager", "calls": kfm_ops + host_ops,
+        })
+        info = packs.inspect(caller_src)
+        if info["problems"] or "network" in info["permissions"]:
+            comfy_poc.fail(f"协议夹具不该要求联网：{info['problems']} {info.get('permissions')}")
+        if "protocol.call:get_referable_image" not in info["accept"]:
+            comfy_poc.fail(f"安装审阅没有列出协议调用：{info.get('accept')}")
+        try:
+            packs.install(caller_src, [item for item in info["accept"] if not str(item).startswith("protocol.")])
+        except PackError as exc:
+            if exc.code != "protocol_not_accepted":
+                comfy_poc.fail(f"没勾协议操作的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("没勾协议操作也装上了")
+        packs.install(provider_src, packs.inspect(provider_src)["accept"])
+        packs.install(caller_src, info["accept"])
+        provider = packs.find("kf_host_150")
+        caller = packs.find("video_host_150")
+        if "network" in provider.effective() or "network" in caller.effective():
+            comfy_poc.fail("协议安装后网络权限被打开了")
+        if sandbox.decide(caller.name, caller.effective(), "127.0.0.1", 8188)[0]:
+            comfy_poc.fail("没有网络权限时仍可连接本机 Comfy")
+        if sandbox.decide(caller.name, caller.effective(), "10.1.2.3", 443)[0]:
+            comfy_poc.fail("没有网络权限时仍可出网")
+        blocked = sandbox.run(caller, {}, {}, caller.effective(), function="enqueue")
+        if "不能调用" not in str((blocked.get("error") or {}).get("message") or ""):
+            comfy_poc.fail(f"沙箱提交队列没有被父进程拒绝：{blocked}")
+
+        png = b"\x89PNG\r\nPIXELDATA-150"
+        digest = hashlib.sha256(png).hexdigest()
+        version_id = "ver_" + "ab" * 16
+        scene_id = "sc_" + "cd" * 16
+        frame_id = "kf_" + "ef" * 16
+        artifact_id = "art_" + "11" * 16
+        prompt = "PROMPT-SECRET-NOT-VIDEO"
+        description = "DESC-NOT-COPY-150"
+        copy = "COPY-TOKEN-150"
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA,
+            "revision": 1,
+            "scene_ids": [scene_id],
+            "scenes": {
+                scene_id: {
+                    "id": scene_id, "title": "scene", "description": description,
+                    "keyframe_ids": [frame_id],
+                    "video_copy": {
+                        "rating": "adult",
+                        "subject_definitions": copy,
+                        "summary": "",
+                        "retention_analysis": "",
+                        "detailed_description": "",
+                        "overall_soundscape": "",
+                        "non_diegetic_music": "",
+                    },
+                },
+            },
+            "keyframes": {
+                frame_id: {
+                    "id": frame_id, "scene_id": scene_id, "version_ids": [version_id],
+                    "active_version_id": version_id,
+                },
+            },
+            "versions": {
+                version_id: {
+                    "id": version_id, "keyframe_id": frame_id, "status": "generated",
+                    "prompt": prompt,
+                    "image": {
+                        "blob": f"blobs/{digest}.png", "sha256": digest,
+                        "width": 768, "height": 768, "artifact_id": artifact_id,
+                    },
+                },
+            },
+        }
+        data_dir = sandbox.pack_data_dir("kf_host_150")
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        with open(os.path.join(data_dir, "blobs", digest + ".png"), "wb") as handle:
+            handle.write(png)
+        library_path = os.path.join(data_dir, "library.json")
+        with open(library_path, "w", encoding="utf-8") as handle:
+            json.dump(library, handle, ensure_ascii=False)
+        before = open(library_path, "rb").read()
+        protocol.clear_pixels()
+        output_grant.clear_audit()
+
+        def _call(op, arguments, confirm=True):
+            return protocol.handle("video_host_150", {
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": op, "arguments": arguments},
+            }, confirm=confirm)
+
+        saved_run = sandbox.run
+
+        def _no_sandbox(*_args, **_kwargs):
+            comfy_poc.fail("协议取图时跑了提供方沙箱")
+
+        sandbox.run = _no_sandbox
+        try:
+            denied = _call("get_referable_image", {"handle": version_id}, confirm=False)
+            if protocol.host_pixels("kf_host_150", version_id) is not None:
+                comfy_poc.fail("未确认时宿主不该读取像素")
+            listed = _call("list_referable_images", {})
+            fetched = _call("get_referable_image", {"handle": version_id}, confirm=True)
+            scenes = _call("list_video_copy_scenes", {})
+            copied = _call("get_scene_video_copy", {"handle": scene_id}, confirm=True)
+        finally:
+            sandbox.run = saved_run
+        denied_text = json.dumps(denied, ensure_ascii=False)
+        if denied.get("error", {}).get("data", {}).get("code") != "confirm_required" or copy in denied_text or "PIXELDATA-150" in denied_text:
+            comfy_poc.fail(f"未确认时不该交出文案或像素：{denied}")
+        listed_text = json.dumps(listed, ensure_ascii=False)
+        rows = json.loads(listed["result"]["content"][0]["text"])["images"]
+        if len(rows) != 1 or rows[0].get("handle") != version_id or rows[0].get("rating") != "general" \
+                or rows[0].get("ready") is not True or "host_resolution" in listed_text \
+                or prompt in listed_text or "PIXELDATA-150" in listed_text or "data:image" in listed_text \
+                or f"blobs/{digest}" in listed_text:
+            comfy_poc.fail(f"列表不该带像素、blob 或文案：{listed_text}")
+        fetched_text = json.dumps(fetched, ensure_ascii=False)
+        fetched_body = json.loads(fetched["result"]["content"][0]["text"])
+        if fetched_body.get("handle") != version_id or fetched_body.get("rating") != "general" \
+                or fetched_body.get("ready") is not True or fetched_body.get("width") != 768 \
+                or "host_resolution" in fetched_body or "blob" in fetched_body or "sha256" in fetched_body:
+            comfy_poc.fail(f"取图结果不该带 host_resolution 或像素：{fetched_body}")
+        if any(item.get("type") != "text" for item in fetched["result"]["content"]):
+            comfy_poc.fail("协议结果出现了非文本内容")
+        if "PIXELDATA-150" in fetched_text or "data:image" in fetched_text or prompt in fetched_text or f"blobs/{digest}" in fetched_text:
+            comfy_poc.fail("像素、提示词或 blob 路径回到了调用方")
+        if protocol.host_pixels("kf_host_150", version_id) != png:
+            comfy_poc.fail("宿主没有按句柄解析 PNG")
+        scene_rows = json.loads(scenes["result"]["content"][0]["text"])["scenes"]
+        scene_text = json.dumps(scenes, ensure_ascii=False)
+        if len(scene_rows) != 1 or scene_rows[0].get("handle") != scene_id or scene_rows[0].get("rating") != "adult" \
+                or scene_rows[0].get("sections", {}).get("subject_definitions") is not True or copy in scene_text:
+            comfy_poc.fail(f"场景列表不该带文案正文：{scenes}")
+        copy_body = json.loads(copied["result"]["content"][0]["text"])
+        copy_text = json.dumps(copy_body, ensure_ascii=False)
+        if copy_body.get("rating") != "adult" or copy_body.get("sections", {}).get("subject_definitions") is not True \
+                or copy_body.get("sections", {}).get("summary") is not False or copy in copy_text \
+                or description in copy_text or "host_resolution" in copy_body:
+            comfy_poc.fail(f"场景文案正文不该进入沙箱：{copy_body}")
+        if copy in json.dumps(output_grant.audit_log(), ensure_ascii=False) or "PIXELDATA-150" in json.dumps(output_grant.audit_log(), ensure_ascii=False):
+            comfy_poc.fail("审计里出现了文案或像素")
+        if open(library_path, "rb").read() != before:
+            comfy_poc.fail("宿主读协议时改写了关键帧库")
+        if prompt not in before.decode("utf-8"):
+            comfy_poc.fail("夹具库里的出图提示词丢了")
+
+        out_dir = os.path.join(root, "videos")
+        os.makedirs(out_dir)
+        store = output_grant.grants(os.path.join(root, "grants"))
+        try:
+            store.write_video("od_missing", confirm=True)
+        except VideoError as exc:
+            if exc.code != "output_dir_not_granted":
+                comfy_poc.fail(f"未授权目录的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("未授权目录被写入了")
+        directory_handle = store.grant_directory(out_dir)
+        if not __import__("re").fullmatch(r"od_[0-9a-f]{32}", directory_handle):
+            comfy_poc.fail(f"输出目录授权句柄形状不对：{directory_handle}")
+        store.stage(directory_handle, b"video-bytes")
+        try:
+            store.write_video(directory_handle, confirm=False, ratings=["general"])
+        except VideoError as exc:
+            if exc.code != "confirm_required":
+                comfy_poc.fail(f"未确认写入的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("未确认也写入了输出目录")
+        if os.listdir(out_dir):
+            comfy_poc.fail("未确认时目录里出现了文件")
+        visible = output_grant.sandbox_params({
+            "output_handle": directory_handle, "path": out_dir, "output_dir": out_dir, "pack_path": out_dir,
+        })
+        visible_text = json.dumps(visible, ensure_ascii=False)
+        if out_dir in visible_text or "path" in visible or "output_dir" in visible:
+            comfy_poc.fail(f"沙箱参数里出现了输出路径：{visible}")
+        leaked = _call("write_video_output", {"output_handle": directory_handle, "path": out_dir}, confirm=True)
+        if out_dir in json.dumps(leaked, ensure_ascii=False) or leaked.get("error", {}).get("data", {}).get("code") != "path_forbidden":
+            comfy_poc.fail(f"带路径的协议参数没有被拒绝：{leaked}")
+        written = store.write_video(directory_handle, confirm=True, ratings=["general", "adult"])
+        if written.get("rating") != "adult" or not str(written.get("name") or "").startswith("adult_"):
+            comfy_poc.fail(f"成人成片的文件名或分级不对：{written}")
+        if out_dir in json.dumps(written, ensure_ascii=False):
+            comfy_poc.fail("写入结果里出现了输出路径")
+        if not os.path.isfile(os.path.join(out_dir, written["name"])):
+            comfy_poc.fail("确认后没有把成片写进授权目录")
+
+        pack_path = os.path.join(root, "not-director.json")
+        with open(pack_path, "w", encoding="utf-8") as handle:
+            json.dump({"nodes": [], "links": []}, handle)
+        pack_handle = store.grant_pack_file(pack_path)
+        rejected = protocol.handle("video_host_150", {
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "run_director_pack", "arguments": {"pack_handle": pack_handle}},
+        }, confirm=True, grants_root=os.path.join(root, "grants"))
+        rejected_text = json.dumps(rejected, ensure_ascii=False)
+        if pack_path in rejected_text or out_dir in rejected_text or rejected.get("error", {}).get("data", {}).get("code") != "pack_not_director":
+            comfy_poc.fail(f"非参考包或路径处理不对：{rejected}")
+
+        record = caller.grant_record()
+        record.pop("protocol", None)
+        with open(os.path.join(caller.folder, ".granted.json"), "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+        if packs.authorized_protocol(caller)["calls"]:
+            comfy_poc.fail("授权里没有协议名单时不该回读 tool.json")
+        blocked_call = _call("list_referable_images", {})
+        if blocked_call.get("error", {}).get("data", {}).get("code") != "protocol_not_granted":
+            comfy_poc.fail(f"授权名单清空后仍可调用：{blocked_call}")
+    finally:
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+
+    web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+    if web_dir not in sys.path:
+        sys.path.insert(0, web_dir)
+    import image_run
+
+    image_run._ensure_poc()
+    import agent_tools
+
+    seen = {}
+    original_call = agent_tools.call_tool
+
+    def _fake_call(name, _arguments):
+        from services.tools.comfy_queue import current_kind
+
+        seen["kind"] = current_kind()
+        seen["name"] = name
+        return {"ok": True, "tool": name}
+
+    agent_tools.call_tool = _fake_call
+    try:
+        generated = image_run.generate("s_" + "12" * 16, {"prompt": "teapot", "aspect_ratio": "1:1", "backend": "local"}, lambda _event: None)
+    finally:
+        agent_tools.call_tool = original_call
+    if seen.get("kind") != "image" or seen.get("name") != "generate_image" or not generated.get("ok"):
+        comfy_poc.fail(f"出图没有进入共用队列：{seen} {generated}")
+    print("host video seam ok")
 
 
 def main() -> None:
