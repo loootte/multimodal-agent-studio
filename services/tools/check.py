@@ -1647,7 +1647,7 @@ def _check_library_protocol_fulfillment() -> None:
             comfy_poc.fail(f"输出授权不该带路径：{status} {raw[:240]}")
         pack_file = os.path.join(root, "pack.json")
         with open(pack_file, "w", encoding="utf-8") as handle:
-            handle.write("{}\n")
+            json.dump({"h3": {"class_type": "MiniMaxH3Director", "inputs": {}}}, handle)
         status, held, raw = post({
             "op": "host_request", "confirmed": True, "host_path": pack_file,
             "body": {"kind": "pick_director_pack"},
@@ -1657,6 +1657,16 @@ def _check_library_protocol_fulfillment() -> None:
                 or held.get("display_name") != "pack.json" or held.get("held") is not None or "pack" in held \
                 or pack_file in raw or "nodes" in raw:
             comfy_poc.fail(f"包确认不该带回正文或路径：{status} {raw[:240]}")
+        ref_file = os.path.join(root, "ref.json")
+        with open(ref_file, "w", encoding="utf-8") as handle:
+            json.dump({"dasiwa_minimax_h3_reference_pack": True, "schema_version": 1, "model_mode": "REF2VA"}, handle)
+        status, rejected_pack, raw = post({
+            "op": "host_request", "confirmed": True, "host_path": ref_file,
+            "body": {"kind": "pick_director_pack"},
+        })
+        if rejected_pack.get("code") != "pack_not_director" or "参考包" not in (rejected_pack.get("message") or "") \
+                or ref_file in raw or rejected_pack.get("pack_grant"):
+            comfy_poc.fail(f"参考包不该被授权：{status} {raw[:240]}")
         from services.tools import host_choice
 
         host_choice.reset_for_tests()
@@ -1692,7 +1702,7 @@ def _check_library_protocol_fulfillment() -> None:
             comfy_poc.fail(f"未确认的包选择不该授权：{status} {raw[:240]}")
         panels_js = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
         if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js \
-                or "确认删除这个草稿任务" not in panels_js:
+                or "确认删除这个草稿任务" not in panels_js or "加入本机队列" not in panels_js:
             comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择，或删除没有宿主确认")
         host_choice.reset_for_tests()
         pack_before = open(pack_file, "rb").read()
@@ -1898,16 +1908,139 @@ def _check_library_protocol_fulfillment() -> None:
             director.VERIFIED_INJECT_FIELDS = saved_fields
             urllib.request.urlopen = saved_open
             shared_queue.run = saved_run
-        if queued.get("code") != "inject_field_unknown" or batched.get("code") != "inject_field_unknown" \
-                or resource_queued.get("code") != "inject_field_unknown" \
-                or resource_batched.get("code") != "inject_field_unknown" or opened \
-                or "落点" not in (queued.get("message") or "") or "字段尚未验证" in (queued.get("message") or ""):
-            comfy_poc.fail(f"入队没有失败关闭：{queued} {batched} {resource_queued} {resource_batched} {opened}")
+        if queued.get("code") != "confirm_required" or batched.get("code") != "confirm_required" \
+                or resource_queued.get("code") != "confirm_required" \
+                or resource_batched.get("code") != "confirm_required" or opened:
+            comfy_poc.fail(f"未确认的入队不该开始：{queued} {batched} {resource_queued} {resource_batched} {opened}")
+        status, missing_output, raw = post({
+            "op": "resource_request",
+            "confirmed": True,
+            "body": {"kind": "video_task_pack", "op": "enqueue", "body": {"id": resource_id}},
+        })
+        if missing_output.get("code") != "output_dir_not_granted" or opened:
+            comfy_poc.fail(f"没有输出目录时不该入队：{missing_output}")
         if open(pack_file, "rb").read() != pack_before or "NEW-BODY-150" not in open(library_path, encoding="utf-8").read():
             comfy_poc.fail("失败关闭时改了参考包或丢掉了已写回的文案")
         if video_tasks.get("sv_panel", task_id).get("status") != "draft" \
                 or video_tasks.get("sv_panel", resource_id).get("status") != "draft":
             comfy_poc.fail("失败的入队改了任务状态")
+        ref_grant = output_grant.grants().grant_pack_file(ref_file)
+        status, tied, raw = post({
+            "op": "protocol_request",
+            "body": {"op": "update_video_task", "body": {
+                "id": task_id, "output_grant": grant, "pack_grant": ref_grant,
+            }},
+        })
+        status, refused_pack, raw = post({
+            "op": "protocol_request",
+            "confirmed": True,
+            "body": {"op": "enqueue_video_task", "body": {"id": task_id}},
+        })
+        if refused_pack.get("code") != "pack_not_director" or "参考包" not in (refused_pack.get("message") or "") \
+                or video_tasks.get("sv_panel", task_id).get("status") != "draft":
+            comfy_poc.fail(f"绑着参考包的草稿不该入队：{refused_pack}")
+        api_path = os.path.join(root, "api.json")
+        api_graph = {
+            "h3": {
+                "class_type": "MiniMaxH3Director",
+                "inputs": {
+                    "duration": 1, "frame_rate": 8, "prompt": "old", "width": 8, "height": 8,
+                    "filename_prefix": "keep-prefix",
+                    "builder_state": json.dumps({"duration": 1, "simple_prompt": "old", "keep_me": "stay"}),
+                    "timeline_data": json.dumps({
+                        "resolution": "auto", "resolved_prompt": "old",
+                        "builder_state": {"duration": 1, "simple_prompt": "old", "other": 1},
+                        "continuity": {"continuation_prompt": "old", "note": "keep"},
+                        "items": [
+                            {"id": "image-old-0", "value": "old.png", "duration": 2},
+                            {"id": "video-old-0", "value": "clip.bin", "duration": 6},
+                        ],
+                    }),
+                },
+            },
+            "seed": {"class_type": "DaSiWa_SeedControl", "inputs": {
+                "seed_value": 3, "seed_control_state": json.dumps({"mode": "random", "last_seed": 3}),
+            }},
+            "save": {"class_type": "DaSiWa_EnhancedVideoCombine", "inputs": {"filename_prefix": "keep-prefix"}},
+        }
+        with open(api_path, "w", encoding="utf-8") as handle:
+            json.dump(api_graph, handle)
+        api_grant = output_grant.grants().grant_pack_file(api_path)
+        status, bound, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "update", "body": {
+                "id": resource_id, "output_grant": grant, "pack_grant": api_grant,
+            }},
+        })
+        from services.tools import video_run
+
+        recorded = {}
+
+        class _FakeComfy:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                recorded["prompt"] = prompt
+                return "pid-test"
+
+            def wait(self, prompt_id, timeout):
+                return {"outputs": {"9": {"videos": [{"filename": "made.webm", "type": "output"}]}}}
+
+            def download(self, item, output_dir):
+                dest = os.path.join(output_dir, item["filename"])
+                with open(dest, "wb") as handle:
+                    handle.write(b"video-bytes")
+                return dest
+
+        video_run.set_base_override("http://127.0.0.1:9")
+        video_run.set_client_factory(lambda _base: _FakeComfy())
+        saved_loader = protocol.load_referable_png
+        protocol.load_referable_png = lambda _handle: (b"png", 600, 900)
+        try:
+            status, started, raw = post({
+                "op": "resource_request",
+                "confirmed": True,
+                "body": {"kind": "video_task_pack", "op": "enqueue", "body": {"id": resource_id}},
+            })
+            if status != 200 or started.get("task", {}).get("status") != "queued":
+                comfy_poc.fail(f"确认后没有立刻标成 queued：{status} {raw[:300]}")
+            video_run.wait_background()
+        finally:
+            protocol.load_referable_png = saved_loader
+            video_run.reset_for_tests()
+        finished_name = "咖啡店 01 5秒 15帧.webm"
+        finished_path = os.path.join(out_dir, finished_name)
+        if not os.path.isfile(finished_path) or open(finished_path, "rb").read() != b"video-bytes":
+            comfy_poc.fail(f"成品没有按展示名落到授权目录：{os.listdir(out_dir)}")
+        submitted = recorded.get("prompt") or {}
+        if submitted.get("save", {}).get("inputs", {}).get("filename_prefix") != "keep-prefix" \
+                or submitted.get("h3", {}).get("inputs", {}).get("filename_prefix") != "keep-prefix":
+            comfy_poc.fail("入队改了 filename_prefix")
+        if video_tasks.get("sv_panel", resource_id).get("status") != "done":
+            comfy_poc.fail("跑完后任务状态不对")
+        # 同名再写一次，应覆盖。
+        with open(finished_path, "wb") as handle:
+            handle.write(b"old")
+        from services.tools.video_run import _copy_product
+
+        class _Again:
+            def download(self, item, output_dir):
+                dest = os.path.join(output_dir, item["filename"])
+                with open(dest, "wb") as handle:
+                    handle.write(b"new")
+                return dest
+
+        _copy_product(_Again(), {"filename": "made.webm"}, out_dir, "<咖啡店 01> 5秒 15帧")
+        if open(finished_path, "rb").read() != b"new":
+            comfy_poc.fail("同名成品没有覆盖")
+        queued_tasks = json.load(open(os.path.join(sandbox.DATA_DIR, "video_tasks.json"), encoding="utf-8"))
+        for item in queued_tasks["tasks"]:
+            if item.get("id") == resource_id:
+                item["status"] = "draft"
+        with open(os.path.join(sandbox.DATA_DIR, "video_tasks.json"), "w", encoding="utf-8") as handle:
+            json.dump(queued_tasks, handle)
+        video_tasks.reset_for_tests()
         output_grant.clear_audit()
         status, unconfirmed_delete, raw = post({
             "op": "resource_request",
@@ -1995,6 +2128,9 @@ def _check_library_protocol_fulfillment() -> None:
         from services.tools import host_choice
 
         host_choice.reset_for_tests()
+        from services.tools import video_run
+
+        video_run.reset_for_tests()
         sandbox.DATA_DIR = saved_data
         if saved_packs is None:
             os.environ.pop("MAS_TOOLPACKS_DIR", None)
@@ -2024,8 +2160,9 @@ def _check_director_inject() -> None:
             "builder_state": dict(timeline_builder),
             "continuity": {"continuation_prompt": "old-line", "note": "keep"},
             "items": [
-                {"value": "old-a.png", "duration": 3},
-                {"value": "old-b.png", "duration": 9},
+                {"id": "image-old-0", "value": "old-a.png", "duration": 3},
+                {"id": "video-old-0", "value": "clip.bin", "duration": 9},
+                {"id": "image-old-1", "value": "old-b.png", "duration": 4},
             ],
         }
 
@@ -2057,7 +2194,7 @@ def _check_director_inject() -> None:
     snapshot = _json.dumps(original, ensure_ascii=False, sort_keys=True)
     edited = director_inject.apply_director_inject(
         original, duration=5, frame_rate=24, prompt="fixture-line",
-        image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+        image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (640, 480)], width=600, height=900, now_ms=1700000000000,
     )
     if _json.dumps(original, ensure_ascii=False, sort_keys=True) != snapshot:
         comfy_poc.fail("注入改动了调用方原来的图")
@@ -2066,10 +2203,15 @@ def _check_director_inject() -> None:
     parsed = _json.loads(node["builder_state"])
     if node["width"] != 768 or node["height"] != 1152 or timeline["resolution"] != "auto":
         comfy_poc.fail(f"竖图 768P 算错，或写进了 resolution：{node['width']} {node['height']} {timeline['resolution']}")
-    if timeline["items"][0]["duration"] != 3 or timeline["items"][1]["duration"] != 9:
-        comfy_poc.fail("时间轴条目的时长被改了")
-    if timeline["items"][0]["value"] != "ref-a.png" or timeline["items"][1]["value"] != "ref-b.png":
-        comfy_poc.fail(f"参考图文件名没有写上：{timeline['items']}")
+    if timeline["items"][1].get("id") != "video-old-0" or timeline["items"][1].get("duration") != 9:
+        comfy_poc.fail("非图片条目被改掉了")
+    if timeline["items"][0].get("duration") != 1 or timeline["items"][2].get("duration") != 1 \
+            or any(item.get("duration") == 5 for item in timeline["items"]):
+        comfy_poc.fail("图片条目长度或视频时长写错了")
+    if timeline["items"][0].get("value") != "ref-a.png" or timeline["items"][2].get("value") != "ref-b.png" \
+            or timeline["items"][0].get("source_width") != 600 or timeline["items"][2].get("source_height") != 480 \
+            or timeline["items"][0].get("id") != "image-1700000000000-0":
+        comfy_poc.fail(f"参考图条目没有按句柄重排：{timeline['items']}")
     if node["duration"] != 5 or parsed["duration"] != 5 or timeline["builder_state"]["duration"] != 5:
         comfy_poc.fail("时长没有同步到锁定的副本")
     if node["prompt"] != "fixture-line" or timeline["resolved_prompt"] != "fixture-line" \
@@ -2084,7 +2226,7 @@ def _check_director_inject() -> None:
         comfy_poc.fail("别的节点被改了")
     wide = director_inject.apply_director_inject(
         graph(), duration=5, frame_rate=24, prompt="fixture-line",
-        image_names=["ref-a.png", "ref-b.png"], width=1600, height=900,
+        image_names=["ref-a.png", "ref-b.png"], image_sizes=[(1600, 900), (1600, 900)], width=1600, height=900, now_ms=1700000000000,
     )
     if wide["h3"]["inputs"]["width"] != 1368 or wide["h3"]["inputs"]["height"] != 768:
         comfy_poc.fail(f"横图 768P 算错：{wide['h3']['inputs']['width']} {wide['h3']['inputs']['height']}")
@@ -2095,11 +2237,11 @@ def _check_director_inject() -> None:
     object_before = _json.dumps(as_object, ensure_ascii=False, sort_keys=True)
     from_object = director_inject.apply_director_inject(
         as_object, duration=5, frame_rate=24, prompt="fixture-line",
-        image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+        image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (640, 480)], width=600, height=900, now_ms=1700000000000,
     )
     object_timeline = read_timeline(from_object["h3"]["inputs"])
     if object_timeline["items"][0]["value"] != "ref-a.png" or object_timeline["resolution"] != "auto" \
-            or object_timeline["items"][0]["duration"] != 3:
+            or object_timeline["items"][1]["duration"] != 9:
         comfy_poc.fail("对象形式的 timeline_data 没有按同一套字段写回字符串")
     if _json.dumps(as_object, ensure_ascii=False, sort_keys=True) != object_before:
         comfy_poc.fail("对象形式的注入改动了调用方原来的图")
@@ -2109,7 +2251,7 @@ def _check_director_inject() -> None:
     try:
         director_inject.apply_director_inject(
             broken, duration=5, frame_rate=24, prompt="fixture-line",
-            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+            image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (640, 480)], width=600, height=900, now_ms=1700000000000,
         )
     except VideoError as exc:
         if exc.code != "inject_field_unknown":
@@ -2123,7 +2265,7 @@ def _check_director_inject() -> None:
     try:
         director_inject.apply_director_inject(
             missing, duration=5, frame_rate=24, prompt="fixture-line",
-            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+            image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (640, 480)], width=600, height=900, now_ms=1700000000000,
         )
     except VideoError as exc:
         if exc.code != "inject_field_unknown":
@@ -2138,7 +2280,7 @@ def _check_director_inject() -> None:
     try:
         director_inject.apply_director_inject(
             untouched, duration=5, frame_rate=24, prompt="fixture-line",
-            image_names=["ref-a.png", "ref-b.png"], width=600, height=0,
+            image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (600, 900)], width=600, height=0, now_ms=1700000000000,
         )
     except VideoError as exc:
         if exc.code != "inject_field_unknown":
@@ -2150,7 +2292,7 @@ def _check_director_inject() -> None:
     try:
         director_inject.apply_director_inject(
             graph(), duration=5, frame_rate=24, prompt="fixture-line",
-            image_names=["dir/ref-a.png", "ref-b.png"], width=600, height=900,
+            image_names=["dir/ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (600, 900)], width=600, height=900, now_ms=1700000000000,
         )
     except VideoError as exc:
         if exc.code != "path_forbidden":
@@ -2162,13 +2304,62 @@ def _check_director_inject() -> None:
     try:
         director_inject.apply_director_inject(
             doubled, duration=5, frame_rate=24, prompt="fixture-line",
-            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+            image_names=["ref-a.png", "ref-b.png"], image_sizes=[(600, 900), (640, 480)], width=600, height=900, now_ms=1700000000000,
         )
     except VideoError as exc:
         if exc.code != "inject_field_unknown":
             comfy_poc.fail(f"多个导演节点的错误码不对：{exc.code}")
     else:
         comfy_poc.fail("多个 MiniMaxH3Director 仍被写入")
+    director_inject.validate_api_graph(graph())
+    try:
+        director_inject.validate_api_graph({"dasiwa_minimax_h3_reference_pack": True, "schema_version": 1, "model_mode": "REF2VA"})
+    except VideoError as exc:
+        if exc.code != "pack_not_director" or "参考包" not in exc.message:
+            comfy_poc.fail(f"参考包没有被拒绝：{exc}")
+    else:
+        comfy_poc.fail("参考包身份被当成了 API 图")
+    try:
+        director_inject.validate_api_graph({})
+    except VideoError as exc:
+        if exc.code != "pack_not_director":
+            comfy_poc.fail(f"空图的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("空图通过了 API 图校验")
+    seeded_src = graph()
+    seeded_src["seed"] = {
+        "class_type": "DaSiWa_SeedControl",
+        "inputs": {
+            "seed_value": 4,
+            "seed_control_state": _json.dumps({"mode": "random", "last_seed": 4, "keep": 1}),
+        },
+    }
+    seeded_src["save"] = {"class_type": "DaSiWa_EnhancedVideoCombine", "inputs": {"filename_prefix": "keep-prefix"}}
+    seeded = director_inject.apply_enqueue_seed(seeded_src, 99)
+    seed_state = _json.loads(seeded["seed"]["inputs"]["seed_control_state"])
+    if seeded["seed"]["inputs"]["seed_value"] != 99 or seed_state.get("last_seed") != 99 or seed_state.get("mode") != "random":
+        comfy_poc.fail(f"种子没有写入：{seeded['seed']['inputs']}")
+    if seeded["save"]["inputs"]["filename_prefix"] != "keep-prefix":
+        comfy_poc.fail("写种子时改了 filename_prefix")
+    try:
+        director_inject.apply_enqueue_seed(seeded_src, 0)
+    except VideoError:
+        pass
+    else:
+        comfy_poc.fail("0 被当成了可用种子")
+    from services.tools.video_run import product_filename, product_stem
+
+    if product_stem("<咖啡店 01> 5秒 24帧") != "咖啡店 01 5秒 24帧":
+        comfy_poc.fail("展示名里的非法字符没有去掉")
+    if product_filename("<咖啡店 01>  5秒 24帧", "clip.webm") != "咖啡店 01 5秒 24帧.webm":
+        comfy_poc.fail("成品扩展名没有跟着实际文件")
+    try:
+        product_stem("<>")
+    except VideoError as exc:
+        if exc.code != "request_invalid":
+            comfy_poc.fail(f"空文件名的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("空文件名没有失败")
     print("director inject ok")
 
 

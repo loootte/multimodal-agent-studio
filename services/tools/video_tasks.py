@@ -2,10 +2,10 @@
 
 职责：任务是普通宿主资源，不进关键帧库，也不进调用方沙箱的库文件。
 工具经本机协议创建、读取、更新、列出、删除和入队。
-入队因参考图文件落点尚未验证而失败关闭，不把空的注入字段名单当成可以提交。
+入队核对通过后立刻标成 queued，上传和提交在后台进行。参考包不能入队。
 参数：无。本模块没有进程入口。
 返回值：无。
-副作用：在宿主数据目录写入任务记录。不提交 Comfy。
+副作用：在宿主数据目录写入任务记录，并可能启动后台跑图。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import threading
 import uuid
 
@@ -347,20 +348,72 @@ def delete(owner: str, task_id) -> dict:
     return {"id": task_id, "deleted": True}
 
 
+def mark_status(owner: str, task_id: str, status: str) -> None:
+    """后台改一条任务的状态。
+
+    职责：只接受 ``draft``、``queued``、``done``。不实现取消。
+    参数：``owner`` 是调用方；``task_id`` 是任务；``status`` 是新状态。
+    返回值：无。
+    副作用：写任务表。任务已经不在时什么都不做。
+    """
+    if status not in ("draft", "queued", "done"):
+        return
+    with _lock:
+        _load()
+        task = _tasks.get(task_id)
+        if not task or task.get("owner") != owner:
+            return
+        task["status"] = status
+        _save()
+
+
+def _mark_queued(owner: str, ids: list[str]) -> list[dict]:
+    """把已经核对过的草稿标成 queued。
+
+    职责：全部都能标才写。有一条不是草稿就整批不动。
+    参数：``owner`` 是调用方；``ids`` 是任务句柄。
+    返回值：公开视图列表。
+    副作用：写任务表。
+    """
+    with _lock:
+        _load()
+        chosen = []
+        for task_id in ids:
+            task = _tasks.get(task_id)
+            if not task or task.get("owner") != owner:
+                raise VideoError("handle_invalid", "没有这个任务。")
+            if task.get("status") != "draft":
+                raise VideoError("request_invalid", "任务已经在队列里。")
+            chosen.append(task)
+        for task in chosen:
+            task["status"] = "queued"
+        _save()
+        return [_public(task) for task in chosen]
+
+
 def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
     """把任务放上共用队列。
 
-    职责：参考图文件还不知道该写到哪里，所以直接失败。不因为注入字段名单为空或非空就提交。
+    职责：先核对 API 图、输出目录和参考图。通过后立刻标成 ``queued`` 并返回。
+    上传、提交和拷贝在后台进行，不堵住这次请求。参考包不能入队。
     参数：``owner`` 是调用方；``task_id`` 是任务或任务列表；``batch`` 表示批量。
-    返回值：无。当前抛 ``VideoError(inject_field_unknown)``。
-    副作用：不占队列，不打开网络，不改 Director 包，也不改 API 图。
+    返回值：``{"tasks": [...]}``，状态已是 ``queued``。
+    副作用：可能启动后台线程。核对失败时不改状态，也不提交 Comfy。
     """
+    from services.tools import video_run
+
     ids = task_id if isinstance(task_id, list) else [task_id]
     if batch and not isinstance(task_id, list):
         raise VideoError("request_invalid", "批量入队要给任务列表。")
-    for item in ids:
-        get(owner, item)
-    raise VideoError("inject_field_unknown", "参考图文件落点尚未验证，拒绝入队。")
+    if not ids:
+        raise VideoError("request_invalid", "批量入队要给任务列表。")
+    views = [get(owner, item) for item in ids]
+    seed = secrets.randbits(64) or 1
+    prepared = [video_run.prepare(owner, view, seed=seed) for view in views]
+    queued = _mark_queued(owner, [item["id"] for item in prepared])
+    for snapshot in prepared:
+        video_run.start(snapshot)
+    return {"tasks": queued}
 
 
 def reset_for_tests() -> None:

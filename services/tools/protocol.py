@@ -41,6 +41,8 @@ HOST_OPS = (
 CONFIRM_OPS = frozenset({
     "run_director_pack",
     "write_video_output",
+    "enqueue_video_task",
+    "enqueue_video_task_batch",
 })
 RESOURCE_KINDS = (
     "referable_image_preview",
@@ -123,6 +125,58 @@ def host_segment_text(provider: str, handle: str) -> str | None:
     """
     value = _copies.get((provider, handle))
     return value if isinstance(value, str) else None
+
+
+def load_referable_png(handle: str) -> tuple[bytes, int, int]:
+    """按句柄读取一张可引用图的字节和实际像素。
+
+    职责：从提供方的 blob 读 PNG，并用文件头里的宽高。不交给沙箱。
+    参数：``handle`` 是 ``ver_`` 句柄。
+    返回值：``(字节, 宽, 高)``。
+    副作用：读提供方数据目录。读不到时抛 ``VideoError``。
+    """
+    pack = _provider("get_referable_image")
+    root, library = _load_library(pack)
+    for _scene, _frame, version, row in _iter_images(library, None):
+        if row.get("handle") != handle or not isinstance(version, dict):
+            continue
+        image = version.get("image") if isinstance(version.get("image"), dict) else {}
+        raw = _read_blob(root, image.get("blob"), image.get("sha256"))
+        return raw, _png_size(raw)
+    raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+
+
+def _png_size(raw: bytes) -> tuple[int, int]:
+    """从 PNG 文件头取出宽高。
+
+    职责：只认 IHDR。尺寸无效就失败，不猜。
+    参数：``raw`` 是文件字节。
+    返回值：``(宽, 高)``。
+    副作用：不合格时抛 ``VideoError``。
+    """
+    if not isinstance(raw, bytes) or len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+        raise VideoError("blob_unreadable", "关键帧图读不出来。")
+    width = int.from_bytes(raw[16:20], "big")
+    height = int.from_bytes(raw[20:24], "big")
+    if width <= 0 or height <= 0:
+        raise VideoError("inject_field_unknown", "参考图尺寸无效，无法计算 768P。")
+    return width, height
+
+
+def load_segment_text(handle: str) -> str:
+    """按段句柄读取要注入的整段文案。
+
+    职责：正文只留在宿主这次调用里。找不到就失败。
+    参数：``handle`` 是段句柄。
+    返回值：整段文字。
+    副作用：读提供方库。不改库。
+    """
+    pack = _provider("get_scene_video_copy")
+    _root, library = _load_library(pack)
+    for row in _segments(library, with_text=True):
+        if row.get("handle") == handle and isinstance(row.get("text"), str) and row["text"].strip():
+            return row["text"]
+    raise VideoError("request_invalid", "没有可用的视频文案。")
 
 
 def whole_segment_prompt(text: str) -> str:
@@ -271,6 +325,14 @@ def _fulfill_host_request(
         if kind == "pick_output_directory":
             grant = store.grant_directory(path.strip())
             return {"output_grant": grant, "display_name": name}
+        try:
+            with open(path.strip(), encoding="utf-8") as handle_io:
+                selected = json.load(handle_io)
+        except (OSError, ValueError) as exc:
+            raise VideoError("pack_not_director", "API 图读不出来。") from exc
+        from services.tools.director_inject import validate_api_graph
+
+        validate_api_graph(selected)
         grant = store.grant_pack_file(path.strip())
     except VideoError as exc:
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
@@ -326,6 +388,9 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     if op_name == "delete" and confirm is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
         return {"error": {"code": "confirm_required", "message": "这次删除需要确认。"}}
+    if op_name in ("enqueue", "enqueue_batch") and confirm is not True:
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
+        return {"error": {"code": "confirm_required", "message": "加入队列需要确认。"}}
     try:
         if op_name == "create":
             result = {"task": video_tasks.create(caller, body)}
@@ -338,14 +403,16 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
         elif op_name == "delete":
             result = video_tasks.delete(caller, body.get("id"))
         elif op_name == "enqueue":
-            video_tasks.enqueue(caller, body.get("id"), batch=False)
-            result = {}
+            queued = video_tasks.enqueue(caller, body.get("id"), batch=False)
+            result = {"task": queued["tasks"][0]}
         else:
             tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
             if not isinstance(tasks, list):
                 raise VideoError("request_invalid", "批量入队要给任务列表。")
-            video_tasks.enqueue(caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True)
-            result = {}
+            queued = video_tasks.enqueue(
+                caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True,
+            )
+            result = {"tasks": queued["tasks"]}
     except VideoError as exc:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}

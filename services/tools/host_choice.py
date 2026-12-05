@@ -158,7 +158,7 @@ def _system_open(kind: str):
             chosen = filedialog.askdirectory(title="选择输出目录")
         else:
             chosen = filedialog.askopenfilename(
-                title="选择 Director 包",
+                title="选择 Comfy API 图",
                 filetypes=[("JSON", "*.json")],
             )
     finally:

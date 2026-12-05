@@ -242,6 +242,14 @@
           }
           posted.confirmed = true;
         }
+        if (name === "resource_request" && (payload.op === "enqueue" || payload.op === "enqueue_batch")) {
+          if (!window.confirm("确认把这个任务加入本机队列。像素只发给本机 Comfy。")) {
+            const error = new Error("加入队列需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.confirmed = true;
+        }
         return call("POST", `${base}/library`, posted);
       },
       protocol(message) {
