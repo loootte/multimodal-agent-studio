@@ -143,10 +143,30 @@ def _public(task: dict) -> dict:
         "fps": task["fps"],
         "duration_sec": task.get("duration_sec"),
         "output_grant": task.get("output_grant"),
+        "output_display_name": _grant_label(task.get("output_grant")),
         "graph_grant": task.get("graph_grant"),
+        "graph_display_name": _grant_label(task.get("graph_grant")),
         "status": task["status"],
+        "progress_percent": task.get("progress_percent") if task.get("status") == "running" else None,
+        "error_code": task.get("error_code") if task.get("status") == "failed" else None,
         "display_name": _display_name(task),
     }
+
+
+def _grant_label(handle) -> str | None:
+    """授权句柄对应的显示名。
+
+    职责：只取文件夹名或文件名。路径不离开这个函数。
+    参数：``handle`` 是 ``od_`` 或 ``ag_``。
+    返回值：显示名。没有时为 None。
+    副作用：可能读授权记录。
+    """
+    from services.tools.output_grant import grants
+
+    try:
+        return grants().label_for(handle)
+    except Exception:
+        return None
 
 
 def _required_images(value) -> list[str]:
@@ -229,13 +249,14 @@ def _grant(value, pattern, code: str):
 def create(owner: str, body: dict) -> dict:
     """新建一个任务包。
 
-    职责：字段只收句柄和意图。状态从 ``draft`` 开始。
+    职责：字段只收句柄和意图。状态从 ``draft`` 开始。没带输出目录或 API 图时，用上次记下的句柄补上。
     参数：``owner`` 是调用方工具名；``body`` 含图片句柄、段句柄和 fps。
     返回值：任务视图。
-    副作用：写入宿主任务表。
+    副作用：写入宿主任务表。可能读偏好文件。
     """
     if not isinstance(body, dict):
         raise VideoError("request_invalid", "任务必须是对象。")
+    body = _with_prefs(body)
     task = {
         "id": _ID + uuid.uuid4().hex,
         "owner": owner,
@@ -329,9 +350,10 @@ def list_tasks(owner: str) -> dict:
 
 
 def delete(owner: str, task_id) -> dict:
-    """删除一条草稿任务。
+    """删除一条任务记录。
 
-    职责：只删这个调用方自己的、状态为 ``draft`` 的记录。排队中的任务拒绝删除，也不当成取消。
+    职责：可以删草稿、排队中、已完成和失败的记录。正在生成的不能删。
+    排队中只是从队列里拿掉记录，不是取消已经提交的 Comfy 任务。不删除输出目录里的文件。
     参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
     返回值：``{"id", "deleted": True}``。
     副作用：从任务表去掉这一条。找不到时抛 ``VideoError(handle_invalid)``。
@@ -341,22 +363,25 @@ def delete(owner: str, task_id) -> dict:
         task = _tasks.get(task_id) if isinstance(task_id, str) else None
         if not isinstance(task_id, str) or not task or task.get("owner") != owner:
             raise VideoError("handle_invalid", "没有这个任务。")
-        if task.get("status") != "draft":
-            raise VideoError("request_invalid", "只有草稿可以删除。排队中的任务不能删除，取消还没有实现。")
+        if task.get("status") == "running":
+            raise VideoError("request_invalid", "正在生成的任务不能删除。取消还没有实现。")
+        if task.get("status") not in ("draft", "queued", "done", "failed"):
+            raise VideoError("request_invalid", "这条任务不能删除。")
         _tasks.pop(task_id, None)
         _save()
     return {"id": task_id, "deleted": True}
 
 
-def mark_status(owner: str, task_id: str, status: str) -> None:
+def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progress=None) -> None:
     """后台改一条任务的状态。
 
-    职责：只接受 ``draft``、``queued``、``done``。不实现取消。
-    参数：``owner`` 是调用方；``task_id`` 是任务；``status`` 是新状态。
+    职责：接受 ``queued``、``running``、``done``、``failed``。失败不再退回草稿。
+    参数：``owner`` 是调用方；``task_id`` 是任务；``status`` 是新状态；
+    ``error_code`` 只在失败时留下；``progress`` 是 0 到 100 的整数。
     返回值：无。
     副作用：写任务表。任务已经不在时什么都不做。
     """
-    if status not in ("draft", "queued", "done"):
+    if status not in ("queued", "running", "done", "failed"):
         return
     with _lock:
         _load()
@@ -364,66 +389,238 @@ def mark_status(owner: str, task_id: str, status: str) -> None:
         if not task or task.get("owner") != owner:
             return
         task["status"] = status
+        if status == "running":
+            if isinstance(progress, int) and not isinstance(progress, bool):
+                task["progress_percent"] = max(0, min(100, progress))
+            elif not isinstance(task.get("progress_percent"), int):
+                task["progress_percent"] = 0
+            task.pop("error_code", None)
+        elif status == "failed":
+            code = error_code if isinstance(error_code, str) and error_code else "request_invalid"
+            task["error_code"] = code[:80]
+            task.pop("progress_percent", None)
+        else:
+            task.pop("progress_percent", None)
+            task.pop("error_code", None)
         _save()
 
 
-def _mark_queued(owner: str, ids: list[str]) -> list[dict]:
-    """把已经核对过的草稿标成 queued。
+def _load_owned(owner: str, task_id) -> dict:
+    """取出调用方自己的任务副本。
 
-    职责：全部都能标才写。有一条不是草稿就整批不动。
-    参数：``owner`` 是调用方；``ids`` 是任务句柄。
-    返回值：公开视图列表。
-    副作用：写任务表。
+    职责：找不到就拒绝。不改状态。
+    参数：``owner`` 是调用方；``task_id`` 是句柄。
+    返回值：任务字段的副本。
+    副作用：可能读任务文件。找不到时抛 ``VideoError(handle_invalid)``。
     """
     with _lock:
         _load()
-        chosen = []
-        for task_id in ids:
-            task = _tasks.get(task_id)
-            if not task or task.get("owner") != owner:
-                raise VideoError("handle_invalid", "没有这个任务。")
-            if task.get("status") != "draft":
-                raise VideoError("request_invalid", "任务已经在队列里。")
-            chosen.append(task)
-        for task in chosen:
-            task["status"] = "queued"
-        _save()
-        return [_public(task) for task in chosen]
+        task = _tasks.get(task_id) if isinstance(task_id, str) else None
+        if not isinstance(task_id, str) or not task or task.get("owner") != owner:
+            raise VideoError("handle_invalid", "没有这个任务。")
+        return dict(task)
 
 
 def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
-    """把任务放上共用队列。
+    """只把任务标成排队。
 
-    职责：先核对 API 图、输出目录和参考图。通过后立刻标成 ``queued`` 并返回。
-    上传、提交和拷贝在后台进行，不堵住这次请求。参考包不能入队。
+    职责：``draft``、``done``、``failed`` 变成 ``queued``。不核对 Comfy，不上传，不提交。
+    已经在排队的保持原样。正在生成的拒绝。
     参数：``owner`` 是调用方；``task_id`` 是任务或任务列表；``batch`` 表示批量。
-    返回值：``{"tasks": [...]}``，状态已是 ``queued``。
-    副作用：可能启动后台线程。核对失败时不改状态，也不提交 Comfy。
+    返回值：``{"ok", "queued", "tasks"}``。
+    副作用：写任务表。不启动后台线程。
     """
-    from services.tools import video_run
-
     ids = task_id if isinstance(task_id, list) else [task_id]
     if batch and not isinstance(task_id, list):
         raise VideoError("request_invalid", "批量入队要给任务列表。")
     if not ids:
         raise VideoError("request_invalid", "批量入队要给任务列表。")
-    raws = []
-    for item in ids:
+    raws = [_load_owned(owner, item) for item in ids]
+    if any(item.get("status") == "running" for item in raws):
+        raise VideoError("request_invalid", "正在生成的任务不能加入队列。")
+    with _lock:
+        _load()
+        changed = []
+        for item in raws:
+            task = _tasks.get(item["id"])
+            if not task or task.get("owner") != owner:
+                raise VideoError("handle_invalid", "没有这个任务。")
+            if task.get("status") in ("draft", "done", "failed"):
+                task["status"] = "queued"
+                task.pop("progress_percent", None)
+                task.pop("error_code", None)
+            changed.append(task)
+        _save()
+        views = [_public(task) for task in changed]
+    return {"ok": True, "queued": True, "tasks": views}
+
+
+def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
+    """把已排队的任务提交到本机 Comfy。
+
+    职责：单条必须已经是 ``queued``。批量提交这个调用方当前所有排队任务，不看选择子集。
+    参数：``owner`` 是调用方；``task_id`` 是单条句柄；``batch`` 为真时忽略句柄。
+    返回值：``{"ok", "queued", "tasks"}``。刚提交时状态仍可能是 ``queued``，轮到才变 ``running``。
+    副作用：核对通过后启动后台线程。核对失败的任务标成 ``failed``。
+    """
+    from services.tools import video_run
+
+    if batch:
         with _lock:
             _load()
-            task = _tasks.get(item) if isinstance(item, str) else None
-            if not isinstance(item, str) or not task or task.get("owner") != owner:
-                raise VideoError("handle_invalid", "没有这个任务。")
-            raws.append(dict(task))
-    for raw in raws:
-        if raw.get("pack_grant") and not raw.get("graph_grant"):
-            raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
+            ids = [task["id"] for task in _tasks.values() if task.get("owner") == owner and task.get("status") == "queued"]
+        if not ids:
+            raise VideoError("request_invalid", "队列里没有任务。")
+    else:
+        if not isinstance(task_id, str):
+            raise VideoError("handle_invalid", "没有这个任务。")
+        ids = [task_id]
     seed = secrets.randbits(64) or 1
-    prepared = [video_run.prepare(owner, _public(raw), seed=seed) for raw in raws]
-    queued = _mark_queued(owner, [item["id"] for item in prepared])
-    for snapshot in prepared:
+    started = []
+    for item in ids:
+        raw = _load_owned(owner, item)
+        if raw.get("status") != "queued":
+            raise VideoError("request_invalid", "只有排队中的任务可以提交。")
+        if raw.get("pack_grant") and not raw.get("graph_grant"):
+            mark_status(owner, item, "failed", error_code="pack_not_director")
+            raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
+        try:
+            snapshot = video_run.prepare(owner, _public(raw), seed=seed)
+        except VideoError as exc:
+            mark_status(owner, item, "failed", error_code=exc.code)
+            raise
+        view = _public(raw)
         video_run.start(snapshot)
-    return {"ok": True, "queued": True, "tasks": queued}
+        started.append(view)
+    return {"ok": True, "queued": True, "tasks": started}
+
+
+def _prefs_path() -> str | None:
+    """偏好文件的位置。
+
+    职责：放在宿主数据目录，不放进工具包。
+    参数：无。
+    返回值：路径。没有数据目录时为 None。
+    副作用：无。
+    """
+    base = _data_dir()
+    if not base:
+        return None
+    return os.path.join(base, "scene_video_prefs.json")
+
+
+def _data_dir() -> str | None:
+    """宿主数据目录。
+
+    职责：和任务表用同一个目录。
+    参数：无。
+    返回值：真实路径。没有时为 None。
+    副作用：无。
+    """
+    from services.tools import sandbox
+
+    base = sandbox.DATA_DIR or os.environ.get("MAS_DATA_DIR")
+    if not base:
+        return None
+    return os.path.realpath(base)
+
+
+def read_prefs() -> dict:
+    """读取上次选过的输出目录和 API 图。
+
+    职责：只返回句柄和显示名。文件里若混进路径，不交给面板。
+    参数：无。
+    返回值：``output_grant``、``output_display_name``、``graph_grant``、``graph_display_name``。
+    副作用：可能读偏好文件和授权记录。
+    """
+    empty = {
+        "output_grant": None, "output_display_name": None,
+        "graph_grant": None, "graph_display_name": None,
+    }
+    path = _prefs_path()
+    if not path or not os.path.isfile(path):
+        return empty
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    result = dict(empty)
+    output = data.get("output_grant")
+    graph = data.get("graph_grant")
+    if isinstance(output, str) and _GRANT.fullmatch(output):
+        result["output_grant"] = output
+        result["output_display_name"] = _safe_label(data.get("output_display_name")) or _grant_label(output)
+    if isinstance(graph, str) and _GRAPH.fullmatch(graph):
+        result["graph_grant"] = graph
+        result["graph_display_name"] = _safe_label(data.get("graph_display_name")) or _grant_label(graph)
+    return result
+
+
+def remember_pref(kind: str, handle: str, label: str | None) -> None:
+    """记下一次成功的选择。
+
+    职责：只存句柄和显示名。路径留在授权记录里。
+    参数：``kind`` 是 ``output`` 或 ``graph``；``handle`` 是句柄；``label`` 是显示名。
+    返回值：无。
+    副作用：写 ``scene_video_prefs.json``。
+    """
+    path = _prefs_path()
+    if not path or not isinstance(handle, str):
+        return
+    current = read_prefs()
+    shown = _safe_label(label)
+    if kind == "output" and _GRANT.fullmatch(handle):
+        current["output_grant"] = handle
+        current["output_display_name"] = shown
+    elif kind == "graph" and _GRAPH.fullmatch(handle):
+        current["graph_grant"] = handle
+        current["graph_display_name"] = shown
+    else:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {"schema": "mas.scene_video_prefs/1", **current}
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle_io:
+        json.dump(payload, handle_io, ensure_ascii=False)
+        handle_io.flush()
+        os.fsync(handle_io.fileno())
+    os.replace(temporary, path)
+
+
+def _safe_label(value) -> str | None:
+    """留下可以给面板看的显示名。
+
+    职责：拒绝路径、分隔符和 ``..``。
+    参数：``value`` 是候选显示名。
+    返回值：短名字。不合格时为 None。
+    副作用：无。
+    """
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        return None
+    return name[:80]
+
+
+def _with_prefs(body: dict) -> dict:
+    """新建任务时补上上次的授权。
+
+    职责：调用方已经给了句柄就不覆盖。
+    参数：``body`` 是创建正文。
+    返回值：可能多了授权句柄的新 dict。
+    副作用：可能读偏好文件。
+    """
+    prefs = read_prefs()
+    filled = dict(body)
+    if not filled.get("output_grant") and prefs.get("output_grant"):
+        filled["output_grant"] = prefs["output_grant"]
+    if not filled.get("graph_grant") and prefs.get("graph_grant"):
+        filled["graph_grant"] = prefs["graph_grant"]
+    return filled
 
 
 def reset_for_tests() -> None:

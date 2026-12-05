@@ -145,15 +145,15 @@ def prepare(owner: str, task: dict, *, seed: int) -> dict:
     """在标成 queued 之前核对这一次能不能跑。
 
     职责：输出目录、API 图、文案、参考图、种子节点和成品文件名都要先过。
-    参考包身份失败关闭。这里不上传，也不提交。
+    任务必须已经是排队中。参考包身份失败关闭。这里不上传，也不提交。
     参数：``owner`` 是调用方；``task`` 是公开任务视图；``seed`` 是这次的非 0 种子。
     返回值：后台线程使用的快照。不含路径给面板。
     副作用：读授权文件、关键帧图和 API 图。失败时抛 ``VideoError``。
     """
     from services.tools import protocol
 
-    if task.get("status") != "draft":
-        raise VideoError("request_invalid", "任务已经在队列里。")
+    if task.get("status") != "queued":
+        raise VideoError("request_invalid", "只有排队中的任务可以提交。")
     output = task.get("output_grant")
     pack_handle = task.get("graph_grant")
     if not isinstance(output, str) or not output:
@@ -223,15 +223,15 @@ def _guarded(snapshot: dict) -> None:
 
         shared_queue.run("video", lambda: _execute(snapshot))
     except VideoError as exc:
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "draft")
-        audit("video.run", op="enqueue_video_task", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=exc.code)
         return
     except Exception:
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "draft")
-        audit("video.run", op="enqueue_video_task", caller=snapshot["owner"], ok=False, error_code="request_invalid")
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="request_invalid")
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="request_invalid")
         return
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
-    audit("video.run", op="enqueue_video_task", caller=snapshot["owner"], ok=True)
+    audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=True)
 
 
 def _execute(snapshot: dict) -> None:
@@ -263,7 +263,21 @@ def _execute(snapshot: dict) -> None:
     )
     graph = apply_enqueue_seed(graph, snapshot["seed"])
     prompt_id = client.submit(graph)
-    entry = client.wait(prompt_id, 600)
+    from services.tools import video_tasks
+
+    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
+
+    def _on_event(event):
+        if not isinstance(event, dict) or event.get("type") != "progress":
+            return
+        percent = event.get("percent")
+        if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+            return
+        video_tasks.mark_status(
+            snapshot["owner"], snapshot["id"], "running", progress=int(percent),
+        )
+
+    entry = client.wait(prompt_id, 600, on_event=_on_event)
     product = _choose_product(entry)
     _copy_product(client, product, snapshot["output_dir"], snapshot["display_name"])
 

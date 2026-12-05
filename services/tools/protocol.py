@@ -36,13 +36,16 @@ HOST_OPS = (
     "list_video_tasks",
     "enqueue_video_task",
     "enqueue_video_task_batch",
+    "execute_video_task",
+    "execute_video_task_batch",
+    "get_video_task_prefs",
 )
-# 已授权的预览、文案和任务包不再逐次确认。输出目录和真正跑包仍要确认。
+# 已授权的预览、文案和任务包不再逐次确认。真正提交到本机 Comfy、选目录和跑参考包仍要确认。
 CONFIRM_OPS = frozenset({
     "run_director_pack",
     "write_video_output",
-    "enqueue_video_task",
-    "enqueue_video_task_batch",
+    "execute_video_task",
+    "execute_video_task_batch",
 })
 RESOURCE_KINDS = (
     "referable_image_preview",
@@ -57,6 +60,9 @@ TASK_OPS = frozenset({
     "list_video_tasks",
     "enqueue_video_task",
     "enqueue_video_task_batch",
+    "execute_video_task",
+    "execute_video_task_batch",
+    "get_video_task_prefs",
 })
 IMPLEMENTED = frozenset(PROVIDER_OPS + HOST_OPS)
 VIDEO_COPY_SECTIONS = (
@@ -88,8 +94,11 @@ _OP_TEXT = {
     "get_video_task": "读取一个出视频任务。",
     "update_video_task": "更新一个出视频任务的意图。",
     "list_video_tasks": "列出这个工具的出视频任务。",
-    "enqueue_video_task": "把一个任务放上共用队列。字段未验证时失败关闭。",
-    "enqueue_video_task_batch": "把一批任务放上共用队列。字段未验证时失败关闭。",
+    "enqueue_video_task": "把一个任务标成排队。不提交 Comfy。",
+    "enqueue_video_task_batch": "把一批任务标成排队。不提交 Comfy。",
+    "execute_video_task": "把一个已排队的任务提交到本机 Comfy。",
+    "execute_video_task_batch": "把当前所有已排队的任务提交到本机 Comfy。",
+    "get_video_task_prefs": "读取上次选过的输出目录和 API 图。只有句柄和显示名。",
 }
 
 # 宿主已经读到的像素和文案。不进入交给沙箱的结果。
@@ -325,6 +334,9 @@ def _fulfill_host_request(
         store = output_grant.grants(grants_root)
         if kind == "pick_output_directory":
             grant = store.grant_directory(path.strip())
+            from services.tools import video_tasks
+
+            video_tasks.remember_pref("output", grant, name)
             return {"output_grant": grant, "display_name": name}
         try:
             with open(path.strip(), encoding="utf-8") as handle_io:
@@ -335,6 +347,9 @@ def _fulfill_host_request(
 
         validate_api_graph(selected)
         grant = store.grant_api_graph(path.strip())
+        from services.tools import video_tasks
+
+        video_tasks.remember_pref("graph", grant, name)
     except VideoError as exc:
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}
@@ -381,6 +396,7 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     body = resource.get("body") if isinstance(resource.get("body"), dict) else {}
     if kind != "video_task_pack" or op_name not in (
         "create", "read", "update", "list", "delete", "enqueue", "enqueue_batch",
+        "execute", "execute_batch", "prefs",
     ):
         return {"error": {"code": "request_invalid", "message": "未知的资源请求。"}}
     if not _has_resource(caller, "video_task_pack"):
@@ -389,19 +405,14 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     if op_name == "delete" and confirm is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
         return {"error": {"code": "confirm_required", "message": "这次删除需要确认。"}}
-    if op_name in ("enqueue", "enqueue_batch") and confirm is not True:
+    if op_name in ("execute", "execute_batch") and confirm is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
-        return {"error": {"code": "confirm_required", "message": "加入队列需要确认。"}}
-    if op_name in ("enqueue", "enqueue_batch") and resource.get("submit_prompt") is not True:
+        return {"error": {"code": "confirm_required", "message": "提交到本机 Comfy 需要确认。"}}
+    if op_name in ("execute", "execute_batch") and resource.get("submit_prompt") is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
-        if op_name == "enqueue":
-            try:
-                current = video_tasks.get(caller, body.get("id"))
-            except VideoError as exc:
-                return {"error": {"code": exc.code, "message": exc.message}}
-            return {"ok": False, "queued": False, "task": current}
         return {"ok": False, "queued": False}
     try:
+        _apply_task_fields(caller, body)
         if op_name == "create":
             result = {"task": video_tasks.create(caller, body)}
         elif op_name == "read":
@@ -412,10 +423,12 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             result = video_tasks.list_tasks(caller)
         elif op_name == "delete":
             result = video_tasks.delete(caller, body.get("id"))
+        elif op_name == "prefs":
+            result = video_tasks.read_prefs()
         elif op_name == "enqueue":
             queued = video_tasks.enqueue(caller, body.get("id"), batch=False)
             result = {"ok": True, "queued": True, "task": queued["tasks"][0]}
-        else:
+        elif op_name == "enqueue_batch":
             tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
             if not isinstance(tasks, list):
                 raise VideoError("request_invalid", "批量入队要给任务列表。")
@@ -423,6 +436,12 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
                 caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True,
             )
             result = {"ok": True, "queued": True, "tasks": queued["tasks"]}
+        elif op_name == "execute":
+            started = video_tasks.execute(caller, body.get("id"), batch=False)
+            result = {"ok": True, "queued": True, "task": started["tasks"][0] if started["tasks"] else None}
+        else:
+            started = video_tasks.execute(caller, None, batch=True)
+            result = {"ok": True, "queued": True, "tasks": started["tasks"]}
     except VideoError as exc:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}
@@ -727,6 +746,33 @@ def _dispatch(caller: str, name: str, arguments: dict, grants_root: str | None):
     raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
 
 
+def _apply_task_fields(caller: str, body) -> None:
+    """信封里的授权和句柄先写回任务。
+
+    职责：执行和入队以宿主任务表为准。信封里带了字段就先更新，不另用一份过期正文。
+    参数：``caller`` 是调用方；``body`` 是任务或带 ``tasks`` 的对象。
+    返回值：无。
+    副作用：可能写任务表。
+    """
+    from services.tools import video_tasks
+
+    if not isinstance(body, dict):
+        return
+    rows = body.get("tasks") if isinstance(body.get("tasks"), list) else [body]
+    for item in rows:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        fields = {
+            key: item[key] for key in (
+                "output_grant", "graph_grant", "image_handles", "segment_handle", "fps", "duration_sec",
+            ) if key in item
+        }
+        if not fields:
+            continue
+        fields["id"] = item["id"]
+        video_tasks.update(caller, fields)
+
+
 def _video_task(caller: str, name: str, arguments: dict) -> dict:
     """执行一项任务包操作。
 
@@ -746,8 +792,21 @@ def _video_task(caller: str, name: str, arguments: dict) -> dict:
     if name == "list_video_tasks":
         return video_tasks.list_tasks(caller)
     if name == "enqueue_video_task":
+        _apply_task_fields(caller, arguments)
         return video_tasks.enqueue(caller, arguments.get("id"), batch=False)
-    return video_tasks.enqueue(caller, arguments.get("ids"), batch=True)
+    if name == "enqueue_video_task_batch":
+        for item in arguments.get("ids") or []:
+            if isinstance(item, dict):
+                _apply_task_fields(caller, item)
+        return video_tasks.enqueue(caller, arguments.get("ids"), batch=True)
+    if name == "execute_video_task":
+        _apply_task_fields(caller, arguments)
+        return video_tasks.execute(caller, arguments.get("id"), batch=False)
+    if name == "execute_video_task_batch":
+        return video_tasks.execute(caller, None, batch=True)
+    if name == "get_video_task_prefs":
+        return video_tasks.read_prefs()
+    raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
 
 
 def _write_scene_segments(pack, arguments: dict) -> dict:
