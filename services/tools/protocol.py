@@ -47,26 +47,29 @@ LIBRARY_SCHEMA = "keyframe_manager.library/1"
 IMAGE_RATING = "general"
 _VERSION_ID = re.compile(r"^ver_[0-9a-f]{32}$")
 _SCENE_ID = re.compile(r"^sc_[0-9a-f]{32}$")
+_SEGMENT_ID = re.compile(r"^(?:sg|sc)_[0-9a-f]{32}$")
 _BLOB = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _GRANT = re.compile(r"^od_[0-9a-f]{32}$")
+_PICTURE_UNSAFE = re.compile(r"[\x00-\x1f/\\:]")
 
 _OP_TEXT = {
-    "list_referable_images": "列出可引用的关键帧图。只有句柄、分级和尺寸。",
+    "list_referable_images": "列出可引用的关键帧图。含 Picture 名称，没有像素。",
     "get_referable_image": "按句柄让宿主读取关键帧图。调用方看不到像素。",
-    "list_video_copy_scenes": "列出有视频文案的场景。没有文案正文。",
-    "get_scene_video_copy": "按句柄读取场景视频文案的分级和各节是否有字。",
+    "list_video_copy_scenes": "按段列出有正文的视频文案。没有正文。",
+    "get_scene_video_copy": "按段句柄读取视频文案。沙箱只看句柄、分级和是否有字。",
     "run_director_pack": "在宿主队列里核对 Director 参考包。字段未验证时不写入。",
     "write_video_output": "把成片写入已授权的输出目录。",
 }
 
 # 宿主已经读到的像素和文案。不进入交给沙箱的结果。
 _pixels: dict[tuple[str, str], bytes] = {}
-_copies: dict[tuple[str, str], dict] = {}
+_copies: dict[tuple[str, str], str] = {}
 
 _STRIP_KEYS = frozenset({
     "host_resolution", "blob", "sha256", "data_url", "pixels", "png", "png_base64",
     "base64", "image_bytes", "blob_bytes", "path", "output_dir", "directory",
-    "prompt", "video_copy", "simple_prompt", "copy", *VIDEO_COPY_SECTIONS,
+    "prompt", "video_copy", "simple_prompt", "copy", "text", "body", "sections",
+    *VIDEO_COPY_SECTIONS,
 })
 
 
@@ -79,6 +82,31 @@ def host_pixels(provider: str, handle: str) -> bytes | None:
     副作用：无。
     """
     return _pixels.get((provider, handle))
+
+
+def host_segment_text(provider: str, handle: str) -> str | None:
+    """宿主已经读到的一整段视频文案。
+
+    职责：留给以后整段注入。不交给沙箱，也不在这里按六节拆开。
+    参数：``provider`` 是提供方工具名；``handle`` 是段句柄。
+    返回值：整段文字。还没读时为 None。
+    副作用：无。
+    """
+    value = _copies.get((provider, handle))
+    return value if isinstance(value, str) else None
+
+
+def whole_segment_prompt(text: str) -> str:
+    """以后注入提示词时使用的正文。
+
+    职责：整段原样返回。不按六个小节头拆开再拼。包内字段仍未验证，这里不写进参考包。
+    参数：``text`` 是一段视频文案。
+    返回值：同一段文字。
+    副作用：不是字符串时抛 ``VideoError(request_invalid)``。
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise VideoError("request_invalid", "文案必须是一整段文字。")
+    return text
 
 
 def clear_pixels() -> None:
@@ -96,20 +124,25 @@ def clear_pixels() -> None:
 def sandbox_result(op: str, result: dict) -> dict:
     """收成调用方沙箱可以看见的协议结果。
 
-    职责：去掉 ``host_resolution``、文案正文、像素、data URL 和 blob 键。
+    职责：去掉 ``host_resolution``、段正文、旧的六节字段、``simple_prompt``、像素、data URL 和 blob 键。
+    文案视图只留句柄、分级和 ``has_text``。
     参数：``op`` 是四个提供方操作之一；``result`` 是宿主读到的对象。
     返回值：新的 dict。
     副作用：不修改 ``result``。
     """
+    if not isinstance(result, dict):
+        result = {}
     if op == "list_referable_images":
-        rows = result.get("images") if isinstance(result, dict) else None
-        return {"images": [_sandbox_image(row) for row in rows or [] if isinstance(row, dict)]}
+        rows = result.get("images") if isinstance(result.get("images"), list) else []
+        return {"images": [_sandbox_image(row) for row in rows if isinstance(row, dict)]}
     if op == "get_referable_image":
-        return _sandbox_image(result if isinstance(result, dict) else {})
+        return _sandbox_image(result)
     if op == "list_video_copy_scenes":
-        rows = result.get("scenes") if isinstance(result, dict) else None
-        return {"scenes": [_sandbox_scene(row) for row in rows or [] if isinstance(row, dict)]}
-    return _sandbox_scene(result if isinstance(result, dict) else {})
+        rows = result.get("segments") if isinstance(result.get("segments"), list) else None
+        if rows is None:
+            rows = result.get("scenes") if isinstance(result.get("scenes"), list) else []
+        return {"segments": [_sandbox_segment(row) for row in rows if isinstance(row, dict)]}
+    return _sandbox_segment(result)
 
 
 def handle(caller: str, message: dict, *, confirm=None, grants_root: str | None = None) -> dict:
@@ -362,15 +395,33 @@ def _load_library(pack) -> tuple[str, dict]:
     return root, data
 
 
-def _image_row(scene_id: str, keyframe: dict, version: dict) -> dict | None:
-    """已生成的版本收成可引用图。
+def _picture_name(keyframe: dict, index: int) -> str:
+    """取出关键帧上的 Picture 名称。
 
-    职责：分级按现有图报告为 general。不带 blob，不带提示词。
-    参数：``scene_id``、``keyframe``、``version`` 来自库。
+    职责：只用 1–40 字、不含路径和换行的名称。没有合格名称时用场内顺序的 ``Picture N``。
+    参数：``keyframe`` 是关键帧；``index`` 是场内从 1 开始的位置。
+    返回值：可以给沙箱看的标识。
+    副作用：无。
+    """
+    raw = keyframe.get("picture_name") if isinstance(keyframe, dict) else None
+    if isinstance(raw, str):
+        name = raw.strip()
+        if 1 <= len(name) <= 40 and _PICTURE_UNSAFE.search(name) is None and ".." not in name:
+            return name
+    return f"Picture {index}"
+
+
+def _image_row(scene_id: str, keyframe: dict, version: dict, picture_name: str) -> dict | None:
+    """把关键帧的激活版本收成可引用图。
+
+    职责：只接受当前激活且已生成的版本。分级按现有图报告为 general。带 ``picture_name``，不带 blob，不带提示词。
+    参数：``scene_id``、``keyframe``、``version`` 来自库；``picture_name`` 是已检查的名称。
     返回值：可引用时为新 dict。否则 None。
     副作用：无。
     """
     if not isinstance(version, dict) or version.get("status") != "generated":
+        return None
+    if keyframe.get("active_version_id") != version.get("id"):
         return None
     image = version.get("image")
     if not isinstance(image, dict):
@@ -383,6 +434,7 @@ def _image_row(scene_id: str, keyframe: dict, version: dict) -> dict | None:
         return None
     return {
         "handle": handle_id,
+        "picture_name": picture_name,
         "rating": IMAGE_RATING,
         "ready": True,
         "width": image.get("width"),
@@ -390,7 +442,7 @@ def _image_row(scene_id: str, keyframe: dict, version: dict) -> dict | None:
         "scene_id": scene_id,
         "keyframe_id": keyframe.get("id"),
         "artifact_id": image.get("artifact_id"),
-        "active": keyframe.get("active_version_id") == handle_id,
+        "active": True,
     }
 
 
@@ -414,15 +466,17 @@ def _iter_images(library: dict, scene_filter: str | None):
         scene = scenes.get(scene_id)
         if not isinstance(scene, dict):
             continue
-        for frame_id in scene.get("keyframe_ids") or []:
+        frame_ids = scene.get("keyframe_ids") if isinstance(scene.get("keyframe_ids"), list) else []
+        for index, frame_id in enumerate(frame_ids, start=1):
             frame = keyframes.get(frame_id)
             if not isinstance(frame, dict):
                 continue
-            for version_id in frame.get("version_ids") or []:
-                version = versions.get(version_id)
-                row = _image_row(scene_id, frame, version if isinstance(version, dict) else {})
-                if row is not None and isinstance(version, dict):
-                    yield scene_id, frame, version, row
+            version = versions.get(frame.get("active_version_id"))
+            row = _image_row(
+                scene_id, frame, version if isinstance(version, dict) else {}, _picture_name(frame, index),
+            )
+            if row is not None and isinstance(version, dict):
+                yield scene_id, frame, version, row
 
 
 def _provider_op(pack, name: str, arguments: dict) -> dict:
@@ -456,26 +510,57 @@ def _provider_op(pack, name: str, arguments: dict) -> dict:
             return row
         raise VideoError("handle_invalid", "这张图还不能引用。")
     if name == "list_video_copy_scenes":
-        return {"scenes": _copy_scenes(library)}
+        return {"segments": _segments(library, with_text=False)}
     handle_id = arguments.get("handle")
-    if not isinstance(handle_id, str) or _SCENE_ID.fullmatch(handle_id) is None:
-        raise VideoError("handle_invalid", "场景句柄不正确。")
-    for row in _copy_scenes(library, include_text=True):
+    if not isinstance(handle_id, str) or _SEGMENT_ID.fullmatch(handle_id) is None:
+        raise VideoError("handle_invalid", "段句柄不正确。")
+    for row in _segments(library, with_text=True):
         if row.get("handle") != handle_id:
             continue
-        _copies[(pack.name, handle_id)] = {
-            key: row.get(key) for key in VIDEO_COPY_SECTIONS if isinstance(row.get(key), str)
-        }
+        text = row.get("text")
+        if isinstance(text, str):
+            _copies[(pack.name, handle_id)] = text
         return row
-    raise VideoError("handle_invalid", "这个场景没有视频文案。")
+    raise VideoError("handle_invalid", "没有这段视频文案。")
 
 
-def _copy_scenes(library: dict, include_text: bool = False) -> list[dict]:
-    """有视频文案的场景。
+def _segment_has_body(text: str) -> bool:
+    """这段文字算不算有正文。
 
-    职责：文案是场景上的对象，含分级和六节。列表默认只有各节是否有字。
-    参数：``library`` 是库；``include_text`` 为真时宿主结果带六节正文。
-    返回值：场景行。
+    职责：空白，或每一非空行都只是六个默认小节头时，不算有正文。
+    参数：``text`` 是一整段。
+    返回值：有正文时为 True。
+    副作用：无。
+    """
+    heads = {key + ":" for key in VIDEO_COPY_SECTIONS}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    return any(line not in heads for line in lines)
+
+
+def _legacy_segment_text(copy: dict) -> str:
+    """把旧的六节对象收成一整段。
+
+    职责：按固定头序排成一段。有正文的节写在对应头下，空节只留头。不再按节分别保存。
+    参数：``copy`` 是旧的六节对象。
+    返回值：一整段文字。
+    副作用：无。
+    """
+    parts = []
+    for key in VIDEO_COPY_SECTIONS:
+        raw = copy.get(key)
+        body = raw.strip() if isinstance(raw, str) else ""
+        parts.append(f"{key}:\n{body}" if body else f"{key}:")
+    return "\n\n".join(parts)
+
+
+def _segments(library: dict, *, with_text: bool) -> list[dict]:
+    """按场景顺序、再按段顺序列出有正文的段。
+
+    职责：新格式是 ``video_copy`` 数组，每项一段长文本。旧的六节对象读成一段，正文只在宿主需要时附上。
+    参数：``library`` 是库；``with_text`` 为真时行里带整段 ``text``，交给沙箱前会去掉。
+    返回值：段的列表。没有正文的段不出现。
     副作用：无。
     """
     scenes = library.get("scenes") if isinstance(library.get("scenes"), dict) else {}
@@ -483,27 +568,53 @@ def _copy_scenes(library: dict, include_text: bool = False) -> list[dict]:
     rows = []
     for scene_id in order:
         scene = scenes.get(scene_id)
-        if not isinstance(scene, dict) or not isinstance(scene_id, str):
+        if not isinstance(scene, dict) or not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None:
             continue
-        copy = scene.get("video_copy")
-        if not isinstance(copy, dict):
-            continue
-        rating = known_rating(copy.get("rating")) or "general"
-        flags = {}
-        texts = {}
-        for key in VIDEO_COPY_SECTIONS:
-            text = copy.get(key)
-            present = isinstance(text, str) and bool(text.strip())
-            flags[key] = present
-            if isinstance(text, str):
-                texts[key] = text
-        if not any(flags.values()):
-            continue
-        row = {"handle": scene_id, "rating": rating, "sections": flags}
-        if include_text:
-            row.update(texts)
-        rows.append(row)
+        for item in _scene_segments(scene_id, scene.get("video_copy")):
+            row = {"handle": item["handle"], "rating": item["rating"], "has_text": True}
+            if with_text:
+                row["text"] = item["text"]
+            rows.append(row)
     return rows
+
+
+def _scene_segments(scene_id: str, copy) -> list[dict]:
+    """从一个场景的 ``video_copy`` 取出有正文的段。
+
+    职责：数组按原顺序。对象是旧的六节，合成一段，句柄仍用场景 id。
+    参数：``scene_id`` 是场景 id；``copy`` 是库里的 ``video_copy``。
+    返回值：含 ``handle``、``rating``、``text`` 的列表。
+    副作用：无。
+    """
+    if isinstance(copy, list):
+        found = []
+        for item in copy:
+            if not isinstance(item, dict):
+                continue
+            handle = item.get("id") if isinstance(item.get("id"), str) else item.get("handle")
+            if not isinstance(handle, str) or _SEGMENT_ID.fullmatch(handle) is None:
+                continue
+            text = item.get("text")
+            if not isinstance(text, str):
+                text = item.get("body") if isinstance(item.get("body"), str) else ""
+            if not _segment_has_body(text):
+                continue
+            found.append({
+                "handle": handle,
+                "rating": known_rating(item.get("rating")) or "general",
+                "text": text,
+            })
+        return found
+    if isinstance(copy, dict) and any(key in copy for key in VIDEO_COPY_SECTIONS):
+        text = _legacy_segment_text(copy)
+        if not _segment_has_body(text):
+            return []
+        return [{
+            "handle": scene_id,
+            "rating": known_rating(copy.get("rating")) or "general",
+            "text": text,
+        }]
+    return []
 
 
 def _read_blob(root: str, blob, digest) -> bytes:
@@ -534,14 +645,18 @@ def _read_blob(root: str, blob, digest) -> bytes:
 def _sandbox_image(row: dict) -> dict:
     """沙箱可以留下的图片元数据。
 
-    职责：只留句柄、分级、是否就绪、尺寸和所属 id。
+    职责：留下句柄、Picture 名称、分级、是否就绪、尺寸和所属 id。不留 blob 和像素。
     参数：``row`` 是宿主侧的一行。
     返回值：新的 dict。
     副作用：无。
     """
     rating = known_rating(row.get("rating")) or IMAGE_RATING
+    name = row.get("picture_name")
+    if not isinstance(name, str) or not name.strip():
+        name = "Picture 1"
     return {
         "handle": row.get("handle"),
+        "picture_name": name.strip()[:40],
         "rating": rating,
         "ready": row.get("ready") is True,
         "width": row.get("width"),
@@ -553,26 +668,36 @@ def _sandbox_image(row: dict) -> dict:
     }
 
 
-def _sandbox_scene(row: dict) -> dict:
-    """沙箱可以留下的场景元数据。
+def _sandbox_segment(row: dict) -> dict:
+    """沙箱可以留下的一段视频文案。
 
-    职责：只留句柄、分级和六节是否有字。
-    参数：``row`` 是宿主侧的一行，可能带六节正文。
+    职责：只留句柄、分级和是否有正文。不留六节标志，不留正文，不留 ``simple_prompt``。
+    参数：``row`` 是宿主侧的一段，或仍带旧六节字段的对象。
     返回值：新的 dict。
     副作用：无。
     """
     rating = known_rating(row.get("rating")) or "general"
-    sections = row.get("sections") if isinstance(row.get("sections"), dict) else {}
-    if not sections:
-        sections = {
-            key: bool(isinstance(row.get(key), str) and row.get(key).strip())
-            for key in VIDEO_COPY_SECTIONS
-        }
-    return {
-        "handle": row.get("handle"),
-        "rating": ink(rating),
-        "sections": {key: bool(sections.get(key)) for key in VIDEO_COPY_SECTIONS},
-    }
+    return {"handle": row.get("handle"), "rating": ink(rating), "has_text": _row_has_text(row)}
+
+
+def _row_has_text(row: dict) -> bool:
+    """这一行算不算有正文。
+
+    职责：认 ``has_text``、整段 ``text``，以及旧的六节标志或六节字符串。不把这些字符串返回出去。
+    参数：``row`` 是一段或旧结果。
+    返回值：有正文时为 True。
+    副作用：无。
+    """
+    if row.get("has_text") is True:
+        return True
+    if isinstance(row.get("text"), str) and _segment_has_body(row["text"]):
+        return True
+    if isinstance(row.get("simple_prompt"), str) and row["simple_prompt"].strip():
+        return True
+    sections = row.get("sections")
+    if isinstance(sections, dict) and any(bool(sections.get(key)) for key in VIDEO_COPY_SECTIONS):
+        return True
+    return any(isinstance(row.get(key), str) and row[key].strip() for key in VIDEO_COPY_SECTIONS)
 
 
 def _run_director(arguments: dict, grants_root: str | None) -> dict:

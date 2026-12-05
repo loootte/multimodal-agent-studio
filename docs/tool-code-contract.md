@@ -125,12 +125,12 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 | 操作 | 调用方沙箱看见的结果 |
 | --- | --- |
-| `list_referable_images` | 句柄、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。没有像素，没有 blob |
-| `get_referable_image` | 同上。宿主另用 `host_resolution`（`blob` 与 `sha256`）从该工具数据目录读取 PNG。交给沙箱前去掉 `host_resolution`、blob、像素和 data URL |
-| `list_video_copy_scenes` | 场景句柄、`rating`，以及六节是否有字。没有文案正文 |
-| `get_scene_video_copy` | 同上。宿主自己读六节正文，沙箱只留下分级和 `sections` 布尔值 |
+| `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。没有像素，没有 blob |
+| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。交给沙箱前去掉 `host_resolution`、blob、像素和 data URL |
+| `list_video_copy_scenes` | 按场景、再按段。每段只有句柄、`rating`、`has_text`。没有正文，没有六节标志 |
+| `get_scene_video_copy` | 同上这一段。宿主可把整段文字留下备注入；沙箱仍然只有句柄、分级和是否有字 |
 
-视频文案在场景对象的 `video_copy`（`rating` 加六个小节字符串）。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex，场景句柄是 `sc_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
+`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。视频文案在场景的 `video_copy`：有序的段列表，每段是 `id`（`sg_` 加 32 位小写 hex）、`rating` 和一整段 `text`。旧的六节对象读成一段，句柄用场景 id，不再把六节标志交给沙箱。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
 
 另有两项由宿主执行，调用方的 `call` 名单里要勾上：`run_director_pack`、`write_video_output`。每次会得到文案、像素或写盘的调用都要确认，并记 gateway 审计。审计不记路径、文案正文和像素。
 

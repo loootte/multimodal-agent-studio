@@ -1029,22 +1029,32 @@ def _check_host_video() -> None:
         digest = hashlib.sha256(png).hexdigest()
         version_id = "ver_" + "ab" * 16
         scene_id = "sc_" + "cd" * 16
+        old_scene_id = "sc_" + "ef" * 16
         frame_id = "kf_" + "ef" * 16
+        segment_id = "sg_" + "ab" * 16
         artifact_id = "art_" + "11" * 16
         prompt = "PROMPT-SECRET-NOT-VIDEO"
         description = "DESC-NOT-COPY-150"
         copy = "COPY-TOKEN-150"
+        old_section = "OLD-SECTION-TOKEN"
         library = {
             "schema": protocol.LIBRARY_SCHEMA,
             "revision": 1,
-            "scene_ids": [scene_id],
+            "scene_ids": [scene_id, old_scene_id],
             "scenes": {
                 scene_id: {
                     "id": scene_id, "title": "scene", "description": description,
                     "keyframe_ids": [frame_id],
+                    "video_copy": [{
+                        "id": segment_id, "rating": "adult", "text": copy,
+                    }],
+                },
+                old_scene_id: {
+                    "id": old_scene_id, "title": "old", "description": "",
+                    "keyframe_ids": [],
                     "video_copy": {
-                        "rating": "adult",
-                        "subject_definitions": copy,
+                        "rating": "general",
+                        "subject_definitions": old_section,
                         "summary": "",
                         "retention_analysis": "",
                         "detailed_description": "",
@@ -1055,8 +1065,8 @@ def _check_host_video() -> None:
             },
             "keyframes": {
                 frame_id: {
-                    "id": frame_id, "scene_id": scene_id, "version_ids": [version_id],
-                    "active_version_id": version_id,
+                    "id": frame_id, "scene_id": scene_id, "picture_name": "Picture 1",
+                    "version_ids": [version_id], "active_version_id": version_id,
                 },
             },
             "versions": {
@@ -1100,7 +1110,8 @@ def _check_host_video() -> None:
             listed = _call("list_referable_images", {})
             fetched = _call("get_referable_image", {"handle": version_id}, confirm=True)
             scenes = _call("list_video_copy_scenes", {})
-            copied = _call("get_scene_video_copy", {"handle": scene_id}, confirm=True)
+            copied = _call("get_scene_video_copy", {"handle": segment_id}, confirm=True)
+            old_copied = _call("get_scene_video_copy", {"handle": old_scene_id}, confirm=True)
         finally:
             sandbox.run = saved_run
         denied_text = json.dumps(denied, ensure_ascii=False)
@@ -1108,16 +1119,17 @@ def _check_host_video() -> None:
             comfy_poc.fail(f"未确认时不该交出文案或像素：{denied}")
         listed_text = json.dumps(listed, ensure_ascii=False)
         rows = json.loads(listed["result"]["content"][0]["text"])["images"]
-        if len(rows) != 1 or rows[0].get("handle") != version_id or rows[0].get("rating") != "general" \
-                or rows[0].get("ready") is not True or "host_resolution" in listed_text \
-                or prompt in listed_text or "PIXELDATA-150" in listed_text or "data:image" in listed_text \
-                or f"blobs/{digest}" in listed_text:
+        if len(rows) != 1 or rows[0].get("handle") != version_id or rows[0].get("picture_name") != "Picture 1" \
+                or rows[0].get("rating") != "general" or rows[0].get("ready") is not True \
+                or "host_resolution" in listed_text or prompt in listed_text or "PIXELDATA-150" in listed_text \
+                or "data:image" in listed_text or f"blobs/{digest}" in listed_text:
             comfy_poc.fail(f"列表不该带像素、blob 或文案：{listed_text}")
         fetched_text = json.dumps(fetched, ensure_ascii=False)
         fetched_body = json.loads(fetched["result"]["content"][0]["text"])
-        if fetched_body.get("handle") != version_id or fetched_body.get("rating") != "general" \
-                or fetched_body.get("ready") is not True or fetched_body.get("width") != 768 \
-                or "host_resolution" in fetched_body or "blob" in fetched_body or "sha256" in fetched_body:
+        if fetched_body.get("handle") != version_id or fetched_body.get("picture_name") != "Picture 1" \
+                or fetched_body.get("rating") != "general" or fetched_body.get("ready") is not True \
+                or fetched_body.get("width") != 768 or "host_resolution" in fetched_body \
+                or "blob" in fetched_body or "sha256" in fetched_body:
             comfy_poc.fail(f"取图结果不该带 host_resolution 或像素：{fetched_body}")
         if any(item.get("type") != "text" for item in fetched["result"]["content"]):
             comfy_poc.fail("协议结果出现了非文本内容")
@@ -1125,17 +1137,36 @@ def _check_host_video() -> None:
             comfy_poc.fail("像素、提示词或 blob 路径回到了调用方")
         if protocol.host_pixels("kf_host_150", version_id) != png:
             comfy_poc.fail("宿主没有按句柄解析 PNG")
-        scene_rows = json.loads(scenes["result"]["content"][0]["text"])["scenes"]
+        segment_rows = json.loads(scenes["result"]["content"][0]["text"])["segments"]
         scene_text = json.dumps(scenes, ensure_ascii=False)
-        if len(scene_rows) != 1 or scene_rows[0].get("handle") != scene_id or scene_rows[0].get("rating") != "adult" \
-                or scene_rows[0].get("sections", {}).get("subject_definitions") is not True or copy in scene_text:
-            comfy_poc.fail(f"场景列表不该带文案正文：{scenes}")
+        if [row.get("handle") for row in segment_rows] != [segment_id, old_scene_id] \
+                or any(set(row) != {"handle", "rating", "has_text"} or row.get("has_text") is not True for row in segment_rows) \
+                or segment_rows[0].get("rating") != "adult" or copy in scene_text or old_section in scene_text \
+                or "sections" in scene_text or "subject_definitions" in scene_text or "simple_prompt" in scene_text:
+            comfy_poc.fail(f"段列表不该带文案正文或六节标志：{scenes}")
         copy_body = json.loads(copied["result"]["content"][0]["text"])
         copy_text = json.dumps(copy_body, ensure_ascii=False)
-        if copy_body.get("rating") != "adult" or copy_body.get("sections", {}).get("subject_definitions") is not True \
-                or copy_body.get("sections", {}).get("summary") is not False or copy in copy_text \
-                or description in copy_text or "host_resolution" in copy_body:
-            comfy_poc.fail(f"场景文案正文不该进入沙箱：{copy_body}")
+        if set(copy_body) != {"handle", "rating", "has_text"} or copy_body.get("handle") != segment_id \
+                or copy_body.get("rating") != "adult" or copy_body.get("has_text") is not True \
+                or copy in copy_text or description in copy_text:
+            comfy_poc.fail(f"段正文不该进入沙箱：{copy_body}")
+        if protocol.host_segment_text("kf_host_150", segment_id) != copy:
+            comfy_poc.fail("宿主没有按段留下整段文字")
+        if protocol.whole_segment_prompt(protocol.host_segment_text("kf_host_150", segment_id)) != copy:
+            comfy_poc.fail("注入准备把整段拆开了")
+        old_body = json.loads(old_copied["result"]["content"][0]["text"])
+        old_text = json.dumps(old_body, ensure_ascii=False)
+        if set(old_body) != {"handle", "rating", "has_text"} or old_body.get("has_text") is not True \
+                or old_section in old_text or "sections" in old_body or "subject_definitions" in old_text:
+            comfy_poc.fail(f"旧六节文案泄漏进了沙箱：{old_body}")
+        leaked_old = protocol.sandbox_result("get_scene_video_copy", {
+            "handle": old_scene_id, "rating": "adult", "simple_prompt": old_section,
+            "subject_definitions": old_section, "summary": "", "sections": {"subject_definitions": True},
+        })
+        leaked_old_text = json.dumps(leaked_old, ensure_ascii=False)
+        if set(leaked_old) != {"handle", "rating", "has_text"} or old_section in leaked_old_text \
+                or "sections" in leaked_old or "simple_prompt" in leaked_old:
+            comfy_poc.fail(f"旧字段没有从沙箱视图去掉：{leaked_old}")
         if copy in json.dumps(output_grant.audit_log(), ensure_ascii=False) or "PIXELDATA-150" in json.dumps(output_grant.audit_log(), ensure_ascii=False):
             comfy_poc.fail("审计里出现了文案或像素")
         if open(library_path, "rb").read() != before:
