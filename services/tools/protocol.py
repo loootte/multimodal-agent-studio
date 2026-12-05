@@ -132,7 +132,7 @@ def load_referable_png(handle: str) -> tuple[bytes, int, int]:
 
     职责：从提供方的 blob 读 PNG，并用文件头里的宽高。不交给沙箱。
     参数：``handle`` 是 ``ver_`` 句柄。
-    返回值：``(字节, 宽, 高)``。
+    返回值：``(字节, 宽, 高)`` 三个独立的值。宽和高不是再套一层元组。
     副作用：读提供方数据目录。读不到时抛 ``VideoError``。
     """
     pack = _provider("get_referable_image")
@@ -142,7 +142,8 @@ def load_referable_png(handle: str) -> tuple[bytes, int, int]:
             continue
         image = version.get("image") if isinstance(version.get("image"), dict) else {}
         raw = _read_blob(root, image.get("blob"), image.get("sha256"))
-        return raw, _png_size(raw)
+        width, height = _png_size(raw)
+        return raw, width, height
     raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
 
 

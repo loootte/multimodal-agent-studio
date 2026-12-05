@@ -165,6 +165,7 @@ def self_check() -> None:
     _check_director_inject()
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
+    _check_referable_png_tuple()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -2390,6 +2391,139 @@ def _check_director_inject() -> None:
     else:
         comfy_poc.fail("空文件名没有失败")
     print("director inject ok")
+
+
+def _check_referable_png_tuple() -> None:
+    """真实 PNG 走句柄读取，返回 (字节, 宽, 高)，入队前核对不再拆包失败。"""
+    import hashlib
+    import shutil
+    import struct
+    import tempfile
+    import zlib
+
+    from services.tools import output_grant, packs, protocol, sandbox, video_run, video_tasks
+
+    def tiny_png(width: int, height: int) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        rows = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+    root = tempfile.mkdtemp(prefix="mas-png-tuple-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        video_tasks.reset_for_tests()
+        source = os.path.join(root, "provider")
+        os.makedirs(source)
+        manifest = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.1.0", "description": "像素夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {
+                "network": False, "read_local_content": False, "write_files": True,
+                "send_local_to_model": False,
+            },
+            "content": {"rating": "general"},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"protocol_ops": ["get_referable_image", "get_scene_video_copy"]},
+        }
+        with open(os.path.join(source, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(source, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def call(arguments, config):\n    return {'ok': True}\n")
+        info = packs.inspect(source)
+        if info["problems"] or "network" in info["permissions"] or "write_files" not in info["permissions"]:
+            comfy_poc.fail(f"像素夹具不合格：{info['problems']}")
+        packs.install(source, info["accept"])
+        png = tiny_png(3, 2)
+        digest = hashlib.sha256(png).hexdigest()
+        version_id = "ver_" + "ab" * 16
+        scene_id = "sc_" + "cd" * 16
+        frame_id = "kf_" + "ef" * 16
+        segment_id = "vs_" + "12" * 16
+        data_dir = sandbox.pack_data_dir("keyframe_manager")
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        with open(os.path.join(data_dir, "blobs", digest + ".png"), "wb") as handle:
+            handle.write(png)
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA, "revision": 1, "scene_ids": [scene_id],
+            "scenes": {scene_id: {
+                "id": scene_id, "title": "图", "keyframe_ids": [frame_id],
+                "video_segments": [{"id": segment_id, "rating": "general", "text": "t"}],
+            }},
+            "keyframes": {frame_id: {
+                "id": frame_id, "scene_id": scene_id, "picture_name": "Picture 1",
+                "version_ids": [version_id], "active_version_id": version_id,
+            }},
+            "versions": {version_id: {
+                "id": version_id, "keyframe_id": frame_id, "status": "generated",
+                "image": {"blob": f"blobs/{digest}.png", "sha256": digest, "width": 3, "height": 2},
+            }},
+        }
+        with open(os.path.join(data_dir, "library.json"), "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+        loaded = protocol.load_referable_png(version_id)
+        if not isinstance(loaded, tuple) or len(loaded) != 3:
+            comfy_poc.fail(f"可引用图应返回三个值：{type(loaded).__name__} {getattr(loaded, '__len__', lambda: '?')()}")
+        raw, width, height = loaded
+        if raw != png or width != 3 or height != 2 or isinstance(width, tuple):
+            comfy_poc.fail(f"真实 PNG 的宽高不对：{width} {height} {len(raw)}")
+        out_dir = os.path.join(root, "out")
+        os.makedirs(out_dir)
+        graph_path = os.path.join(root, "api.json")
+        graph = {
+            "h3": {
+                "class_type": "MiniMaxH3Director",
+                "inputs": {
+                    "builder_state": json.dumps({"duration": 1, "simple_prompt": "old"}),
+                    "timeline_data": json.dumps({
+                        "resolution": "auto", "resolved_prompt": "old",
+                        "builder_state": {"duration": 1, "simple_prompt": "old"},
+                        "continuity": {"continuation_prompt": "old"},
+                        "items": [{"id": "image-1-0", "value": "old.png", "duration": 2}],
+                    }),
+                },
+            },
+            "seed": {"class_type": "DaSiWa_SeedControl", "inputs": {
+                "seed_value": 3, "seed_control_state": json.dumps({"mode": "random", "last_seed": 3}),
+            }},
+        }
+        with open(graph_path, "w", encoding="utf-8") as handle:
+            json.dump(graph, handle)
+        store = output_grant.grants()
+        task = video_tasks.create("sv_real_png", {
+            "image_handles": [version_id], "segment_handle": segment_id, "fps": 24, "duration_sec": 5,
+        })
+        task = video_tasks.update("sv_real_png", {
+            "id": task["id"],
+            "output_grant": store.grant_directory(out_dir),
+            "graph_grant": store.grant_api_graph(graph_path),
+        })
+        video_run.set_base_override("http://127.0.0.1:9")
+        video_run.set_client_factory(lambda _base: None)
+        try:
+            prepared = video_run.prepare("sv_real_png", task, seed=7)
+        finally:
+            video_run.reset_for_tests()
+        image = prepared["images"][0]
+        if image["width"] != 3 or image["height"] != 2 or image["bytes"] != png:
+            comfy_poc.fail(f"入队前核对没有用真实图的宽高：{image['width']} {image['height']}")
+    finally:
+        video_tasks.reset_for_tests()
+        video_run.reset_for_tests()
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("referable png tuple ok")
 
 
 def main() -> None:
