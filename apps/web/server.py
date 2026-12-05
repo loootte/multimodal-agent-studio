@@ -1292,7 +1292,9 @@ def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
 
     def walk(value):
         if isinstance(value, dict):
-            marker = _is_preview_marker(value)
+            marker = _is_preview_marker(value) or (
+                value.get("host_preview") is True and value.get("preview") in _PREVIEW_KINDS
+            )
             url = value.get("data_url") if marker else None
             exempt = False
             if isinstance(url, str) and url:
@@ -1323,18 +1325,25 @@ def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
     return bare, state["attached"], state["problem"]
 
 
-def _without_data_urls(value):
+def _without_data_urls(value, *, keep_host_preview: bool = False):
     """去掉对象和数组里每一层的 data_url。
 
-    职责：沙箱结果里的预览（含 ``thumb.data_url``）在宿主贴图之前全部丢掉。
-    参数：``value`` 是 JSON 值。
-    返回值：不含 data_url 键的副本。
+    职责：沙箱自己带的预览在宿主贴图之前丢掉。已经由宿主按资源授权贴上的预览
+    （``host_preview`` 为真，且 ``preview`` 为 full 或 thumb）可以留下。
+    参数：``value`` 是 JSON 值；``keep_host_preview`` 为真时保留已授权的宿主预览。
+    返回值：去掉未授权 data_url 的副本。
     副作用：无。
     """
     if isinstance(value, dict):
-        return {key: _without_data_urls(item) for key, item in value.items() if key != "data_url"}
+        keep = keep_host_preview and value.get("host_preview") is True and value.get("preview") in _PREVIEW_KINDS
+        out = {}
+        for key, item in value.items():
+            if key == "data_url" and not keep:
+                continue
+            out[key] = _without_data_urls(item, keep_host_preview=keep_host_preview)
+        return out
     if isinstance(value, list):
-        return [_without_data_urls(item) for item in value]
+        return [_without_data_urls(item, keep_host_preview=keep_host_preview) for item in value]
     return value
 
 
@@ -1473,12 +1482,15 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
     if isinstance(result, dict) and (isinstance(result.get("protocol"), dict) or isinstance(result.get("host_request"), dict)):
         from services.tools import protocol as host_protocol
 
+        result = _without_data_urls(result)
         result = host_protocol.fulfill_library_result(
             pack.name, result,
             confirm=True if body.get("confirmed") is True else None,
             host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
         )
-    if isinstance(result, dict):
+        if isinstance(result, dict):
+            result = _without_data_urls(result, keep_host_preview=True)
+    elif isinstance(result, dict):
         # 沙箱自带的 data_url 一律丢掉，再由宿主按标记贴预览。
         result = _without_data_urls(result)
     if _library_result_ok(result):
@@ -1616,6 +1628,16 @@ def _attach_one_preview(name: str, obj: dict, state: dict) -> None:
     返回值：无。
     副作用：可能读取一张 PNG，并改 ``obj`` 的 data_url 或 image_state。
     """
+    if obj.get("host_preview") is True and obj.get("preview") in _PREVIEW_KINDS:
+        size = _data_url_size(obj.get("data_url"))
+        limit = _PNG_MAX if obj.get("preview") == "full" else _thumb_limit()
+        if isinstance(size, int) and size <= limit:
+            if obj.get("preview") == "full":
+                if state["full_used"]:
+                    obj.pop("data_url", None)
+                    return
+                state["full_used"] = True
+            return
     if not _is_preview_marker(obj):
         return
     kind = obj.get("preview")

@@ -66,7 +66,7 @@ my_tool/
 
 路由在工具具备生效的 `permissions.ui`，并且授权记录里有 `panel_ops` 或 `host_ops` 时存在，否则 404。不要求 `write_files` 才开放这条路由。往该工具数据目录写文件仍然要 `write_files`，沙箱没这项权限就不会给数据目录。宿主不 import 已安装的 `tool.py`。内置 module 工具没有声明库操作时也不开放这条路由。
 
-沙箱的 `protocol_request` 只交回本机协议信封，不读关键帧库。宿主收到信封后在本进程执行，再把去掉 JSON-RPC 包装的沙箱视图交回面板：`{images}` 或 `{segments}`。列表不弹确认。`get_referable_image` 和 `get_scene_video_copy` 仍要确认。`host_request` 同样由宿主完成：输出目录回 `output_grant`，Director 包只回已持有的确认。响应里没有路径、包正文、像素和文案正文。路径只由宿主页面附上，不进沙箱参数。
+沙箱的 `protocol_request` 只交回本机协议信封，不读关键帧库。宿主收到信封后在本进程执行，再把去掉 JSON-RPC 包装的结果交回面板。列表不弹确认。已授权的资源种类可以在这次面板响应里带上预览像素或文案正文，并且不再逐次确认，但网关每次都记审计。没有授权的调用方仍然只有句柄。`host_request` 选择输出目录、以及真正跑参考包，仍要确认。响应里没有路径和包正文。路径只由宿主页面附上，不进沙箱参数。
 
 ### 库操作名单（`library`）
 
@@ -112,12 +112,12 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 出视频工具和关键帧工具不互相读库文件。宿主提供本机协议：消息形状对齐 MCP 的 `tools/list` 和 `tools/call`，传输只在宿主进程内。已安装工具的沙箱不是网络 MCP 客户端，`network` 保持 false，也不能连接本机 Comfy。
 
-`tool.json` 可以多一个对象 `protocol`，只有两个键：
+`tool.json` 可以多一个对象 `protocol`。调用方用 `calls` 列出能调用的操作，用 `resources` 列出授权的资源种类。提供方能力写在 `library.protocol_ops`。
 
 | 键 | 说明 |
 | --- | --- |
-| `provide` | 这个工具对其他工具提供的操作。字符串列表，可省略 |
-| `call` | 这个工具被允许调用的操作。字符串列表，可省略 |
+| `calls` | 这个工具被允许调用的操作。字符串列表。调用方必须有 |
+| `resources` | 授权的资源种类。字符串列表，可省略。只能是下面四种 |
 
 操作名和库操作用同一条：`^[a-z][a-z0-9_]{0,40}$`。每一边最多 40 个，不能重复，两边也不能有同一个名字。其它键是 `invalid_manifest`。
 
@@ -128,13 +128,20 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 | 操作 | 调用方沙箱看见的结果 |
 | --- | --- |
 | `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。没有像素，没有 blob |
-| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。交给沙箱前去掉 `host_resolution`、blob、像素和 data URL |
+| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。没有 `referable_image_preview` 授权时，面板只有句柄和元数据。有这项授权时，面板响应带宿主预览 `data_url`，不放宽 CSP，面板自己不拉取 |
 | `list_video_copy_scenes` | 按场景、再按段。每段只有句柄、`rating`、`has_text`。没有正文，没有六节标志 |
-| `get_scene_video_copy` | 同上这一段。宿主可把整段文字留下备注入；沙箱仍然只有句柄、分级和是否有字 |
+| `get_scene_video_copy` | 没有 `scene_video_copy_text` 授权时只有句柄、分级和是否有字。有这项授权时，面板响应带这段 `text` |
+| `set_scene_video_copy` | 把一段或多段写回关键帧场景的 `video_segments`。要同时勾选这项调用和 `scene_video_copy_write`。空段和只有小节头的段丢掉。每场最多 32 段，每段最多 8000 字。分级只能是 `general` / `adult`。返回值不带正文 |
 
-`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。关键帧管理器保存后，段在场景的 `video_segments` 里：有序列表，每段是 `id`（`vs_` 加 32 位小写 hex）、`rating` 和一整段 `text`。宿主优先读这份列表。没有它时，才把旧的 `video_copy` 收成段：数组里的 `sg_` 句柄仍认，六节对象合成一段并用场景 id（`sc_`）。沙箱只看句柄、分级和 `has_text`，不看正文，也不看六节标志。空段和只有小节头的段不列出。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
+`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。关键帧管理器保存后，段在场景的 `video_segments` 里：有序列表，每段是 `id`（`vs_` 加 32 位小写 hex）、`rating` 和一整段 `text`。宿主优先读这份列表。没有它时，才把旧的 `video_copy` 收成段：数组里的 `sg_` 句柄仍认，六节对象合成一段并用场景 id（`sc_`）。没有正文授权时，面板只看句柄、分级和 `has_text`。空段和只有小节头的段不列出。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。任务包是 `vt_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
 
-另有两项由宿主执行，调用方的 `call` 名单里要勾上：`run_director_pack`、`write_video_output`。每次会得到文案、像素或写盘的调用都要确认，并记 gateway 审计。审计不记路径、文案正文和像素。
+资源授权按种类勾选，写在 `protocol.resources`，安装时抄进授权记录。运行时只认记录里的种类，不表示可以拿任意宿主资源。种类是 `referable_image_preview`、`scene_video_copy_text`、`scene_video_copy_write`、`video_task_pack`。勾了的种类不再逐次弹确认，网关仍审计每一次。没勾的种类拒绝或只给句柄。审计不记路径、文案正文和像素。
+
+任务包由宿主持有，不进关键帧库，也不进调用方自己的库文件。字段是有序图片句柄、段句柄、帧率意图、可选时长意图、输出目录授权、参考包授权和状态。操作是 `create_video_task`、`get_video_task`、`update_video_task`、`list_video_tasks`、`enqueue_video_task`、`enqueue_video_task_batch`。工具发起入队；宿主本应把它放上和出图同一条 Comfy 队列，并等到所需的图就绪。`VERIFIED_INJECT_FIELDS` 仍为空，所以入队现在失败关闭，返回 `inject_field_unknown`。不猜测包内字段，不 POST `/prompt`，不改 Director 包。取消仍未实现。
+
+输出目录授权（宿主选目录、`od_` 记录、确认、审计）和真正跑参考包（`run_director_pack`，`confirm: always`）保持不变。勾了预览、文案或任务包，也不能跳过这两项确认。
+
+另有由宿主执行、调用方 `calls` 里要勾上的：`run_director_pack`、`write_video_output`、`set_scene_video_copy`。写盘和跑包仍要确认。`set_scene_video_copy` 在有写回授权时不逐次确认，但仍审计。
 
 面板经 `api.protocol(message)` 发到 `POST /api/tools/<name>/protocol`，仍走 `postMessage`，不新增 `fetch`。名单来自 `panel-init` 的 `protocol_call`。
 

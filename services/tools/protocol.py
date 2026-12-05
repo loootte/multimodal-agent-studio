@@ -10,10 +10,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
+import uuid
 
 from services.tools import director, output_grant
 from services.tools.video_host import VideoError, ink, known_rating
@@ -27,12 +29,32 @@ PROVIDER_OPS = (
 HOST_OPS = (
     "run_director_pack",
     "write_video_output",
+    "set_scene_video_copy",
+    "create_video_task",
+    "get_video_task",
+    "update_video_task",
+    "list_video_tasks",
+    "enqueue_video_task",
+    "enqueue_video_task_batch",
 )
+# 已授权的预览、文案和任务包不再逐次确认。输出目录和真正跑包仍要确认。
 CONFIRM_OPS = frozenset({
-    "get_referable_image",
-    "get_scene_video_copy",
     "run_director_pack",
     "write_video_output",
+})
+RESOURCE_KINDS = (
+    "referable_image_preview",
+    "scene_video_copy_text",
+    "scene_video_copy_write",
+    "video_task_pack",
+)
+TASK_OPS = frozenset({
+    "create_video_task",
+    "get_video_task",
+    "update_video_task",
+    "list_video_tasks",
+    "enqueue_video_task",
+    "enqueue_video_task_batch",
 })
 IMPLEMENTED = frozenset(PROVIDER_OPS + HOST_OPS)
 VIDEO_COPY_SECTIONS = (
@@ -59,6 +81,13 @@ _OP_TEXT = {
     "get_scene_video_copy": "按段句柄读取视频文案。沙箱只看句柄、分级和是否有字。",
     "run_director_pack": "在宿主队列里核对 Director 参考包。字段未验证时不写入。",
     "write_video_output": "把成片写入已授权的输出目录。",
+    "set_scene_video_copy": "把段写回关键帧场景。正文仍归关键帧库。",
+    "create_video_task": "新建宿主持有的出视频任务。",
+    "get_video_task": "读取一个出视频任务。",
+    "update_video_task": "更新一个出视频任务的意图。",
+    "list_video_tasks": "列出这个工具的出视频任务。",
+    "enqueue_video_task": "把一个任务放上共用队列。字段未验证时失败关闭。",
+    "enqueue_video_task_batch": "把一批任务放上共用队列。字段未验证时失败关闭。",
 }
 
 # 宿主已经读到的像素和文案。不进入交给沙箱的结果。
@@ -148,9 +177,9 @@ def sandbox_result(op: str, result: dict) -> dict:
 def fulfill_library_result(caller: str, result, *, confirm=None, host_path=None, grants_root: str | None = None):
     """把沙箱交回的协议或宿主选择信封做成面板能读的结果。
 
-    职责：``protocol`` 信封在本进程执行，HTTP 结果是去掉 JSON-RPC 包装后的沙箱视图。
-    ``host_request`` 由宿主选目录或参考包，只回授权句柄或已持有的确认。不回路径、包正文、像素和文案。
-    列表操作不要求确认。沙箱没有交回信封时原样返回。
+    职责：``protocol`` 信封在本进程执行，HTTP 结果是去掉 JSON-RPC 包装后的对象。
+    已授权的资源种类会在这里补上预览或整段文字。``host_request`` 由宿主选目录或参考包，只回授权句柄或已持有的确认。
+    不回路径和包正文。列表、已授权的读取和写回不逐次确认。沙箱没有交回信封时原样返回。
     参数：``caller`` 是调用方工具名；``result`` 是 ``library()`` 的返回值；``confirm`` 是宿主已经确认的标记；
     ``host_path`` 只由宿主页面提交，不进沙箱；``grants_root`` 是授权记录目录。
     返回值：面板读取的对象，或原来的结果。
@@ -162,7 +191,8 @@ def fulfill_library_result(caller: str, result, *, confirm=None, host_path=None,
     if isinstance(envelope, dict) and "op" in envelope:
         op_name = envelope.get("op")
         allowed = confirm if op_name in CONFIRM_OPS else None
-        return _panel_payload(handle(caller, result, confirm=allowed, grants_root=grants_root))
+        parsed = _panel_payload(handle(caller, result, confirm=allowed, grants_root=grants_root))
+        return _apply_resource_view(caller, op_name if isinstance(op_name, str) else "", parsed)
     request = result.get("host_request")
     if isinstance(request, dict) and request.get("kind"):
         return _fulfill_host_request(request, confirm=confirm, host_path=host_path, grants_root=grants_root)
@@ -332,9 +362,15 @@ def _listed(caller: str) -> list[dict]:
     副作用：可能读授权记录。
     """
     allowed = set(_call_names(caller))
+    resources = set(_resource_names(caller))
     out = []
     for name in PROVIDER_OPS + HOST_OPS:
-        if name not in allowed:
+        if name in TASK_OPS:
+            if "video_task_pack" not in resources:
+                continue
+        elif name not in allowed:
+            continue
+        elif name == "set_scene_video_copy" and "scene_video_copy_write" not in resources:
             continue
         if name in PROVIDER_OPS and _provider(name, required=False) is None:
             continue
@@ -351,6 +387,62 @@ def _listed(caller: str) -> list[dict]:
             },
         })
     return out
+
+
+def _resource_names(caller: str) -> list[str]:
+    """调用方授权记录里的资源种类。
+
+    职责：只读授权记录。没有 ``resources`` 就是空名单，不表示可以拿任何宿主资源。
+    参数：``caller`` 是工具名。
+    返回值：资源名列表。
+    副作用：可能读授权记录。
+    """
+    from services.tools import packs
+
+    pack = packs.find(caller) if isinstance(caller, str) else None
+    if pack is None:
+        return []
+    return list(packs.authorized_protocol(pack).get("resources") or [])
+
+
+def _has_resource(caller: str, kind: str) -> bool:
+    """这个调用方有没有勾选这一类资源。
+
+    职责：按种类判断，不因为勾了别的资源就放行。
+    参数：``caller`` 是工具名；``kind`` 是资源种类。
+    返回值：有授权时为 True。
+    副作用：可能读授权记录。
+    """
+    return kind in _resource_names(caller)
+
+
+def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
+    """按资源授权补上预览或整段文字。
+
+    职责：没有对应授权时保持句柄视图。有授权时预览走 data URL，文案放进 ``text``。
+    参数：``caller`` 是调用方；``op`` 是协议操作；``parsed`` 是已经剥过的面板对象。
+    返回值：可能多了预览或正文的新对象。失败对象原样返回。
+    副作用：无。像素来自宿主已经读过的缓存。
+    """
+    if not isinstance(parsed, dict) or isinstance(parsed.get("error"), dict):
+        return parsed
+    if op == "get_referable_image" and _has_resource(caller, "referable_image_preview"):
+        provider = _provider(op, required=False)
+        raw = host_pixels(provider.name, parsed.get("handle")) if provider is not None else None
+        if raw:
+            viewed = dict(parsed)
+            viewed["preview"] = "full"
+            viewed["host_preview"] = True
+            viewed["data_url"] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            return viewed
+    if op == "get_scene_video_copy" and _has_resource(caller, "scene_video_copy_text"):
+        provider = _provider(op, required=False)
+        text = host_segment_text(provider.name, parsed.get("handle")) if provider is not None else None
+        if isinstance(text, str):
+            viewed = dict(parsed)
+            viewed["text"] = text
+            return viewed
+    return parsed
 
 
 def _call_names(caller: str) -> list[str]:
@@ -377,8 +469,14 @@ def _require_call(caller: str, name: str) -> None:
     返回值：无。
     副作用：可能读授权记录。
     """
+    if name in TASK_OPS:
+        if not _has_resource(caller, "video_task_pack"):
+            raise VideoError("protocol_not_granted", "没有任务包授权。重新安装并勾选之后才会生效。")
+        return
     if name not in _call_names(caller):
         raise VideoError("protocol_not_granted", "这项协议能力没有授权。重新安装并勾选之后才会生效。")
+    if name == "set_scene_video_copy" and not _has_resource(caller, "scene_video_copy_write"):
+        raise VideoError("protocol_not_granted", "没有文案写回授权。重新安装并勾选之后才会生效。")
 
 
 def _provider(op: str, required: bool = True):
@@ -442,14 +540,99 @@ def _dispatch(caller: str, name: str, arguments: dict, grants_root: str | None):
     返回值：宿主侧对象。提供方结果随后还会再剥一层。
     副作用：见各项。
     """
-    del caller
     if name in PROVIDER_OPS:
         return _provider_op(_provider(name), name, arguments)
+    if name == "set_scene_video_copy":
+        return _write_scene_segments(_provider("get_scene_video_copy"), arguments)
+    if name in TASK_OPS:
+        return _video_task(caller, name, arguments)
     if name == "run_director_pack":
         return _run_director(arguments, grants_root)
     if name == "write_video_output":
         return _write_output(arguments, grants_root)
     raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
+
+
+def _video_task(caller: str, name: str, arguments: dict) -> dict:
+    """执行一项任务包操作。
+
+    职责：入队在字段未验证时失败关闭。其它操作只改宿主任务表。
+    参数：``caller`` 是调用方；``name`` 是操作名；``arguments`` 是参数。
+    返回值：任务视图或列表。
+    副作用：可能写任务文件。不提交 Comfy。
+    """
+    from services.tools import video_tasks
+
+    if name == "create_video_task":
+        return video_tasks.create(caller, arguments)
+    if name == "get_video_task":
+        return video_tasks.get(caller, arguments.get("id"))
+    if name == "update_video_task":
+        return video_tasks.update(caller, arguments)
+    if name == "list_video_tasks":
+        return video_tasks.list_tasks(caller)
+    if name == "enqueue_video_task":
+        return video_tasks.enqueue(caller, arguments.get("id"), batch=False)
+    return video_tasks.enqueue(caller, arguments.get("ids"), batch=True)
+
+
+def _write_scene_segments(pack, arguments: dict) -> dict:
+    """把段写回关键帧场景。
+
+    职责：正文归关键帧库。空段和只有小节头的段丢掉。最多 32 段，每段 8000 字。
+    写完去掉旧的 ``video_copy``。返回值不带正文。
+    参数：``pack`` 是提供方；``arguments`` 含 ``scene_id`` 和 ``segments``。
+    返回值：句柄、分级和是否有字。
+    副作用：原子替换该工具的 ``library.json``。
+    """
+    scene_id = arguments.get("scene_id")
+    if not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None:
+        raise VideoError("handle_invalid", "场景句柄不正确。")
+    incoming = arguments.get("segments")
+    if not isinstance(incoming, list):
+        raise VideoError("request_invalid", "段列表不正确。")
+    kept = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            raise VideoError("request_invalid", "段必须是对象。")
+        rating = known_rating(item.get("rating"))
+        if rating is None:
+            raise VideoError("rating_invalid", "分级只能是 general 或 adult。")
+        text = item.get("text") if isinstance(item.get("text"), str) else ""
+        if len(text) > 8000:
+            raise VideoError("request_invalid", "视频文案太长。")
+        if not _segment_has_body(text):
+            continue
+        handle = item.get("id") if isinstance(item.get("id"), str) else item.get("handle")
+        if handle is not None and (not isinstance(handle, str) or _SEGMENT_ID.fullmatch(handle) is None):
+            raise VideoError("handle_invalid", "段句柄不正确。")
+        if not isinstance(handle, str) or not handle.startswith("vs_"):
+            handle = "vs_" + uuid.uuid4().hex
+        kept.append({"id": handle, "rating": rating, "text": text})
+    if len(kept) > 32:
+        raise VideoError("request_invalid", "每个场景最多 32 段。")
+    root, library = _load_library(pack)
+    scenes = library.get("scenes") if isinstance(library.get("scenes"), dict) else None
+    if not isinstance(scenes, dict) or scene_id not in scenes or not isinstance(scenes[scene_id], dict):
+        raise VideoError("handle_invalid", "找不到场景。")
+    scene = scenes[scene_id]
+    scene.pop("video_copy", None)
+    scene["video_segments"] = kept
+    if isinstance(library.get("revision"), int) and not isinstance(library.get("revision"), bool):
+        library["revision"] = library["revision"] + 1
+    path = os.path.join(root, "library.json")
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle_io:
+        json.dump(library, handle_io, ensure_ascii=False)
+        handle_io.flush()
+        os.fsync(handle_io.fileno())
+    os.replace(temporary, path)
+    for item in kept:
+        _copies[(pack.name, item["id"])] = item["text"]
+    return {
+        "scene_id": scene_id,
+        "segments": [{"handle": item["id"], "rating": item["rating"], "has_text": True} for item in kept],
+    }
 
 
 def _load_library(pack) -> tuple[str, dict]:

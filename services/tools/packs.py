@@ -488,9 +488,9 @@ def _protocol_problems(protocol) -> list[str]:
         return []
     if not isinstance(protocol, dict):
         return ["protocol 必须是对象。"]
-    extra = sorted(set(protocol) - {"role", "transport", "network", "provider", "calls"})
+    extra = sorted(set(protocol) - {"role", "transport", "network", "provider", "calls", "resources"})
     if extra:
-        return ["protocol 只能有 role、transport、network、provider、calls。"]
+        return ["protocol 只能有 role、transport、network、provider、calls、resources。"]
     problems = []
     if protocol.get("role") not in ("provider", "consumer"):
         problems.append("protocol.role 只能是 provider 或 consumer。")
@@ -505,6 +505,13 @@ def _protocol_problems(protocol) -> list[str]:
         _protocol_names(protocol.get("calls"), "calls", problems)
     elif protocol.get("role") == "consumer":
         problems.append("protocol.calls 必须是字符串列表。")
+    if "resources" in protocol:
+        from services.tools.protocol import RESOURCE_KINDS
+
+        names = _protocol_names(protocol.get("resources"), "resources", problems)
+        unknown = [item for item in names if item not in RESOURCE_KINDS]
+        if unknown:
+            problems.append("protocol.resources 有不能识别的资源。")
     return problems
 
 
@@ -550,9 +557,9 @@ def _host_execution_problems(value) -> list[str]:
 def protocol_declaration(data: dict) -> dict | None:
     """清单里声明的协议调用。
 
-    职责：安装审阅和写入授权时用 ``calls``。提供方能力在 ``library.protocol_ops``，不在这里。
+    职责：安装审阅和写入授权时用 ``calls`` 和 ``resources``。提供方能力在 ``library.protocol_ops``，不在这里。
     参数：``data`` 是 tool.json。
-    返回值：``{"calls"}``。没有 protocol 或不合格时为 None。
+    返回值：``{"calls", "resources"}``。没有 protocol 或不合格时为 None。
     副作用：无。
     """
     if not isinstance(data, dict) or "protocol" not in data:
@@ -560,7 +567,10 @@ def protocol_declaration(data: dict) -> dict | None:
     if _protocol_problems(data.get("protocol")):
         return None
     protocol = data.get("protocol") if isinstance(data.get("protocol"), dict) else {}
-    return {"calls": list(protocol.get("calls") or [])}
+    return {
+        "calls": list(protocol.get("calls") or []),
+        "resources": list(protocol.get("resources") or []),
+    }
 
 
 def authorized_protocol(pack: "Pack") -> dict:
@@ -569,18 +579,21 @@ def authorized_protocol(pack: "Pack") -> dict:
     职责：已安装工具只读授权记录里的 ``calls``。记录里没有就是空名单，不回读 tool.json。
     内置工具没有安装授权文件，名单来自仓库里的 tool.json。
     参数：``pack`` 是工具包。
-    返回值：``{"calls"}``。
+    返回值：``{"calls", "resources"}``。
     副作用：可能读取授权文件。
     """
+    from services.tools.protocol import RESOURCE_KINDS
+
     if pack.builtin:
         declared = protocol_declaration(pack.manifest)
         if not declared:
-            return {"calls": []}
+            return {"calls": [], "resources": []}
         return declared
     protocol = pack.grant_record().get("protocol")
     if not isinstance(protocol, dict):
-        return {"calls": []}
-    return {"calls": _names_from_grant(protocol.get("calls"))}
+        return {"calls": [], "resources": []}
+    resources = [name for name in _names_from_grant(protocol.get("resources")) if name in RESOURCE_KINDS]
+    return {"calls": _names_from_grant(protocol.get("calls")), "resources": resources}
 
 
 def library_declaration(data: dict) -> dict | None:
@@ -1122,6 +1135,9 @@ def review(data: dict, code: bool = False, panel: list | None = None) -> dict:
         for name in protocol["calls"]:
             items.append({"permission": "protocol.call:" + name, "label": "协议调用 " + name, "risk": "medium",
                           "effect": "这个工具可以经宿主协议调用这项能力。不因此获得联网，也不能读另一个工具的库文件。"})
+        for name in protocol["resources"]:
+            items.append({"permission": "protocol.resource:" + name, "label": "协议资源 " + name, "risk": "medium",
+                          "effect": "勾选这一类宿主资源后，面板响应可以带上对应内容。不再逐次确认，但每次仍记审计。没有勾选的种类仍只有句柄。"})
     return out
 
 
@@ -1281,6 +1297,7 @@ def inspect(source: str) -> dict:
         protocol_accept = []
         if protocol:
             protocol_accept = ["protocol.call:" + name for name in protocol["calls"]]
+            protocol_accept += ["protocol.resource:" + name for name in protocol["resources"]]
         accept = sorted(permissions + ([ACCEPT_CODE] if code else []) + ([ACCEPT_ADULT] if level == "adult" else [])
                         + relaxed + library_accept + protocol_accept)
         summary = {"name": data.get("name"), "version": data.get("version"), "description": data.get("description"),
@@ -1359,8 +1376,13 @@ def install(source: str, accept_permissions) -> dict:
                 stored_library["protocol_ops"] = list(declared["protocol_ops"])
             record["library"] = stored_library
         protocol = protocol_declaration(staged_manifest) if isinstance(staged_manifest, dict) else None
-        if protocol and protocol["calls"]:
-            record["protocol"] = {"calls": list(protocol["calls"])}
+        if protocol and (protocol["calls"] or protocol["resources"]):
+            stored_protocol = {}
+            if protocol["calls"]:
+                stored_protocol["calls"] = list(protocol["calls"])
+            if protocol["resources"]:
+                stored_protocol["resources"] = list(protocol["resources"])
+            record["protocol"] = stored_protocol
         tool_policy.audit(summary["name"])
         with open(os.path.join(staging, GRANTS), "w", encoding="utf-8") as handle:
             json.dump(record, handle)
