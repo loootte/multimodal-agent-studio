@@ -198,7 +198,7 @@ def fulfill_library_result(
         return _apply_resource_view(caller, op_name if isinstance(op_name, str) else "", parsed)
     resource = result.get("resource")
     if isinstance(resource, dict) and resource.get("kind"):
-        return _fulfill_resource(caller, resource)
+        return _fulfill_resource(caller, resource, confirm=confirm)
     request = result.get("host_request")
     if isinstance(request, dict) and request.get("kind"):
         return _fulfill_host_request(
@@ -278,12 +278,36 @@ def _fulfill_host_request(
     return {"pack_grant": grant, "display_name": name}
 
 
-def _fulfill_resource(caller: str, resource: dict) -> dict:
+def segment_display_label(handle) -> str | None:
+    """按段句柄取出已经派生的展示标签。
+
+    职责：和文案列表用同一套 ``<{场景标题} {两位序号}>``。找不到就返回 None。
+    参数：``handle`` 是段句柄。
+    返回值：标签，或 None。
+    副作用：可能读取提供方的库。不改库，不把正文交出去。
+    """
+    if not isinstance(handle, str) or not handle:
+        return None
+    try:
+        pack = _provider("list_video_copy_scenes", required=False)
+        if pack is None:
+            return None
+        _root, library = _load_library(pack)
+    except Exception:
+        return None
+    for row in _segments(library, with_text=False):
+        label = row.get("label")
+        if row.get("handle") == handle and isinstance(label, str) and handle not in label:
+            return label
+    return None
+
+
+def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     """履行一项宿主持有的资源。
 
-    职责：``video_task_pack`` 的创建、读取、更新和列表写入任务表并回 ``vt_`` 视图。
-    入队在注入字段未验证时失败关闭。草稿可以先不带输出目录和包授权。
-    参数：``caller`` 是调用方；``resource`` 是沙箱的 ``resource`` 信封。
+    职责：``video_task_pack`` 的创建、读取、更新和列表写入任务表并回带 ``display_name`` 的 ``vt_`` 视图。
+    ``delete`` 只删草稿，并且必须已经由宿主确认。入队因参考图落点未验证而失败关闭。
+    参数：``caller`` 是调用方；``resource`` 是沙箱的 ``resource`` 信封；``confirm`` 为真表示宿主页面已确认。
     返回值：任务视图，或错误对象。没有路径和包正文。
     副作用：可能写任务文件。不提交 Comfy，不改 Director 包。每次都记审计。
     """
@@ -292,11 +316,16 @@ def _fulfill_resource(caller: str, resource: dict) -> dict:
     kind = resource.get("kind")
     op_name = resource.get("op") if isinstance(resource.get("op"), str) else ""
     body = resource.get("body") if isinstance(resource.get("body"), dict) else {}
-    if kind != "video_task_pack" or op_name not in ("create", "read", "update", "list", "enqueue", "enqueue_batch"):
+    if kind != "video_task_pack" or op_name not in (
+        "create", "read", "update", "list", "delete", "enqueue", "enqueue_batch",
+    ):
         return {"error": {"code": "request_invalid", "message": "未知的资源请求。"}}
     if not _has_resource(caller, "video_task_pack"):
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="protocol_not_granted")
         return {"error": {"code": "protocol_not_granted", "message": "没有任务包授权。重新安装并勾选之后才会生效。"}}
+    if op_name == "delete" and confirm is not True:
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
+        return {"error": {"code": "confirm_required", "message": "这次删除需要确认。"}}
     try:
         if op_name == "create":
             result = {"task": video_tasks.create(caller, body)}
@@ -306,6 +335,8 @@ def _fulfill_resource(caller: str, resource: dict) -> dict:
             result = {"task": video_tasks.update(caller, body)}
         elif op_name == "list":
             result = video_tasks.list_tasks(caller)
+        elif op_name == "delete":
+            result = video_tasks.delete(caller, body.get("id"))
         elif op_name == "enqueue":
             video_tasks.enqueue(caller, body.get("id"), batch=False)
             result = {}

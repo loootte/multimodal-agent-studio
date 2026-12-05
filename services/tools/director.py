@@ -18,8 +18,8 @@ MARKER = "dasiwa_minimax_h3_reference_pack"
 SCHEMA_VERSION = 1
 MODEL_MODE = "REF2VA"
 
-# 已核对、允许替换的包内字段。真实包的 768P、时长、参考图键还没打开核对，这里必须保持为空。
-# 不要猜键名。核对之后只把名字加进这个元组。
+# 已核对、允许替换的 Save/Load 参考包字段。必须保持为空。
+# 它不是提交开关。API 图的写入在 director_inject，参考图文件落点未验证时入队仍失败关闭。
 VERIFIED_INJECT_FIELDS: tuple[str, ...] = ()
 
 

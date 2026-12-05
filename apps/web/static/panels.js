@@ -234,6 +234,14 @@
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         const posted = { op: name, body: payload };
         if (name === "host_request") return chooseHostGrant(payload.kind, posted, base);
+        if (name === "resource_request" && payload.op === "delete") {
+          if (!window.confirm("确认删除这个草稿任务。排队中的任务不会取消。")) {
+            const error = new Error("这次删除需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.confirmed = true;
+        }
         return call("POST", `${base}/library`, posted);
       },
       protocol(message) {

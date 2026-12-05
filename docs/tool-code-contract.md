@@ -137,7 +137,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 资源授权按种类勾选，写在 `protocol.resources`，安装时抄进授权记录。运行时只认记录里的种类，不表示可以拿任意宿主资源。种类是 `referable_image_preview`、`scene_video_copy_text`、`scene_video_copy_write`、`video_task_pack`。勾了的种类不再逐次弹确认，网关仍审计每一次。没勾的种类拒绝或只给句柄。审计不记路径、文案正文和像素。
 
-任务包由宿主持有，不进关键帧库，也不进调用方自己的库文件。字段是有序图片句柄、段句柄、帧率意图、可选时长意图、输出目录授权、参考包授权和状态。沙箱用 `resource` 信封请求 `video_task_pack` 的 `create` / `read` / `update` / `list` / `enqueue` / `enqueue_batch`。宿主必须真正写入任务表，并回含 `vt_` 的公开视图。新建要已选参考图句柄、段句柄和帧率意图。输出目录和包授权可以后补，入队前再必备。协议操作 `create_video_task`、`get_video_task`、`update_video_task`、`list_video_tasks`、`enqueue_video_task`、`enqueue_video_task_batch` 仍可用。工具发起入队；宿主本应把它放上和出图同一条 Comfy 队列，并等到所需的图就绪。`VERIFIED_INJECT_FIELDS` 仍为空、`inject_verified` 仍是 false，所以入队现在失败关闭，返回 `inject_field_unknown`。不猜测包内字段，不 POST `/prompt`，不改 Director 包。取消仍未实现。
+任务包由宿主持有，不进关键帧库，也不进调用方自己的库文件。字段是有序图片句柄、段句柄、帧率意图、可选时长意图、输出目录授权、参考包授权和状态。沙箱用 `resource` 信封请求 `video_task_pack` 的 `create` / `read` / `update` / `list` / `delete` / `enqueue` / `enqueue_batch`。宿主必须真正写入任务表，并回含 `vt_` 的公开视图。公开视图另有展示时派生的 `display_name`，形状是 `<{场景标题} {两位序号}> {时长}秒 {帧率}帧`；没有时长就写成 `<咖啡店 01> 24帧` 这种。前半段就是该任务 `segment_handle` 对应的文案段 `label`。解析不到时用「文案」，不用 `vs_` 做标题。这个名字不另存，也不写入 API 图。段、时长或帧率一改，下次读到的展示名跟着变。新建要已选参考图句柄、段句柄和帧率意图。输出目录和包授权可以后补。`delete` 的正文是 `{id}`。只删除 `draft`。宿主页面确认后才删，并记审计。状态是 `queued` 时拒绝，不把它当成取消。取消仍未实现。协议操作 `create_video_task`、`get_video_task`、`update_video_task`、`list_video_tasks`、`enqueue_video_task`、`enqueue_video_task_batch` 仍可用。
 
 输出目录和 Director 包由宿主页面弹出系统文件选择（文件夹，或单个 JSON 文件），不是路径输入框，也不在面板 iframe 里选。选后仍要确认，并写入授权记录、记审计。路径只留在宿主。回给面板的是不透明句柄（目录 `output_grant`，包必须是 `pack_grant`）和 `display_name`（只有文件夹名或包文件名）。真正跑参考包（`run_director_pack`，`confirm: always`）保持不变。勾了预览、文案或任务包，也不能跳过这两项确认。
 
@@ -149,7 +149,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 跑视频用的是用户选定的 DaSiWa MiniMaxH3 Director **参考包**，不是 Comfy 工作流。身份是顶层标记 `dasiwa_minimax_h3_reference_pack`、`schema_version` 为 1、`model_mode` 为 `REF2VA`，并且没有 `nodes` / `links`。空的 `nodes` / `links` 也不补。不把参考包 POST 到 Comfy `/prompt`。
 
-768P、时长、参考图要写进包的哪个字段，还没有核对。`VERIFIED_INJECT_FIELDS` 保持为空。想替换未核对的字段返回 `inject_field_unknown`。不是这份参考包返回 `pack_not_director`。跑法未核对时返回 `director_unverified`。这些都是视频自己的错误码，不复用出图错误码。
+API 图按 `class_type` 为 `MiniMaxH3Director` 的节点写入，不写死节点号。短边锁定 768，另一边按第一张参考图的像素比例计算，长边收到 8 的倍数。时长、帧率和提示词写入该节点的 `inputs`，并同步已锁定的副本。参考图只准备不含路径的 PNG 文件名。这些文件该放到哪个目录还没有验证，所以加入队列仍返回 `inject_field_unknown`，说明落点尚未验证。不 POST `/prompt`，不把 `VERIFIED_INJECT_FIELDS` 当成可以提交。它保持为空。`submit_prompt` 与 `inject_verified` 仍是 false。Save/Load 参考包仍不是这次要提交的对象；不是这份参考包时返回 `pack_not_director`。
 
 参考包文件和成片目录都由宿主选择并写入授权记录（句柄 `pk_` / `od_`）。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时文件名使用 `adult_` 前缀。
 

@@ -162,6 +162,7 @@ def self_check() -> None:
     artifacts.self_check()
     _check_artifact_handoff()
     _check_host_video()
+    _check_director_inject()
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
 
@@ -1690,8 +1691,9 @@ def _check_library_protocol_fulfillment() -> None:
         if skipped.get("code") != "confirm_required" or pack_file in raw or skipped.get("pack_grant"):
             comfy_poc.fail(f"未确认的包选择不该授权：{status} {raw[:240]}")
         panels_js = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
-        if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js:
-            comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择")
+        if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js \
+                or "确认删除这个草稿任务" not in panels_js:
+            comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择，或删除没有宿主确认")
         host_choice.reset_for_tests()
         pack_before = open(pack_file, "rb").read()
         library_path = os.path.join(data_dir, "library.json")
@@ -1831,6 +1833,28 @@ def _check_library_protocol_fulfillment() -> None:
         if resource_read.get("task", {}).get("id") != resource_id or resource_updated.get("task", {}).get("fps") != 15 \
                 or resource_id not in listed_ids or "resource" in resource_listed:
             comfy_poc.fail(f"resource 读写列表不一致：{resource_read} {resource_updated} {resource_listed}")
+        if resource_created.get("task", {}).get("display_name") != "<咖啡店 01> 24帧" \
+                or resource_updated.get("task", {}).get("display_name") != "<咖啡店 01> 15帧" \
+                or resource_id in (resource_created.get("task", {}).get("display_name") or "") \
+                or vs_id in (resource_created.get("task", {}).get("display_name") or ""):
+            comfy_poc.fail(f"任务展示名没有按段标签派生：{resource_created} {resource_updated}")
+        status, named, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "update", "body": {"id": resource_id, "duration_sec": 5}},
+        })
+        if named.get("task", {}).get("display_name") != "<咖啡店 01> 5秒 15帧":
+            comfy_poc.fail(f"时长更新后展示名没有跟上：{named}")
+        stored_tasks = json.load(open(os.path.join(sandbox.DATA_DIR, "video_tasks.json"), encoding="utf-8"))
+        if "display_name" in json.dumps(stored_tasks, ensure_ascii=False):
+            comfy_poc.fail("展示名被写进了任务记录")
+        status, unnamed, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "create", "body": {
+                "image_handles": [version_id], "segment_handle": "vs_" + "ee" * 16, "fps": 24,
+            }},
+        })
+        if unnamed.get("task", {}).get("display_name") != "文案 24帧":
+            comfy_poc.fail(f"解析不到段标签时不该用句柄做标题：{unnamed}")
         import urllib.request
 
         opened = []
@@ -1847,6 +1871,10 @@ def _check_library_protocol_fulfillment() -> None:
 
         urllib.request.urlopen = _no_open
         shared_queue.run = _no_run
+        from services.tools import director
+
+        saved_fields = director.VERIFIED_INJECT_FIELDS
+        director.VERIFIED_INJECT_FIELDS = ("duration", "frame_rate", "prompt")
         try:
             status, queued, raw = post({
                 "op": "protocol_request",
@@ -1867,17 +1895,83 @@ def _check_library_protocol_fulfillment() -> None:
                 }},
             })
         finally:
+            director.VERIFIED_INJECT_FIELDS = saved_fields
             urllib.request.urlopen = saved_open
             shared_queue.run = saved_run
         if queued.get("code") != "inject_field_unknown" or batched.get("code") != "inject_field_unknown" \
                 or resource_queued.get("code") != "inject_field_unknown" \
-                or resource_batched.get("code") != "inject_field_unknown" or opened:
+                or resource_batched.get("code") != "inject_field_unknown" or opened \
+                or "落点" not in (queued.get("message") or "") or "字段尚未验证" in (queued.get("message") or ""):
             comfy_poc.fail(f"入队没有失败关闭：{queued} {batched} {resource_queued} {resource_batched} {opened}")
         if open(pack_file, "rb").read() != pack_before or "NEW-BODY-150" not in open(library_path, encoding="utf-8").read():
             comfy_poc.fail("失败关闭时改了参考包或丢掉了已写回的文案")
         if video_tasks.get("sv_panel", task_id).get("status") != "draft" \
                 or video_tasks.get("sv_panel", resource_id).get("status") != "draft":
             comfy_poc.fail("失败的入队改了任务状态")
+        output_grant.clear_audit()
+        status, unconfirmed_delete, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "delete", "body": {"id": resource_id}},
+        })
+        if unconfirmed_delete.get("code") != "confirm_required" or video_tasks.get("sv_panel", resource_id).get("id") != resource_id:
+            comfy_poc.fail(f"未确认不该删除任务：{status} {raw[:240]}")
+        if not any(item.get("op") == "delete" and item.get("ok") is False and item.get("error_code") == "confirm_required"
+                   for item in output_grant.audit_log()):
+            comfy_poc.fail(f"未确认的删除没有审计：{output_grant.audit_log()}")
+        task_path = os.path.join(sandbox.DATA_DIR, "video_tasks.json")
+        queued_tasks = json.load(open(task_path, encoding="utf-8"))
+        for item in queued_tasks["tasks"]:
+            if item.get("id") == resource_id:
+                item["status"] = "queued"
+        with open(task_path, "w", encoding="utf-8") as handle:
+            json.dump(queued_tasks, handle)
+        video_tasks.reset_for_tests()
+        status, blocked_delete, raw = post({
+            "op": "resource_request",
+            "confirmed": True,
+            "body": {"kind": "video_task_pack", "op": "delete", "body": {"id": resource_id}},
+        })
+        if blocked_delete.get("code") != "request_invalid" or "排队中" not in (blocked_delete.get("message") or "") \
+                or "已取消" in (blocked_delete.get("message") or "") \
+                or video_tasks.get("sv_panel", resource_id).get("status") != "queued":
+            comfy_poc.fail(f"排队中的任务不该被删掉：{blocked_delete}")
+        queued_tasks = json.load(open(task_path, encoding="utf-8"))
+        for item in queued_tasks["tasks"]:
+            if item.get("id") == resource_id:
+                item["status"] = "draft"
+        with open(task_path, "w", encoding="utf-8") as handle:
+            json.dump(queued_tasks, handle)
+        video_tasks.reset_for_tests()
+        status, missing_task, raw = post({
+            "op": "resource_request",
+            "confirmed": True,
+            "body": {"kind": "video_task_pack", "op": "delete", "body": {"id": "vt_" + "ab" * 16}},
+        })
+        if missing_task.get("code") != "handle_invalid" or missing_task.get("message") != "没有这个任务。":
+            comfy_poc.fail(f"缺少任务的错误不对：{missing_task}")
+        try:
+            video_tasks.delete("other_tool", resource_id)
+        except Exception as exc:
+            if getattr(exc, "code", None) != "handle_invalid":
+                comfy_poc.fail(f"别的工具不该删掉这个任务：{exc}")
+        else:
+            comfy_poc.fail("别的工具删掉了任务")
+        status, removed, raw = post({
+            "op": "resource_request",
+            "confirmed": True,
+            "body": {"kind": "video_task_pack", "op": "delete", "body": {"id": resource_id}},
+        })
+        if status != 200 or removed.get("deleted") is not True or removed.get("id") != resource_id:
+            comfy_poc.fail(f"确认后没有删除草稿：{status} {raw[:240]}")
+        try:
+            video_tasks.get("sv_panel", resource_id)
+        except Exception as exc:
+            if getattr(exc, "code", None) != "handle_invalid":
+                comfy_poc.fail(f"删除后仍能读到任务：{exc}")
+        else:
+            comfy_poc.fail("删除后任务还在")
+        if not any(item.get("op") == "delete" and item.get("ok") is True for item in output_grant.audit_log()):
+            comfy_poc.fail("删除成功没有审计")
         try:
             video_tasks.get("other_tool", task_id)
         except Exception as exc:
@@ -1908,6 +2002,123 @@ def _check_library_protocol_fulfillment() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("library protocol fulfillment ok")
+
+
+def _check_director_inject() -> None:
+    """合成 API 图上的注入：按 class_type 写字段，不提交，不改调用方原图。"""
+    import json as _json
+
+    from services.tools import director_inject
+    from services.tools.video_host import VideoError
+
+    source = open(director_inject.__file__, encoding="utf-8").read()
+    if "urlopen" in source or "urllib" in source or 'node_id == "' in source:
+        comfy_poc.fail("注入函数不该提交 Comfy，也不该写死节点号")
+    builder = {"duration": 1, "simple_prompt": "old-line", "keep_me": "stay"}
+    timeline_builder = {"duration": 1, "simple_prompt": "old-line", "other": 7}
+
+    def graph():
+        return {
+            "h3": {
+                "class_type": "MiniMaxH3Director",
+                "inputs": {
+                    "duration": 1,
+                    "frame_rate": 8,
+                    "prompt": "old-line",
+                    "width": 100,
+                    "height": 80,
+                    "builder_state": _json.dumps(builder, ensure_ascii=False),
+                    "timeline_data": {
+                        "resolution": "auto",
+                        "resolved_prompt": "old-line",
+                        "builder_state": dict(timeline_builder),
+                        "continuity": {"continuation_prompt": "old-line", "note": "keep"},
+                        "items": [
+                            {"value": "old-a.png", "duration": 3},
+                            {"value": "old-b.png", "duration": 9},
+                        ],
+                    },
+                },
+                "_meta": {"title": "fixture"},
+            },
+            "note": {"class_type": "Note", "inputs": {"text": "leave-this"}},
+        }
+
+    original = graph()
+    snapshot = _json.dumps(original, ensure_ascii=False, sort_keys=True)
+    edited = director_inject.apply_director_inject(
+        original, duration=5, frame_rate=24, prompt="fixture-line",
+        image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+    )
+    if _json.dumps(original, ensure_ascii=False, sort_keys=True) != snapshot:
+        comfy_poc.fail("注入改动了调用方原来的图")
+    node = edited["h3"]["inputs"]
+    timeline = node["timeline_data"]
+    parsed = _json.loads(node["builder_state"])
+    if node["width"] != 768 or node["height"] != 1152 or timeline["resolution"] != "auto":
+        comfy_poc.fail(f"竖图 768P 算错，或写进了 resolution：{node['width']} {node['height']} {timeline['resolution']}")
+    if timeline["items"][0]["duration"] != 3 or timeline["items"][1]["duration"] != 9:
+        comfy_poc.fail("时间轴条目的时长被改了")
+    if timeline["items"][0]["value"] != "ref-a.png" or timeline["items"][1]["value"] != "ref-b.png":
+        comfy_poc.fail(f"参考图文件名没有写上：{timeline['items']}")
+    if node["duration"] != 5 or parsed["duration"] != 5 or timeline["builder_state"]["duration"] != 5:
+        comfy_poc.fail("时长没有同步到锁定的副本")
+    if node["prompt"] != "fixture-line" or timeline["resolved_prompt"] != "fixture-line" \
+            or parsed["simple_prompt"] != "fixture-line" or timeline["builder_state"]["simple_prompt"] != "fixture-line" \
+            or timeline["continuity"]["continuation_prompt"] != "fixture-line":
+        comfy_poc.fail("提示词没有同步到锁定的副本")
+    if node["frame_rate"] != 24 or "frame_rate" in parsed or "frame_rate" in timeline["builder_state"]:
+        comfy_poc.fail("帧率不该写入嵌套副本")
+    if parsed["keep_me"] != "stay" or timeline["builder_state"]["other"] != 7 or timeline["continuity"]["note"] != "keep":
+        comfy_poc.fail("同步副本时丢掉了别的键")
+    if edited["note"]["inputs"]["text"] != "leave-this":
+        comfy_poc.fail("别的节点被改了")
+    wide = director_inject.apply_director_inject(
+        graph(), duration=5, frame_rate=24, prompt="fixture-line",
+        image_names=["ref-a.png", "ref-b.png"], width=1600, height=900,
+    )
+    if wide["h3"]["inputs"]["width"] != 1368 or wide["h3"]["inputs"]["height"] != 768:
+        comfy_poc.fail(f"横图 768P 算错：{wide['h3']['inputs']['width']} {wide['h3']['inputs']['height']}")
+    square = director_inject.resolution_768(400, 400)
+    if square != (768, 768):
+        comfy_poc.fail(f"方图不是 768x768：{square}")
+    untouched = graph()
+    before = _json.dumps(untouched, ensure_ascii=False, sort_keys=True)
+    try:
+        director_inject.apply_director_inject(
+            untouched, duration=5, frame_rate=24, prompt="fixture-line",
+            image_names=["ref-a.png", "ref-b.png"], width=600, height=0,
+        )
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"无效尺寸的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("无效尺寸仍写入了图")
+    if _json.dumps(untouched, ensure_ascii=False, sort_keys=True) != before:
+        comfy_poc.fail("失败的注入改动了原图")
+    try:
+        director_inject.apply_director_inject(
+            graph(), duration=5, frame_rate=24, prompt="fixture-line",
+            image_names=["dir/ref-a.png", "ref-b.png"], width=600, height=900,
+        )
+    except VideoError as exc:
+        if exc.code != "path_forbidden":
+            comfy_poc.fail(f"带路径的文件名错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("带路径的参考图文件名被写进去了")
+    doubled = graph()
+    doubled["other"] = {"class_type": "MiniMaxH3Director", "inputs": {}}
+    try:
+        director_inject.apply_director_inject(
+            doubled, duration=5, frame_rate=24, prompt="fixture-line",
+            image_names=["ref-a.png", "ref-b.png"], width=600, height=900,
+        )
+    except VideoError as exc:
+        if exc.code != "inject_field_unknown":
+            comfy_poc.fail(f"多个导演节点的错误码不对：{exc.code}")
+    else:
+        comfy_poc.fail("多个 MiniMaxH3Director 仍被写入")
+    print("director inject ok")
 
 
 def main() -> None:

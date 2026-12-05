@@ -1,7 +1,8 @@
 """宿主持有的出视频任务包。
 
 职责：任务是普通宿主资源，不进关键帧库，也不进调用方沙箱的库文件。
-工具经本机协议创建、读取、更新、列出和入队。入队在注入字段未验证时失败关闭。
+工具经本机协议创建、读取、更新、列出、删除和入队。
+入队因参考图文件落点尚未验证而失败关闭，不把空的注入字段名单当成可以提交。
 参数：无。本模块没有进程入口。
 返回值：无。
 副作用：在宿主数据目录写入任务记录。不提交 Comfy。
@@ -15,7 +16,6 @@ import re
 import threading
 import uuid
 
-from services.tools.director import VERIFIED_INJECT_FIELDS
 from services.tools.video_host import VideoError
 
 _SCHEMA = "mas.video_task/1"
@@ -93,13 +93,47 @@ def _save() -> None:
     os.replace(temporary, path)
 
 
+def _plain_number(value) -> str:
+    """把帧率或时长收成展示用的数字。
+
+    职责：整数不带小数点。不把句柄写进展示名。
+    参数：``value`` 是已经核对过的数字。
+    返回值：十进制文本。
+    副作用：无。
+    """
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _display_name(task: dict) -> str:
+    """在展示时派生任务名称。
+
+    职责：前半段是文案段的 ``label``。后面接时长和帧率。没有时长就省略时长。
+    解析不到标签时用「文案」，不用 ``vs_`` 句柄。不写入任务记录，也不写入 API 图。
+    参数：``task`` 是内存里的任务。
+    返回值：展示名。
+    副作用：可能读取关键帧库来解析段标签。不改库。
+    """
+    from services.tools.protocol import segment_display_label
+
+    label = segment_display_label(task.get("segment_handle"))
+    if not isinstance(label, str) or not label or task.get("segment_handle") in label:
+        label = "文案"
+    fps = _plain_number(task.get("fps"))
+    duration = task.get("duration_sec")
+    if duration is None:
+        return f"{label} {fps}帧"
+    return f"{label} {_plain_number(duration)}秒 {fps}帧"
+
+
 def _public(task: dict) -> dict:
     """交给调用方的任务视图。
 
-    职责：只有句柄和意图。没有路径、像素和文案正文。
+    职责：只有句柄、意图和派生的 ``display_name``。没有路径、像素和文案正文。
     参数：``task`` 是内存里的任务。
-    返回值：新的 dict。
-    副作用：无。
+    返回值：新的 dict。展示名不在这份返回值之外另存。
+    副作用：可能读取关键帧库。不改任务记录。
     """
     return {
         "id": task["id"],
@@ -110,6 +144,7 @@ def _public(task: dict) -> dict:
         "output_grant": task.get("output_grant"),
         "pack_grant": task.get("pack_grant"),
         "status": task["status"],
+        "display_name": _display_name(task),
     }
 
 
@@ -292,40 +327,40 @@ def list_tasks(owner: str) -> dict:
     return {"tasks": rows}
 
 
+def delete(owner: str, task_id) -> dict:
+    """删除一条草稿任务。
+
+    职责：只删这个调用方自己的、状态为 ``draft`` 的记录。排队中的任务拒绝删除，也不当成取消。
+    参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
+    返回值：``{"id", "deleted": True}``。
+    副作用：从任务表去掉这一条。找不到时抛 ``VideoError(handle_invalid)``。
+    """
+    with _lock:
+        _load()
+        task = _tasks.get(task_id) if isinstance(task_id, str) else None
+        if not isinstance(task_id, str) or not task or task.get("owner") != owner:
+            raise VideoError("handle_invalid", "没有这个任务。")
+        if task.get("status") != "draft":
+            raise VideoError("request_invalid", "只有草稿可以删除。排队中的任务不能删除，取消还没有实现。")
+        _tasks.pop(task_id, None)
+        _save()
+    return {"id": task_id, "deleted": True}
+
+
 def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
     """把任务放上共用队列。
 
-    职责：注入字段还没核对时直接失败，不提交 Comfy，不改 Director 包。
-    字段核对之后，同一条路径才会真正占队列。
+    职责：参考图文件还不知道该写到哪里，所以直接失败。不因为注入字段名单为空或非空就提交。
     参数：``owner`` 是调用方；``task_id`` 是任务或任务列表；``batch`` 表示批量。
     返回值：无。当前抛 ``VideoError(inject_field_unknown)``。
-    副作用：不打开网络。
+    副作用：不占队列，不打开网络，不改 Director 包，也不改 API 图。
     """
     ids = task_id if isinstance(task_id, list) else [task_id]
     if batch and not isinstance(task_id, list):
         raise VideoError("request_invalid", "批量入队要给任务列表。")
     for item in ids:
         get(owner, item)
-    if not VERIFIED_INJECT_FIELDS:
-        raise VideoError("inject_field_unknown", "768P、时长、参考图和提示词的包内字段尚未验证，拒绝入队。")
-    return _enqueue_on_shared_queue(batch)
-
-
-def _enqueue_on_shared_queue(batch: bool) -> dict:
-    """字段核对之后占用共用队列。
-
-    职责：和出图同一条队列。这一期即使走到这里也不提交 Comfy，也不改参考包。
-    参数：``batch`` 表示这是不是批量入队。
-    返回值：无。当前在队列任务里抛 ``VideoError(inject_field_unknown)``。
-    副作用：会占住共用队列直到任务结束。不打开网络。
-    """
-    from services.tools.comfy_queue import shared_queue
-
-    def _job():
-        kind = "批量" if batch else "单个"
-        raise VideoError("inject_field_unknown", kind + "入队的字段写入还没有接上，拒绝入队。")
-
-    return shared_queue.run("video", _job)
+    raise VideoError("inject_field_unknown", "参考图文件落点尚未验证，拒绝入队。")
 
 
 def reset_for_tests() -> None:
