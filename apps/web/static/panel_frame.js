@@ -32,8 +32,9 @@
       hostOps = new Set(Array.isArray(data.host_ops) ? data.host_ops.filter((name) => typeof name === "string") : []);
       protocolCall = new Set(Array.isArray(data.protocol_call) ? data.protocol_call.filter((name) => typeof name === "string") : []);
       start();
-    } else if (data.mas === "video-task-status" && Array.isArray(data.tasks)) {
-      window.dispatchEvent(new CustomEvent("mas-video-task-status", { detail: data.tasks }));
+    } else if (data.mas === "panel-event" && data.event === "video_task" && data.task && typeof data.task === "object") {
+      // 面板直接监听上面这条消息。这里不再改写成另一批任务，只补一条单任务事件。
+      window.dispatchEvent(new CustomEvent("mas-video-task", { detail: data.task }));
     } else if (data.mas === "panel-reply" && pending.has(data.id)) {
       const waiter = pending.get(data.id);
       pending.delete(data.id);

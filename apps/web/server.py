@@ -115,10 +115,27 @@ STATIC_BUILD = _static_build()
 _MAX_ATTACHMENT_BODY = 12_000_000
 
 
+def _bind_tool_data_dir(data_dir: str) -> str:
+    """把场景视频的任务和偏好绑到宿主数据目录。
+
+    职责：重启后仍能读到 ``video_tasks.json`` 和 ``scene_video_prefs.json``。
+    沙箱仍然不能读这个目录。面板只看句柄和显示名。
+    参数：``data_dir`` 是 ``App`` 的数据目录。
+    返回值：真实路径。
+    副作用：设置 ``sandbox.DATA_DIR``。不新增环境变量，也不放宽写文件或联网。
+    """
+    from services.tools import sandbox
+
+    real = os.path.realpath(data_dir)
+    sandbox.DATA_DIR = real
+    return real
+
+
 class App:
     def __init__(self, data_dir: str, timeout_sec: float = 120.0, storage=None, desktop_token: str | None = None):
         os.makedirs(data_dir, exist_ok=True)
         self.data_dir = data_dir
+        _bind_tool_data_dir(self.data_dir)
         # 13.A（#74）：桌面壳启动令牌。None / 空 = Web 模式，不校验；非空则无令牌请求 401。
         self.desktop_token = (desktop_token or "").strip() or None
         telemetry.configure(os.path.join(data_dir, "telemetry.jsonl"))
@@ -127,6 +144,8 @@ class App:
         self.provider = store.ProviderStore(os.path.join(data_dir, "provider.json"))
         self.tools = tool_config.ToolConfigStore(os.path.join(data_dir, "tools.json"))
         tool_config.install(self.tools)
+        # install 会把沙箱数据目录设成 tools.json 所在目录；这里再绑一次真实路径，避免被非真实路径盖掉。
+        _bind_tool_data_dir(self.data_dir)
         self.identity = store.IdentityStore(os.path.join(data_dir, "identity.json"))
         # 14.B（#79）：上下文压缩设置，非法项回退默认值。
         self.context = store.ContextSettingsStore(os.path.join(data_dir, "context.json"))

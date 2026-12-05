@@ -87,9 +87,14 @@
     return error;
   }
 
+  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph"]);
+
   async function chooseHostGrant(kind, posted, base) {
-    // 系统文件选择在宿主页面触发，不在面板 iframe 里。路径只留在宿主进程。
-    const which = kind === "pick_comfy_api_graph" ? "pick_comfy_api_graph" : "pick_output_directory";
+    // 只有选目录和选 API 图才走系统选择。读偏好不弹窗。路径只留在宿主进程。
+    if (!HOST_PICK_KINDS.has(kind)) {
+      throw choiceError(kind, "未知的宿主请求。", "request_invalid");
+    }
+    const which = kind;
     const chosen = await call("POST", "/api/host/choose", { kind: which });
     const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
     if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")
@@ -233,7 +238,9 @@
         }
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         const posted = { op: name, body: payload };
-        if (name === "host_request") return chooseHostGrant(payload.kind, posted, base);
+        if (name === "host_request" && HOST_PICK_KINDS.has(payload.kind)) {
+          return chooseHostGrant(payload.kind, posted, base);
+        }
         if (name === "resource_request" && payload.op === "delete") {
           const status = payload.body && payload.body.status;
           let text = "确认删除这条任务记录。正在生成的任务不能删除，输出目录里的成品会保留。";
@@ -372,7 +379,10 @@
       call("GET", `/api/tools/${encodeURIComponent(tool.name)}/task-status`).then((data) => {
         if (!frame.contentWindow) return;
         const tasks = data && Array.isArray(data.tasks) ? data.tasks : [];
-        frame.contentWindow.postMessage({ mas: "video-task-status", tasks }, "*");
+        for (const task of tasks) {
+          if (!task || typeof task !== "object") continue;
+          frame.contentWindow.postMessage({ mas: "panel-event", event: "video_task", task }, "*");
+        }
       }).catch(() => {});
     }, 1000);
     return () => {

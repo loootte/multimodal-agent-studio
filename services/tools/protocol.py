@@ -245,6 +245,7 @@ def fulfill_library_result(
 
     职责：``protocol`` 信封在本进程执行。``resource`` 信封写入或读出宿主持有的任务包。
     ``host_request`` 用宿主已经选好的目录或包文件记授权，回句柄和显示名。
+    ``read_task_prefs`` 只读上次的句柄和显示名，不确认，也不打开选择器。
     已授权的资源种类会补上预览或整段文字。不回路径和包正文。
     列表、已授权的读取、写回和任务草稿不逐次确认。沙箱没有交回信封时原样返回。
     参数：``caller`` 是调用方工具名；``result`` 是 ``library()`` 的返回值；``confirm`` 是宿主已经确认的标记；
@@ -304,15 +305,25 @@ def _fulfill_host_request(
     """完成一次宿主选择。
 
     职责：输出目录回 ``output_grant``。API 图回 ``graph_grant``（``ag_``）和 ``display_name``。
-    不回路径，也不回图正文。
-    参数：``request`` 是沙箱的 ``host_request``；``confirm`` 必须已确认；
-    ``host_path`` 或 ``host_choice`` 是宿主页面已经拿到的选择，不来自沙箱。
+    ``read_task_prefs`` 回上次的四个字段，不选文件。不回路径，也不回图正文。
+    参数：``request`` 是沙箱的 ``host_request``；选目录或 API 图时 ``confirm`` 必须已确认；
+    ``host_path`` 或 ``host_choice`` 是宿主页面已经拿到的选择，不来自沙箱。读偏好不用这两项。
     返回值：句柄和显示名。没有路径。
-    副作用：确认通过后写入授权记录并审计。选择号用过即丢。
+    副作用：确认通过后的选择会写入授权记录并审计。读偏好不写授权。选择号用过即丢。
     """
     from services.tools import host_choice as choices
 
     kind = request.get("kind")
+    if kind == "read_task_prefs":
+        from services.tools import video_tasks
+
+        prefs = video_tasks.read_prefs()
+        return {
+            "output_grant": prefs.get("output_grant"),
+            "output_display_name": prefs.get("output_display_name"),
+            "graph_grant": prefs.get("graph_grant"),
+            "graph_display_name": prefs.get("graph_display_name"),
+        }
     if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
         return {"error": {"code": "request_invalid", "message": "未知的宿主请求。"}}
     path = choices.take(host_choice) if host_choice else None

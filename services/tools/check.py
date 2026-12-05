@@ -166,6 +166,7 @@ def self_check() -> None:
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
     _check_referable_png_tuple()
+    _check_video_tasks_survive_reload()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -1720,7 +1721,11 @@ def _check_library_protocol_fulfillment() -> None:
         frame_js = open(os.path.join(static_dir, "panel_frame.js"), encoding="utf-8").read()
         if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js \
                 or "确认删除这个草稿任务" not in panels_js or "提交到本机 Comfy" not in panels_js \
-                or "video-task-status" not in panels_js or "mas-video-task-status" not in frame_js:
+                or 'if (name === "host_request") return chooseHostGrant' in panels_js \
+                or "HOST_PICK_KINDS" not in panels_js \
+                or 'mas: "panel-event"' not in panels_js or 'event: "video_task"' not in panels_js \
+                or "video-task-status" in panels_js \
+                or 'data.event === "video_task"' not in frame_js or "mas-video-task-status" in frame_js:
             comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择，或删除没有宿主确认")
         host_choice.reset_for_tests()
         pack_before = open(pack_file, "rb").read()
@@ -1849,6 +1854,31 @@ def _check_library_protocol_fulfillment() -> None:
         prefs_text = open(os.path.join(sandbox.DATA_DIR, "scene_video_prefs.json"), encoding="utf-8").read()
         if chosen_dir in prefs_text or "output_display_name" not in prefs_text:
             comfy_poc.fail("偏好文件记下了路径，或没有显示名")
+        opened_choices = []
+        saved_choose = host_choice.choose
+
+        def _refuse_choose(*_args, **_kwargs):
+            opened_choices.append("choose")
+            comfy_poc.fail("read_task_prefs 不该打开选择器")
+
+        host_choice.choose = _refuse_choose
+        try:
+            status, pref_view, raw = post({
+                "op": "host_request",
+                "body": {"kind": "read_task_prefs"},
+            })
+        finally:
+            host_choice.choose = saved_choose
+        pref_keys = {"output_grant", "output_display_name", "graph_grant", "graph_display_name"}
+        if status != 200 or set(pref_view) != pref_keys or opened_choices \
+                or pref_view.get("output_grant") != via_choice.get("output_grant") \
+                or pref_view.get("output_display_name") != "chosen-dir" \
+                or pref_view.get("graph_grant") != pack_grant \
+                or pref_view.get("graph_display_name") != "pack.json" \
+                or chosen_dir in raw or pack_file in raw or "confirm_required" in raw \
+                or "nodes" in raw or "/" in (pref_view.get("output_display_name") or "") \
+                or "/" in (pref_view.get("graph_display_name") or ""):
+            comfy_poc.fail(f"读偏好不该确认或带路径：{status} {raw[:300]}")
         if video_tasks.get("sv_panel", resource_id).get("image_handles") != [version_id]:
             comfy_poc.fail("新建任务没有写进宿主任务表")
         if not any(item.get("op") == "create" and item.get("ok") is True and item.get("kind") == "resource.call"
@@ -2599,6 +2629,54 @@ def _check_referable_png_tuple() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("referable png tuple ok")
+
+
+def _check_video_tasks_survive_reload() -> None:
+    """数据目录绑上之后，任务和偏好在模拟重启后还在。"""
+    import shutil
+    import tempfile
+
+    from apps.web import server
+    from services.tools import sandbox, video_tasks
+
+    root = tempfile.mkdtemp(prefix="vt-persist-")
+    saved = sandbox.DATA_DIR
+    try:
+        data = os.path.join(root, "app-data")
+        server.App(data, timeout_sec=5)
+        real = os.path.realpath(data)
+        if sandbox.DATA_DIR != real or real not in sandbox.data_dirs():
+            comfy_poc.fail(f"宿主数据目录没有绑到沙箱禁读路径：{sandbox.DATA_DIR} {real}")
+        video_tasks.reset_for_tests()
+        task = video_tasks.create("persist_tool", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+        })
+        video_tasks.remember_pref("output", "od_" + "ef" * 16, "clips")
+        video_tasks.remember_pref("graph", "ag_" + "11" * 16, "graph.json")
+        task_file = os.path.join(real, "video_tasks.json")
+        prefs_file = os.path.join(real, "scene_video_prefs.json")
+        prefs_text = open(prefs_file, encoding="utf-8").read()
+        if not os.path.isfile(task_file) or real in prefs_text or "clips" not in prefs_text or "/" in json.load(open(prefs_file, encoding="utf-8")).get("output_display_name", "x"):
+            comfy_poc.fail("任务没有落盘，或偏好里有路径")
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = None
+        server.App(data, timeout_sec=5)
+        if sandbox.DATA_DIR != real:
+            comfy_poc.fail(f"再次启动没有绑回同一数据目录：{sandbox.DATA_DIR}")
+        again = video_tasks.get("persist_tool", task["id"])
+        prefs = video_tasks.read_prefs()
+        if again.get("id") != task["id"] or again.get("status") != "draft" \
+                or prefs.get("output_grant") != "od_" + "ef" * 16 or prefs.get("output_display_name") != "clips" \
+                or prefs.get("graph_grant") != "ag_" + "11" * 16 or prefs.get("graph_display_name") != "graph.json" \
+                or "/" in (prefs.get("graph_display_name") or ""):
+            comfy_poc.fail(f"重启后任务或偏好丢了：{again} {prefs}")
+    finally:
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("video tasks survive reload ok")
 
 
 def main() -> None:
