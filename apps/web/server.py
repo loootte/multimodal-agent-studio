@@ -960,6 +960,9 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
             if len(parts) > 1 and parts[1] == "ui":  # 工具自带的网页面板（ui.panel）
                 _tool_panel_route(handler, method, name, parts[2:])
                 return
+            if len(parts) > 1 and parts[1] == "task-status" and parts[2:] == [] and method == "GET":
+                _video_task_status_route(handler, name)
+                return
             if len(parts) > 1 and parts[1] == "library" and parts[2:] == []:
                 _tool_library_route(handler, app, method, name)
                 return
@@ -1465,6 +1468,19 @@ def _tool_protocol_route(handler: BaseHTTPRequestHandler, method: str, name: str
         })
         return
     _send_json(handler, 200, result)
+
+
+def _video_task_status_route(handler: BaseHTTPRequestHandler, name: str) -> None:
+    """把这个工具的任务状态交给宿主页面。
+
+    职责：只返回公开视图。没有路径、像素、文案和图正文。面板不直接请求这条接口。
+    参数：``handler`` 是 HTTP 请求；``name`` 是工具名。
+    返回值：无。
+    副作用：可能读任务表。
+    """
+    from services.tools import video_tasks
+
+    _send_json(handler, 200, video_tasks.list_tasks(name))
 
 
 def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name: str) -> None:

@@ -159,6 +159,7 @@ def _sync_image_items(items: list, names: list[str], sizes: list[tuple[int, int]
             raise VideoError("inject_field_unknown", "参考图尺寸无效，无法写入时间轴。")
         fresh.append({
             "id": f"image-{now_ms}-{index}",
+            "type": "image",
             "enabled": True,
             "order": index,
             "slot": index,

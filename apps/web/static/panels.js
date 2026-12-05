@@ -235,16 +235,21 @@
         const posted = { op: name, body: payload };
         if (name === "host_request") return chooseHostGrant(payload.kind, posted, base);
         if (name === "resource_request" && payload.op === "delete") {
-          if (!window.confirm("确认删除这个草稿任务。排队中的任务不会取消。")) {
+          const status = payload.body && payload.body.status;
+          let text = "确认删除这条任务记录。正在生成的任务不能删除，输出目录里的成品会保留。";
+          if (status === "draft") text = "确认删除这个草稿任务。";
+          if (status === "queued") text = "确认把这条任务移出队列并删除记录。这不会取消正在生成的视频。";
+          if (status === "done" || status === "failed") text = "确认删除这条任务记录。输出目录里的成品会保留。";
+          if (!window.confirm(text)) {
             const error = new Error("这次删除需要确认。");
             error.code = "confirm_required";
             throw error;
           }
           posted.confirmed = true;
         }
-        if (name === "resource_request" && (payload.op === "enqueue" || payload.op === "enqueue_batch")) {
-          if (!window.confirm("确认把这个任务加入本机队列。像素只发给本机 Comfy。")) {
-            const error = new Error("加入队列需要确认。");
+        if (name === "resource_request" && (payload.op === "execute" || payload.op === "execute_batch")) {
+          if (!window.confirm("确认提交到本机 Comfy。像素只发给本机 Comfy。")) {
+            const error = new Error("提交到本机 Comfy 需要确认。");
             error.code = "confirm_required";
             throw error;
           }
@@ -362,7 +367,18 @@
     window.addEventListener("message", listener);
     frame.src = tool.panel.frame;
     body.append(frame);
-    return () => window.removeEventListener("message", listener);
+    const timer = window.setInterval(() => {
+      if (!frame.contentWindow) return;
+      call("GET", `/api/tools/${encodeURIComponent(tool.name)}/task-status`).then((data) => {
+        if (!frame.contentWindow) return;
+        const tasks = data && Array.isArray(data.tasks) ? data.tasks : [];
+        frame.contentWindow.postMessage({ mas: "video-task-status", tasks }, "*");
+      }).catch(() => {});
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("message", listener);
+    };
   }
 
   async function lookup(name) {

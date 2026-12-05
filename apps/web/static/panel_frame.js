@@ -32,6 +32,8 @@
       hostOps = new Set(Array.isArray(data.host_ops) ? data.host_ops.filter((name) => typeof name === "string") : []);
       protocolCall = new Set(Array.isArray(data.protocol_call) ? data.protocol_call.filter((name) => typeof name === "string") : []);
       start();
+    } else if (data.mas === "video-task-status" && Array.isArray(data.tasks)) {
+      window.dispatchEvent(new CustomEvent("mas-video-task-status", { detail: data.tasks }));
     } else if (data.mas === "panel-reply" && pending.has(data.id)) {
       const waiter = pending.get(data.id);
       pending.delete(data.id);

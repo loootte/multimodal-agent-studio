@@ -289,6 +289,24 @@ class HostGrants:
         audit("output.grant", op="grant_api_graph", ok=True, handle_kind="graph")
         return handle
 
+    def label_for(self, handle) -> str | None:
+        """给面板看的授权显示名。
+
+        职责：只返回文件夹名或文件名。没有分隔符，也不返回完整路径。
+        参数：``handle`` 是 ``od_`` 或 ``ag_`` 句柄。
+        返回值：显示名。句柄不存在时为 None。
+        副作用：无。
+        """
+        if not isinstance(handle, str):
+            return None
+        path = self._dirs.get(handle) if handle.startswith("od_") else self._packs.get(handle)
+        if not isinstance(path, str) or not path:
+            return None
+        name = os.path.basename(path.rstrip("/\\"))
+        if not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name:
+            return None
+        return name[:80]
+
     def directory(self, handle: str) -> str:
         """宿主自己解析输出目录。
 
