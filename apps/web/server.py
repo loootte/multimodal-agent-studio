@@ -1180,10 +1180,11 @@ def _tool_panel_route(handler: BaseHTTPRequestHandler, method: str, name: str, r
 
 
 def _library_pack(name: str):
-    """带库声明、且生效权限里同时有 ui 和 write_files 的 module 工具。
+    """有面板、且授权记录里有库操作的 module 工具。
 
-    职责：已安装工具走沙箱 library。内置 module 工具只有清单里声明了库操作才走这条路由，
-    调用在宿主进程里（内置代码本来就在进程内）。没有声明的内置工具仍是 404。
+    职责：打开 ``POST /api/tools/<name>/library`` 只看生效的 ``ui``，以及授权记录里的
+    ``panel_ops`` / ``host_ops``。不要求 ``write_files``。往工具数据目录写文件仍要
+    ``write_files``，由沙箱在调用时单独放行。没有这些操作的工具仍是 404。
     不 import 已安装的 tool.py。
     参数：``name`` 是工具名。
     返回值：工具包。不能走这条路由时为 None。
@@ -1192,12 +1193,12 @@ def _library_pack(name: str):
     pack = module_tools.get(name)
     if pack is None:
         return None
-    if "ui" not in pack.effective() or "write_files" not in pack.effective():
+    if "ui" not in pack.effective():
         return None
     from services.tools import packs as tool_packs
 
     lists = tool_packs.authorized_library(pack)
-    if pack.builtin and not lists["panel_ops"] and not lists["host_ops"]:
+    if not lists["panel_ops"] and not lists["host_ops"]:
         return None
     if not pack.builtin:
         from services.tools import sandbox

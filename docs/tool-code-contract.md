@@ -64,7 +64,7 @@ my_tool/
 
 调用形式是 `library({"op", "body", "revision"}, ctx)`。面板经 `api.library(op, body)` 发到 `POST /api/tools/<name>/library`。这条路由写在现有 `server._dispatch` 里，桌面令牌仍只在进路由前检查一次。路由自己记 `telemetry.record("web.request", ..., op=op)`，不记 body，不记提示词。
 
-路由只在工具同时具备生效的 `permissions.ui`、`permissions.write_files`，并且（已安装工具）沙箱能调用 `library` 时存在，否则 404。宿主不 import 已安装的 `tool.py`。内置 module 工具没有声明 `library` 时也不开放这条路由。
+路由在工具具备生效的 `permissions.ui`，并且授权记录里有 `panel_ops` 或 `host_ops` 时存在，否则 404。不要求 `write_files` 才开放这条路由。往该工具数据目录写文件仍然要 `write_files`，沙箱没这项权限就不会给数据目录。宿主不 import 已安装的 `tool.py`。内置 module 工具没有声明库操作时也不开放这条路由。
 
 ### 库操作名单（`library`）
 
@@ -130,7 +130,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 | `list_video_copy_scenes` | 按场景、再按段。每段只有句柄、`rating`、`has_text`。没有正文，没有六节标志 |
 | `get_scene_video_copy` | 同上这一段。宿主可把整段文字留下备注入；沙箱仍然只有句柄、分级和是否有字 |
 
-`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。视频文案在场景的 `video_copy`：有序的段列表，每段是 `id`（`sg_` 加 32 位小写 hex）、`rating` 和一整段 `text`。旧的六节对象读成一段，句柄用场景 id，不再把六节标志交给沙箱。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
+`picture_name` 写在关键帧上，是标识，可以给沙箱看。没有合格名称时按场内顺序用 `Picture N`。关键帧管理器保存后，段在场景的 `video_segments` 里：有序列表，每段是 `id`（`vs_` 加 32 位小写 hex）、`rating` 和一整段 `text`。宿主优先读这份列表。没有它时，才把旧的 `video_copy` 收成段：数组里的 `sg_` 句柄仍认，六节对象合成一段并用场景 id（`sc_`）。沙箱只看句柄、分级和 `has_text`，不看正文，也不看六节标志。空段和只有小节头的段不列出。注入时用这一整段，不在宿主侧把六节重新拼进包。它不是场景 `description`，也不写入版本的 `prompt`。图句柄是 `ver_` 加 32 位小写 hex。输出目录授权是 `od_` 加 32 位小写 hex。分级只用 `general` / `adult`。墨水原则：有 adult 则结果是 adult。
 
 另有两项由宿主执行，调用方的 `call` 名单里要勾上：`run_director_pack`、`write_video_output`。每次会得到文案、像素或写盘的调用都要确认，并记 gateway 审计。审计不记路径、文案正文和像素。
 
@@ -277,7 +277,7 @@ def preview(fields, ctx):
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
-| `POST /api/tools/<name>/library` | `{op, body}`。只给同时有 `ui` 和 `write_files`、且（已安装时）沙箱能调用 `library` 的工具；没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，面板库操作都不能调用。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
+| `POST /api/tools/<name>/library` | `{op, body}`。给有 `ui`、且授权记录里有库操作的工具；不因没有 `write_files` 而 404。往工具数据目录写仍要 `write_files`。没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，这条路由不存在。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
 | `POST /api/tools/<name>/protocol` | 本机 JSON-RPC（`tools/list`、`tools/call`）。白名单只读该工具授权记录的 `protocol.call`。不因此声明 `network`。像素不进响应 |
 | `POST /api/host/grants/directory`、`POST /api/host/grants/pack` | 宿主记下用户选定的目录或参考包文件，响应只有句柄，没有路径 |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |

@@ -47,7 +47,7 @@ LIBRARY_SCHEMA = "keyframe_manager.library/1"
 IMAGE_RATING = "general"
 _VERSION_ID = re.compile(r"^ver_[0-9a-f]{32}$")
 _SCENE_ID = re.compile(r"^sc_[0-9a-f]{32}$")
-_SEGMENT_ID = re.compile(r"^(?:sg|sc)_[0-9a-f]{32}$")
+_SEGMENT_ID = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
 _BLOB = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _GRANT = re.compile(r"^od_[0-9a-f]{32}$")
 _PICTURE_UNSAFE = re.compile(r"[\x00-\x1f/\\:]")
@@ -558,9 +558,10 @@ def _legacy_segment_text(copy: dict) -> str:
 def _segments(library: dict, *, with_text: bool) -> list[dict]:
     """按场景顺序、再按段顺序列出有正文的段。
 
-    职责：新格式是 ``video_copy`` 数组，每项一段长文本。旧的六节对象读成一段，正文只在宿主需要时附上。
+    职责：优先读场景上的 ``video_segments``（句柄 ``vs_``）。没有这份列表时，才回退到旧的
+    ``video_copy`` 数组或六节对象。空段和只有小节头的段不出现。正文只在宿主需要时附上。
     参数：``library`` 是库；``with_text`` 为真时行里带整段 ``text``，交给沙箱前会去掉。
-    返回值：段的列表。没有正文的段不出现。
+    返回值：段的列表。
     副作用：无。
     """
     scenes = library.get("scenes") if isinstance(library.get("scenes"), dict) else {}
@@ -570,7 +571,7 @@ def _segments(library: dict, *, with_text: bool) -> list[dict]:
         scene = scenes.get(scene_id)
         if not isinstance(scene, dict) or not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None:
             continue
-        for item in _scene_segments(scene_id, scene.get("video_copy")):
+        for item in _stored_segments(scene_id, scene):
             row = {"handle": item["handle"], "rating": item["rating"], "has_text": True}
             if with_text:
                 row["text"] = item["text"]
@@ -578,8 +579,50 @@ def _segments(library: dict, *, with_text: bool) -> list[dict]:
     return rows
 
 
+def _stored_segments(scene_id: str, scene: dict) -> list[dict]:
+    """读一个场景上已经保存的视频文案段。
+
+    职责：有 ``video_segments`` 列表就只用它。否则把旧的 ``video_copy`` 收成段。
+    参数：``scene_id`` 是场景 id；``scene`` 是场景对象。
+    返回值：含 ``handle``、``rating``、``text`` 的列表。
+    副作用：无。
+    """
+    stored = scene.get("video_segments")
+    if isinstance(stored, list):
+        return _segment_list(stored)
+    return _scene_segments(scene_id, scene.get("video_copy"))
+
+
+def _segment_list(items: list) -> list[dict]:
+    """从一段列表里取出有正文的项。
+
+    职责：句柄接受 ``vs_``、``sg_`` 和 ``sc_``。空段和只有小节头的段丢掉。
+    参数：``items`` 是 ``video_segments`` 或旧的 ``video_copy`` 数组。
+    返回值：含 ``handle``、``rating``、``text`` 的列表。
+    副作用：无。
+    """
+    found = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        handle = item.get("id") if isinstance(item.get("id"), str) else item.get("handle")
+        if not isinstance(handle, str) or _SEGMENT_ID.fullmatch(handle) is None:
+            continue
+        text = item.get("text")
+        if not isinstance(text, str):
+            text = item.get("body") if isinstance(item.get("body"), str) else ""
+        if not _segment_has_body(text):
+            continue
+        found.append({
+            "handle": handle,
+            "rating": known_rating(item.get("rating")) or "general",
+            "text": text,
+        })
+    return found
+
+
 def _scene_segments(scene_id: str, copy) -> list[dict]:
-    """从一个场景的 ``video_copy`` 取出有正文的段。
+    """从一个场景的旧 ``video_copy`` 取出有正文的段。
 
     职责：数组按原顺序。对象是旧的六节，合成一段，句柄仍用场景 id。
     参数：``scene_id`` 是场景 id；``copy`` 是库里的 ``video_copy``。
@@ -587,24 +630,7 @@ def _scene_segments(scene_id: str, copy) -> list[dict]:
     副作用：无。
     """
     if isinstance(copy, list):
-        found = []
-        for item in copy:
-            if not isinstance(item, dict):
-                continue
-            handle = item.get("id") if isinstance(item.get("id"), str) else item.get("handle")
-            if not isinstance(handle, str) or _SEGMENT_ID.fullmatch(handle) is None:
-                continue
-            text = item.get("text")
-            if not isinstance(text, str):
-                text = item.get("body") if isinstance(item.get("body"), str) else ""
-            if not _segment_has_body(text):
-                continue
-            found.append({
-                "handle": handle,
-                "rating": known_rating(item.get("rating")) or "general",
-                "text": text,
-            })
-        return found
+        return _segment_list(copy)
     if isinstance(copy, dict) and any(key in copy for key in VIDEO_COPY_SECTIONS):
         text = _legacy_segment_text(copy)
         if not _segment_has_body(text):

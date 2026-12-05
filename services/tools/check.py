@@ -162,6 +162,7 @@ def self_check() -> None:
     artifacts.self_check()
     _check_artifact_handoff()
     _check_host_video()
+    _check_library_route_without_write()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -1030,17 +1031,23 @@ def _check_host_video() -> None:
         version_id = "ver_" + "ab" * 16
         scene_id = "sc_" + "cd" * 16
         old_scene_id = "sc_" + "ef" * 16
+        kfm_scene_id = "sc_" + "12" * 16
         frame_id = "kf_" + "ef" * 16
         segment_id = "sg_" + "ab" * 16
+        vs_id = "vs_" + "ab" * 16
+        blank_id = "vs_" + "cd" * 16
+        ignored_id = "sg_" + "99" * 16
         artifact_id = "art_" + "11" * 16
         prompt = "PROMPT-SECRET-NOT-VIDEO"
         description = "DESC-NOT-COPY-150"
         copy = "COPY-TOKEN-150"
         old_section = "OLD-SECTION-TOKEN"
+        segment_body = "SEGMENT-BODY-150"
+        heads_only = "\n\n".join(key + ":" for key in protocol.VIDEO_COPY_SECTIONS)
         library = {
             "schema": protocol.LIBRARY_SCHEMA,
             "revision": 1,
-            "scene_ids": [scene_id, old_scene_id],
+            "scene_ids": [scene_id, old_scene_id, kfm_scene_id],
             "scenes": {
                 scene_id: {
                     "id": scene_id, "title": "scene", "description": description,
@@ -1061,6 +1068,15 @@ def _check_host_video() -> None:
                         "overall_soundscape": "",
                         "non_diegetic_music": "",
                     },
+                },
+                kfm_scene_id: {
+                    "id": kfm_scene_id, "title": "kfm", "description": "",
+                    "keyframe_ids": [],
+                    "video_segments": [
+                        {"id": vs_id, "rating": "adult", "text": segment_body},
+                        {"id": blank_id, "rating": "general", "text": heads_only},
+                    ],
+                    "video_copy": [{"id": ignored_id, "rating": "adult", "text": "SHOULD-NOT-LIST"}],
                 },
             },
             "keyframes": {
@@ -1112,6 +1128,7 @@ def _check_host_video() -> None:
             scenes = _call("list_video_copy_scenes", {})
             copied = _call("get_scene_video_copy", {"handle": segment_id}, confirm=True)
             old_copied = _call("get_scene_video_copy", {"handle": old_scene_id}, confirm=True)
+            saved_segment = _call("get_scene_video_copy", {"handle": vs_id}, confirm=True)
         finally:
             sandbox.run = saved_run
         denied_text = json.dumps(denied, ensure_ascii=False)
@@ -1139,9 +1156,10 @@ def _check_host_video() -> None:
             comfy_poc.fail("宿主没有按句柄解析 PNG")
         segment_rows = json.loads(scenes["result"]["content"][0]["text"])["segments"]
         scene_text = json.dumps(scenes, ensure_ascii=False)
-        if [row.get("handle") for row in segment_rows] != [segment_id, old_scene_id] \
+        if [row.get("handle") for row in segment_rows] != [segment_id, old_scene_id, vs_id] \
                 or any(set(row) != {"handle", "rating", "has_text"} or row.get("has_text") is not True for row in segment_rows) \
                 or segment_rows[0].get("rating") != "adult" or copy in scene_text or old_section in scene_text \
+                or segment_body in scene_text or "SHOULD-NOT-LIST" in scene_text or blank_id in scene_text \
                 or "sections" in scene_text or "subject_definitions" in scene_text or "simple_prompt" in scene_text:
             comfy_poc.fail(f"段列表不该带文案正文或六节标志：{scenes}")
         copy_body = json.loads(copied["result"]["content"][0]["text"])
@@ -1159,6 +1177,14 @@ def _check_host_video() -> None:
         if set(old_body) != {"handle", "rating", "has_text"} or old_body.get("has_text") is not True \
                 or old_section in old_text or "sections" in old_body or "subject_definitions" in old_text:
             comfy_poc.fail(f"旧六节文案泄漏进了沙箱：{old_body}")
+        saved_body = json.loads(saved_segment["result"]["content"][0]["text"])
+        saved_text = json.dumps(saved_body, ensure_ascii=False)
+        if set(saved_body) != {"handle", "rating", "has_text"} or saved_body.get("handle") != vs_id \
+                or saved_body.get("rating") != "adult" or saved_body.get("has_text") is not True \
+                or segment_body in saved_text:
+            comfy_poc.fail(f"已保存的 video_segments 不该把正文交给沙箱：{saved_body}")
+        if protocol.host_segment_text("kf_host_150", vs_id) != segment_body:
+            comfy_poc.fail("宿主没有读到 video_segments 里的整段文字")
         leaked_old = protocol.sandbox_result("get_scene_video_copy", {
             "handle": old_scene_id, "rating": "adult", "simple_prompt": old_section,
             "subject_definitions": old_section, "summary": "", "sections": {"subject_definitions": True},
@@ -1269,6 +1295,105 @@ def _check_host_video() -> None:
     if seen.get("kind") != "image" or seen.get("name") != "generate_image" or not generated.get("ok"):
         comfy_poc.fail(f"出图没有进入共用队列：{seen} {generated}")
     print("host video seam ok")
+
+
+def _check_library_route_without_write() -> None:
+    """没有 write_files 时，已授权的面板库操作仍然走 library 路由，但不给数据目录。"""
+    import io
+    import shutil
+    import tempfile
+
+    from services.tools import packs
+
+    root = tempfile.mkdtemp(prefix="mas-lib-route-")
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        folder = os.path.join(root, "src")
+        os.makedirs(os.path.join(folder, "ui"))
+        manifest = {
+            "schema": packs.SCHEMA, "name": "scene_read", "version": "0.1.0", "description": "只读库路由夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": False, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "只读", "panel": {"script": "ui/panel.js", "title": "只读", "mount": "dialog"}},
+            "library": {"panel_ops": ["protocol_request"], "host_ops": ["commit_version"]},
+        }
+        with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    import os\n"
+                "    return {'op': (payload or {}).get('op'), 'data': os.environ.get('MAS_TOOLPACK_DATA')}\n"
+            )
+        with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function(){});\n")
+        info = packs.inspect(folder)
+        if info["problems"] or "write_files" in info["permissions"]:
+            comfy_poc.fail(f"只读库夹具不该要求写文件：{info['problems']} {info.get('permissions')}")
+        packs.install(folder, info["accept"])
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server as web_server
+
+        pack = web_server._library_pack("scene_read")
+        if pack is None or "write_files" in pack.effective():
+            comfy_poc.fail("没有 write_files 时库路由不该关掉")
+        bare = dict(manifest)
+        bare.pop("library")
+        if web_server._library_pack("missing") is not None:
+            comfy_poc.fail("不存在的工具不该有库路由")
+        payload = json.dumps({"op": "protocol_request", "body": {"op": "list_referable_images"}}).encode("utf-8")
+
+        class _Handler:
+            def __init__(self):
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+                self.rfile = io.BytesIO(payload)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        class _Tools:
+            @staticmethod
+            def effective(_name):
+                return {}
+
+        class _App:
+            tools = _Tools()
+
+        handler = _Handler()
+        web_server._tool_library_route(handler, _App(), "POST", "scene_read")
+        body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        if handler.status != 200 or body.get("op") != "protocol_request" or body.get("data"):
+            comfy_poc.fail(f"只读库操作不该 404，也不该拿到数据目录：{handler.status} {body}")
+        host_payload = json.dumps({"op": "commit_version", "body": {}}).encode("utf-8")
+        host_handler = _Handler()
+        host_handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(host_payload))}
+        host_handler.rfile = io.BytesIO(host_payload)
+        web_server._tool_library_route(host_handler, _App(), "POST", "scene_read")
+        host_body = json.loads(host_handler.wfile.getvalue().decode("utf-8"))
+        if host_handler.status != 400 or host_body.get("code") != "host_only":
+            comfy_poc.fail(f"仅宿主操作不该因为没有 write_files 变成 404：{host_handler.status} {host_body}")
+        del bare
+    finally:
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("library route without write_files ok")
 
 
 def main() -> None:

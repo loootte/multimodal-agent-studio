@@ -8634,7 +8634,14 @@ def _library_bridge(base: str, box) -> None:
                 or "../nope.safetensors" in loras or "/root.safetensors" in loras or "a//b.safetensors" in loras \
                 or any("/" in name or "\\" in name for name in models):
             fail(f"LoRA 列表应保留相对子目录并丢掉绝对路径，模型名仍不带分隔符：{loras} {models}")
-        for path in ("/api/tools/kf_no_write/library", "/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
+        status, raw = request("POST", base + "/api/tools/kf_no_write/library", {"op": "list_scenes", "body": {}})
+        opened = json.loads(raw)
+        if status != 200 or opened.get("op") != "list_scenes" or "没有这个接口" in raw:
+            fail(f"没有 write_files 的面板库操作不该 404：{status} {raw[:240]}")
+        status, raw = request("POST", base + "/api/tools/kf_no_write/library", {"op": "commit_version", "body": {}})
+        if status != 400 or json.loads(raw).get("code") != "host_only":
+            fail(f"没有 write_files 时仅宿主操作仍应 host_only：{status} {raw[:180]}")
+        for path in ("/api/tools/kf_no_ui/library", "/api/tools/kf_no_fn/library",
                      "/api/tools/character_image/library", "/api/tools/prompt_from_image/library",
                      "/api/tools/no_such_tool/library"):
             if request("POST", base + path, {"op": "list_scenes", "body": {}})[0] != 404:
