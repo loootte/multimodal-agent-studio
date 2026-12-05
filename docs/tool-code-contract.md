@@ -66,6 +66,8 @@ my_tool/
 
 路由在工具具备生效的 `permissions.ui`，并且授权记录里有 `panel_ops` 或 `host_ops` 时存在，否则 404。不要求 `write_files` 才开放这条路由。往该工具数据目录写文件仍然要 `write_files`，沙箱没这项权限就不会给数据目录。宿主不 import 已安装的 `tool.py`。内置 module 工具没有声明库操作时也不开放这条路由。
 
+沙箱的 `protocol_request` 只交回本机协议信封，不读关键帧库。宿主收到信封后在本进程执行，再把去掉 JSON-RPC 包装的沙箱视图交回面板：`{images}` 或 `{segments}`。列表不弹确认。`get_referable_image` 和 `get_scene_video_copy` 仍要确认。`host_request` 同样由宿主完成：输出目录回 `output_grant`，Director 包只回已持有的确认。响应里没有路径、包正文、像素和文案正文。路径只由宿主页面附上，不进沙箱参数。
+
 ### 库操作名单（`library`）
 
 `tool.json` 可以多一个对象 `library`，只有两个键：

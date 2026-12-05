@@ -208,7 +208,25 @@
           throw error;
         }
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-        return call("POST", `${base}/library`, { op: name, body: payload });
+        const posted = { op: name, body: payload };
+        if (name === "host_request") {
+          const kind = payload.kind === "pick_director_pack" ? "pick_director_pack" : "pick_output_directory";
+          const label = kind === "pick_director_pack" ? "Director 包文件" : "输出目录";
+          const chosen = window.prompt(`选择${label}的本机路径。路径不会交给面板。`);
+          if (!chosen) {
+            const error = new Error("还没有选择。");
+            error.code = kind === "pick_director_pack" ? "pack_not_director" : "output_dir_not_granted";
+            throw error;
+          }
+          if (!window.confirm("确认由宿主保存这项授权。路径不会进入面板。")) {
+            const error = new Error("这次选择需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.host_path = String(chosen);
+          posted.confirmed = true;
+        }
+        return call("POST", `${base}/library`, posted);
       },
       protocol(message) {
         const msg = message && typeof message === "object" ? message : {};

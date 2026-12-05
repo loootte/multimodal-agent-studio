@@ -163,6 +163,7 @@ def self_check() -> None:
     _check_artifact_handoff()
     _check_host_video()
     _check_library_route_without_write()
+    _check_library_protocol_fulfillment()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -1394,6 +1395,238 @@ def _check_library_route_without_write() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved
         shutil.rmtree(root, ignore_errors=True)
     print("library route without write_files ok")
+
+
+def _check_library_protocol_fulfillment() -> None:
+    """library 交回的协议信封要由宿主执行，面板拿到的是 images / segments，不是信封。"""
+    import hashlib
+    import io
+    import shutil
+    import tempfile
+
+    from services.tools import packs, protocol, sandbox
+
+    root = tempfile.mkdtemp(prefix="mas-lib-proto-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        provider_src = os.path.join(root, "provider")
+        caller_src = os.path.join(root, "caller")
+        os.makedirs(os.path.join(provider_src, "ui"))
+        os.makedirs(os.path.join(caller_src, "ui"))
+        ops = list(protocol.PROVIDER_OPS)
+        provider = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.1.0", "description": "提供方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": True, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "关键帧", "panel": {"script": "ui/panel.js", "title": "关键帧", "mount": "dialog"}},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"panel_ops": ["list_scenes"], "host_ops": ["commit_version"], "protocol_ops": ops},
+        }
+        caller = {
+            "schema": packs.SCHEMA, "name": "sv_panel", "version": "0.1.0", "description": "调用方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": False, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "场景视频", "panel": {"script": "ui/panel.js", "title": "场景视频", "mount": "dialog"}},
+            "protocol": {"role": "consumer", "transport": "in_process", "network": False,
+                         "provider": "keyframe_manager", "calls": ops},
+            "library": {"panel_ops": ["protocol_request", "host_request"], "host_ops": []},
+        }
+        for folder, manifest in ((provider_src, provider), (caller_src, caller)):
+            with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+                handle.write("MASPanels.define(function(){});\n")
+        with open(os.path.join(provider_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'op': (payload or {}).get('op')}\n")
+        with open(os.path.join(caller_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    import os\n"
+                "    body = (payload or {}).get('body') or {}\n"
+                "    op = (payload or {}).get('op')\n"
+                "    saw = bool(os.environ.get('MAS_TOOLPACK_DATA'))\n"
+                "    if op == 'protocol_request':\n"
+                "        return {'saw_data': saw, 'local_resource': True, 'protocol': {\n"
+                "            'transport': 'in_process', 'network': False, 'provider': 'keyframe_manager',\n"
+                "            'op': body.get('op'), 'body': body.get('body') or {},\n"
+                "            'confirm': True, 'audit': True, 'grant': 'grant_record_only'}}\n"
+                "    if op == 'host_request':\n"
+                "        return {'saw_data': saw, 'local_resource': True, 'host_request': {\n"
+                "            'kind': body.get('kind'), 'transport': 'in_process', 'network': False,\n"
+                "            'sandbox_receives_path': False}}\n"
+                "    return {'op': op, 'saw_data': saw}\n"
+            )
+        for folder in (provider_src, caller_src):
+            info = packs.inspect(folder)
+            if info["problems"] or "network" in info["permissions"] or (
+                    folder == caller_src and "write_files" in info["permissions"]):
+                comfy_poc.fail(f"信封夹具不合格：{info['problems']} {info.get('permissions')}")
+            packs.install(folder, info["accept"])
+        png = b"\x89PNG\r\nPIXELDATA-150"
+        digest = hashlib.sha256(png).hexdigest()
+        version_id = "ver_" + "ab" * 16
+        scene_id = "sc_" + "cd" * 16
+        old_scene_id = "sc_" + "ef" * 16
+        frame_id = "kf_" + "ef" * 16
+        vs_id = "vs_" + "ab" * 16
+        blank_id = "vs_" + "cd" * 16
+        segment_body = "SEGMENT-BODY-150"
+        old_section = "OLD-SECTION-TOKEN"
+        heads_only = "\n\n".join(key + ":" for key in protocol.VIDEO_COPY_SECTIONS)
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA, "revision": 1,
+            "scene_ids": [scene_id, old_scene_id],
+            "scenes": {
+                scene_id: {
+                    "id": scene_id, "keyframe_ids": [frame_id],
+                    "video_segments": [
+                        {"id": vs_id, "rating": "adult", "text": segment_body},
+                        {"id": blank_id, "rating": "general", "text": heads_only},
+                    ],
+                },
+                old_scene_id: {
+                    "id": old_scene_id, "keyframe_ids": [],
+                    "video_copy": {
+                        "rating": "general", "subject_definitions": old_section,
+                        "summary": "", "retention_analysis": "", "detailed_description": "",
+                        "overall_soundscape": "", "non_diegetic_music": "",
+                    },
+                },
+            },
+            "keyframes": {
+                frame_id: {
+                    "id": frame_id, "scene_id": scene_id, "picture_name": "Picture 1",
+                    "version_ids": [version_id], "active_version_id": version_id,
+                },
+            },
+            "versions": {
+                version_id: {
+                    "id": version_id, "keyframe_id": frame_id, "status": "generated",
+                    "prompt": "PROMPT-SECRET-NOT-VIDEO",
+                    "image": {"blob": f"blobs/{digest}.png", "sha256": digest, "width": 768, "height": 768,
+                              "artifact_id": "art_" + "11" * 16},
+                },
+            },
+        }
+        data_dir = sandbox.pack_data_dir("keyframe_manager")
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        with open(os.path.join(data_dir, "blobs", digest + ".png"), "wb") as handle:
+            handle.write(png)
+        with open(os.path.join(data_dir, "library.json"), "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server as web_server
+
+        class _Tools:
+            @staticmethod
+            def effective(_name):
+                return {}
+
+        class _App:
+            tools = _Tools()
+
+        class _Handler:
+            def __init__(self, payload: bytes):
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+                self.rfile = io.BytesIO(payload)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        def post(document: dict):
+            raw = json.dumps(document).encode("utf-8")
+            handler = _Handler(raw)
+            web_server._tool_library_route(handler, _App(), "POST", "sv_panel")
+            text = handler.wfile.getvalue().decode("utf-8")
+            return handler.status, json.loads(text), text
+
+        status, images, raw = post({
+            "op": "protocol_request",
+            "body": {"op": "list_referable_images", "body": {}},
+        })
+        if status != 200 or not isinstance(images.get("images"), list) or "protocol" in images or "jsonrpc" in raw:
+            comfy_poc.fail(f"刷新参考图没有拿到 images 数组：{status} {raw[:400]}")
+        row = images["images"][0]
+        if row.get("handle") != version_id or row.get("picture_name") != "Picture 1" or row.get("rating") != "general" \
+                or "PIXELDATA-150" in raw or "host_resolution" in raw or "PROMPT-SECRET" in raw or "saw_data" in images:
+            comfy_poc.fail(f"参考图结果泄漏了像素、路径或信封：{raw[:400]}")
+        status, segments, raw = post({
+            "op": "protocol_request",
+            "body": {"op": "list_video_copy_scenes", "body": {}},
+        })
+        handles = [item.get("handle") for item in segments.get("segments") or []]
+        if status != 200 or handles != [vs_id, old_scene_id] or segment_body in raw or old_section in raw \
+                or "sections" in raw or "simple_prompt" in raw or blank_id in raw:
+            comfy_poc.fail(f"刷新文案段没有按 video_segments 返回：{status} {raw[:500]}")
+        if any(set(item) - {"handle", "rating", "has_text"} for item in segments["segments"]):
+            comfy_poc.fail(f"文案段沙箱视图多了字段：{segments}")
+        status, denied, raw = post({
+            "op": "protocol_request",
+            "body": {"op": "get_scene_video_copy", "body": {"handle": vs_id}},
+        })
+        if status == 200 or denied.get("code") != "confirm_required" or segment_body in raw:
+            comfy_poc.fail(f"未确认的取文案不该返回正文：{status} {raw[:300]}")
+        status, got, raw = post({
+            "op": "protocol_request",
+            "confirmed": True,
+            "body": {"op": "get_scene_video_copy", "body": {"handle": vs_id}},
+        })
+        if status != 200 or got.get("handle") != vs_id or got.get("has_text") is not True or segment_body in raw:
+            comfy_poc.fail(f"确认后的段视图仍不该带正文：{status} {raw[:300]}")
+        if protocol.host_segment_text("keyframe_manager", vs_id) != segment_body:
+            comfy_poc.fail("宿主没有留下 video_segments 的整段文字")
+        out_dir = os.path.join(root, "out")
+        os.makedirs(out_dir)
+        status, missing, raw = post({"op": "host_request", "body": {"kind": "pick_output_directory"}})
+        if missing.get("code") != "confirm_required" or out_dir in raw:
+            comfy_poc.fail(f"未确认的目录选择不该授权：{status} {raw[:240]}")
+        status, granted, raw = post({
+            "op": "host_request", "confirmed": True, "host_path": out_dir,
+            "body": {"kind": "pick_output_directory"},
+        })
+        grant = granted.get("output_grant")
+        if status != 200 or not isinstance(grant, str) or len(grant) != 35 or not grant.startswith("od_") \
+                or out_dir in raw or "path" in granted:
+            comfy_poc.fail(f"输出授权不该带路径：{status} {raw[:240]}")
+        pack_file = os.path.join(root, "pack.json")
+        with open(pack_file, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        status, held, raw = post({
+            "op": "host_request", "confirmed": True, "host_path": pack_file,
+            "body": {"kind": "pick_director_pack"},
+        })
+        if status != 200 or held.get("held") is not True or "pack" in held or pack_file in raw:
+            comfy_poc.fail(f"包确认不该带回正文或路径：{status} {raw[:240]}")
+        caller_pack = packs.find("sv_panel")
+        if caller_pack is None or "write_files" in caller_pack.effective() or "network" in caller_pack.effective():
+            comfy_poc.fail("执行信封后不该打开写文件或联网")
+    finally:
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("library protocol fulfillment ok")
 
 
 def main() -> None:

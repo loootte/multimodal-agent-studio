@@ -145,6 +145,87 @@ def sandbox_result(op: str, result: dict) -> dict:
     return _sandbox_segment(result)
 
 
+def fulfill_library_result(caller: str, result, *, confirm=None, host_path=None, grants_root: str | None = None):
+    """把沙箱交回的协议或宿主选择信封做成面板能读的结果。
+
+    职责：``protocol`` 信封在本进程执行，HTTP 结果是去掉 JSON-RPC 包装后的沙箱视图。
+    ``host_request`` 由宿主选目录或参考包，只回授权句柄或已持有的确认。不回路径、包正文、像素和文案。
+    列表操作不要求确认。沙箱没有交回信封时原样返回。
+    参数：``caller`` 是调用方工具名；``result`` 是 ``library()`` 的返回值；``confirm`` 是宿主已经确认的标记；
+    ``host_path`` 只由宿主页面提交，不进沙箱；``grants_root`` 是授权记录目录。
+    返回值：面板读取的对象，或原来的结果。
+    副作用：可能读提供方库、记授权。不把路径写进返回值。
+    """
+    if not isinstance(result, dict):
+        return result
+    envelope = result.get("protocol")
+    if isinstance(envelope, dict) and "op" in envelope:
+        op_name = envelope.get("op")
+        allowed = confirm if op_name in CONFIRM_OPS else None
+        return _panel_payload(handle(caller, result, confirm=allowed, grants_root=grants_root))
+    request = result.get("host_request")
+    if isinstance(request, dict) and request.get("kind"):
+        return _fulfill_host_request(request, confirm=confirm, host_path=host_path, grants_root=grants_root)
+    return result
+
+
+def _panel_payload(rpc: dict):
+    """去掉 JSON-RPC 包装。
+
+    职责：成功时解析 ``content`` 里的文本。失败时只留错误码和说明。
+    参数：``rpc`` 是 ``handle`` 的返回值。
+    返回值：面板对象。
+    副作用：无。
+    """
+    if not isinstance(rpc, dict):
+        return {"error": {"code": "request_invalid", "message": "协议结果不正确。"}}
+    error = rpc.get("error")
+    if isinstance(error, dict):
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        code = data.get("code") if isinstance(data.get("code"), str) else "request_invalid"
+        message = error.get("message") if isinstance(error.get("message"), str) else "协议结果不正确。"
+        return {"error": {"code": code, "message": message}}
+    content = ((rpc.get("result") or {}) if isinstance(rpc.get("result"), dict) else {}).get("content")
+    if isinstance(content, list) and content and isinstance(content[0], dict) and content[0].get("type") == "text":
+        try:
+            parsed = json.loads(content[0].get("text") or "")
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed
+    return {"error": {"code": "request_invalid", "message": "协议结果不正确。"}}
+
+
+def _fulfill_host_request(request: dict, *, confirm, host_path, grants_root: str | None) -> dict:
+    """完成一次宿主选择。
+
+    职责：输出目录回 ``output_grant``。参考包只回已由宿主持有，不回包正文和路径。
+    参数：``request`` 是沙箱的 ``host_request``；``confirm`` 必须已确认；``host_path`` 是宿主页面给出的路径。
+    返回值：没有路径的对象。
+    副作用：确认通过后写入授权记录并审计。
+    """
+    kind = request.get("kind")
+    if kind not in ("pick_output_directory", "pick_director_pack"):
+        return {"error": {"code": "request_invalid", "message": "未知的宿主请求。"}}
+    if confirm is not True:
+        output_grant.audit("output.grant", op=str(kind), ok=False, error_code="confirm_required")
+        return {"error": {"code": "confirm_required", "message": "这次选择需要确认。"}}
+    if not isinstance(host_path, str) or not host_path.strip():
+        code = "output_dir_not_granted" if kind == "pick_output_directory" else "pack_not_director"
+        output_grant.audit("output.grant", op=str(kind), ok=False, error_code=code)
+        return {"error": {"code": code, "message": "还没有选择。"}}
+    try:
+        store = output_grant.grants(grants_root)
+        if kind == "pick_output_directory":
+            grant = store.grant_directory(host_path.strip())
+            return {"output_grant": grant}
+        store.grant_pack_file(host_path.strip())
+    except VideoError as exc:
+        output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
+        return {"error": {"code": exc.code, "message": exc.message}}
+    return {"held": True}
+
+
 def handle(caller: str, message: dict, *, confirm=None, grants_root: str | None = None) -> dict:
     """处理一条本机协议调用。
 
