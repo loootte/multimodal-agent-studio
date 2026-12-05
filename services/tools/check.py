@@ -1160,7 +1160,8 @@ def _check_host_video() -> None:
         segment_rows = json.loads(scenes["result"]["content"][0]["text"])["segments"]
         scene_text = json.dumps(scenes, ensure_ascii=False)
         if [row.get("handle") for row in segment_rows] != [segment_id, old_scene_id, vs_id] \
-                or any(set(row) != {"handle", "rating", "has_text"} or row.get("has_text") is not True for row in segment_rows) \
+                or any(set(row) != {"handle", "rating", "has_text", "label"} or row.get("has_text") is not True for row in segment_rows) \
+                or [row.get("label") for row in segment_rows] != ["<scene 01>", "<old 01>", "<kfm 01>"] \
                 or segment_rows[0].get("rating") != "adult" or copy in scene_text or old_section in scene_text \
                 or segment_body in scene_text or "SHOULD-NOT-LIST" in scene_text or blank_id in scene_text \
                 or "sections" in scene_text or "subject_definitions" in scene_text or "simple_prompt" in scene_text:
@@ -1440,7 +1441,7 @@ def _check_library_protocol_fulfillment() -> None:
             "ui": {"title": "场景视频", "panel": {"script": "ui/panel.js", "title": "场景视频", "mount": "dialog"}},
             "protocol": {"role": "consumer", "transport": "in_process", "network": False,
                          "provider": "keyframe_manager", "calls": ops},
-            "library": {"panel_ops": ["protocol_request", "host_request"], "host_ops": []},
+            "library": {"panel_ops": ["protocol_request", "host_request", "resource_request"], "host_ops": []},
         }
         for folder, manifest in ((provider_src, provider), (caller_src, caller)):
             with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
@@ -1465,6 +1466,12 @@ def _check_library_protocol_fulfillment() -> None:
                 "        return {'saw_data': saw, 'local_resource': True, 'host_request': {\n"
                 "            'kind': body.get('kind'), 'transport': 'in_process', 'network': False,\n"
                 "            'sandbox_receives_path': False}}\n"
+                "    if op == 'resource_request':\n"
+                "        return {'saw_data': saw, 'local_resource': True, 'resource': {\n"
+                "            'transport': 'in_process', 'network': False, 'kind': body.get('kind'),\n"
+                "            'op': body.get('op'), 'body': body.get('body') or {},\n"
+                "            'confirm': False, 'audit': True, 'grant': 'grant_record_only',\n"
+                "            'submit_prompt': False}}\n"
                 "    return {'op': op, 'saw_data': saw}\n"
             )
         for folder in (provider_src, caller_src):
@@ -1489,14 +1496,14 @@ def _check_library_protocol_fulfillment() -> None:
             "scene_ids": [scene_id, old_scene_id],
             "scenes": {
                 scene_id: {
-                    "id": scene_id, "keyframe_ids": [frame_id],
+                    "id": scene_id, "title": "咖啡店", "keyframe_ids": [frame_id],
                     "video_segments": [
                         {"id": vs_id, "rating": "adult", "text": segment_body},
                         {"id": blank_id, "rating": "general", "text": heads_only},
                     ],
                 },
                 old_scene_id: {
-                    "id": old_scene_id, "keyframe_ids": [],
+                    "id": old_scene_id, "title": "旧场", "keyframe_ids": [],
                     "video_copy": {
                         "rating": "general", "subject_definitions": old_section,
                         "summary": "", "retention_analysis": "", "detailed_description": "",
@@ -1579,8 +1586,13 @@ def _check_library_protocol_fulfillment() -> None:
         if status != 200 or handles != [vs_id, old_scene_id] or segment_body in raw or old_section in raw \
                 or "sections" in raw or "simple_prompt" in raw or blank_id in raw:
             comfy_poc.fail(f"刷新文案段没有按 video_segments 返回：{status} {raw[:500]}")
-        if any(set(item) - {"handle", "rating", "has_text"} for item in segments["segments"]):
-            comfy_poc.fail(f"文案段沙箱视图多了字段：{segments}")
+        labels = [item.get("label") for item in segments["segments"]]
+        if any(set(item) != {"handle", "rating", "has_text", "label"} for item in segments["segments"]) \
+                or labels != ["<咖啡店 01>", "<旧场 01>"]:
+            comfy_poc.fail(f"文案段沙箱视图的展示标签不对：{segments}")
+        saved_copy = json.load(open(os.path.join(data_dir, "library.json"), encoding="utf-8"))
+        if saved_copy["scenes"][scene_id].get("video_segments") != library["scenes"][scene_id]["video_segments"]:
+            comfy_poc.fail("展示标签写进了关键帧库")
         from services.tools import output_grant
 
         output_grant.clear_audit()
@@ -1609,6 +1621,14 @@ def _check_library_protocol_fulfillment() -> None:
         })
         if blocked_task.get("code") != "protocol_not_granted":
             comfy_poc.fail(f"没有任务包授权也创建了任务：{status} {raw[:240]}")
+        status, blocked_resource, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "create", "body": {
+                "image_handles": [version_id], "segment_handle": vs_id, "fps": 24,
+            }},
+        })
+        if blocked_resource.get("code") != "protocol_not_granted" or blocked_resource.get("task"):
+            comfy_poc.fail(f"没有任务包授权也履行了 resource 信封：{status} {raw[:240]}")
         if protocol.host_segment_text("keyframe_manager", vs_id) != segment_body:
             comfy_poc.fail("宿主没有留下 video_segments 的整段文字")
         out_dir = os.path.join(root, "out")
@@ -1622,7 +1642,7 @@ def _check_library_protocol_fulfillment() -> None:
         })
         grant = granted.get("output_grant")
         if status != 200 or not isinstance(grant, str) or len(grant) != 35 or not grant.startswith("od_") \
-                or out_dir in raw or "path" in granted:
+                or granted.get("display_name") != "out" or out_dir in raw or "path" in granted or "host_path" in granted:
             comfy_poc.fail(f"输出授权不该带路径：{status} {raw[:240]}")
         pack_file = os.path.join(root, "pack.json")
         with open(pack_file, "w", encoding="utf-8") as handle:
@@ -1631,8 +1651,48 @@ def _check_library_protocol_fulfillment() -> None:
             "op": "host_request", "confirmed": True, "host_path": pack_file,
             "body": {"kind": "pick_director_pack"},
         })
-        if status != 200 or held.get("held") is not True or "pack" in held or pack_file in raw:
+        pack_grant = held.get("pack_grant")
+        if status != 200 or not isinstance(pack_grant, str) or len(pack_grant) != 35 or not pack_grant.startswith("pk_") \
+                or held.get("display_name") != "pack.json" or held.get("held") is not None or "pack" in held \
+                or pack_file in raw or "nodes" in raw:
             comfy_poc.fail(f"包确认不该带回正文或路径：{status} {raw[:240]}")
+        from services.tools import host_choice
+
+        host_choice.reset_for_tests()
+        chosen_dir = os.path.join(root, "chosen-dir")
+        os.makedirs(chosen_dir)
+
+        def _open_choice(kind):
+            return chosen_dir if kind == "pick_output_directory" else pack_file
+
+        host_choice.set_opener(_open_choice)
+        picked = host_choice.choose("pick_output_directory")
+        if picked.get("display_name") != "chosen-dir" or "path" in picked or chosen_dir in json.dumps(picked):
+            comfy_poc.fail(f"系统选择把路径交出去了：{picked}")
+        status, via_choice, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": picked["choice"],
+            "body": {"kind": "pick_output_directory"},
+        })
+        if status != 200 or not str(via_choice.get("output_grant") or "").startswith("od_") \
+                or via_choice.get("display_name") != "chosen-dir" or chosen_dir in raw:
+            comfy_poc.fail(f"选择号没有换成目录授权：{status} {raw[:240]}")
+        status, replayed, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": picked["choice"],
+            "body": {"kind": "pick_output_directory"},
+        })
+        if replayed.get("code") != "output_dir_not_granted" or chosen_dir in raw:
+            comfy_poc.fail(f"用过的选择号不该再次授权：{status} {raw[:240]}")
+        pending_pack = host_choice.choose("pick_director_pack")
+        status, skipped, raw = post({
+            "op": "host_request", "host_choice": pending_pack["choice"],
+            "body": {"kind": "pick_director_pack"},
+        })
+        if skipped.get("code") != "confirm_required" or pack_file in raw or skipped.get("pack_grant"):
+            comfy_poc.fail(f"未确认的包选择不该授权：{status} {raw[:240]}")
+        panels_js = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
+        if "window.prompt" in panels_js or "/api/host/choose" not in panels_js or "host_choice" not in panels_js:
+            comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择")
+        host_choice.reset_for_tests()
         pack_before = open(pack_file, "rb").read()
         library_path = os.path.join(data_dir, "library.json")
         caller_pack = packs.find("sv_panel")
@@ -1738,6 +1798,39 @@ def _check_library_protocol_fulfillment() -> None:
         ids = [item.get("id") for item in (listed_tasks.get("tasks") or [])]
         if updated.get("fps") != 12 or fetched_task.get("segment_handle") != vs_id or task_id not in ids:
             comfy_poc.fail(f"任务包读写不一致：{updated} {fetched_task} {listed_tasks}")
+        status, resource_created, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "create", "body": {
+                "image_handles": [version_id], "segment_handle": vs_id, "fps": 24,
+            }},
+        })
+        resource_task = resource_created.get("task") if isinstance(resource_created, dict) else None
+        resource_id = resource_task.get("id") if isinstance(resource_task, dict) else None
+        if status != 200 or "resource" in resource_created or not isinstance(resource_id, str) \
+                or not resource_id.startswith("vt_") or resource_task.get("status") != "draft" \
+                or resource_task.get("output_grant") not in (None, "") or resource_task.get("pack_grant") not in (None, ""):
+            comfy_poc.fail(f"resource 信封没有把新建任务落库：{status} {raw[:300]}")
+        if video_tasks.get("sv_panel", resource_id).get("image_handles") != [version_id]:
+            comfy_poc.fail("新建任务没有写进宿主任务表")
+        if not any(item.get("op") == "create" and item.get("ok") is True and item.get("kind") == "resource.call"
+                   for item in output_grant.audit_log()):
+            comfy_poc.fail(f"新建任务没有审计：{output_grant.audit_log()}")
+        status, resource_read, raw = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "read", "body": {"id": resource_id}},
+        })
+        status, resource_updated, raw_updated = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "update", "body": {"id": resource_id, "fps": 15}},
+        })
+        status, resource_listed, raw_listed = post({
+            "op": "resource_request",
+            "body": {"kind": "video_task_pack", "op": "list", "body": {}},
+        })
+        listed_ids = [item.get("id") for item in (resource_listed.get("tasks") or [])]
+        if resource_read.get("task", {}).get("id") != resource_id or resource_updated.get("task", {}).get("fps") != 15 \
+                or resource_id not in listed_ids or "resource" in resource_listed:
+            comfy_poc.fail(f"resource 读写列表不一致：{resource_read} {resource_updated} {resource_listed}")
         import urllib.request
 
         opened = []
@@ -1763,14 +1856,27 @@ def _check_library_protocol_fulfillment() -> None:
                 "op": "protocol_request",
                 "body": {"op": "enqueue_video_task_batch", "body": {"ids": [task_id]}},
             })
+            status, resource_queued, raw_resource = post({
+                "op": "resource_request",
+                "body": {"kind": "video_task_pack", "op": "enqueue", "body": {"id": resource_id}},
+            })
+            status, resource_batched, raw_resource_batch = post({
+                "op": "resource_request",
+                "body": {"kind": "video_task_pack", "op": "enqueue_batch", "body": {
+                    "tasks": [{"id": resource_id}],
+                }},
+            })
         finally:
             urllib.request.urlopen = saved_open
             shared_queue.run = saved_run
-        if queued.get("code") != "inject_field_unknown" or batched.get("code") != "inject_field_unknown" or opened:
-            comfy_poc.fail(f"入队没有失败关闭：{queued} {batched} {opened}")
+        if queued.get("code") != "inject_field_unknown" or batched.get("code") != "inject_field_unknown" \
+                or resource_queued.get("code") != "inject_field_unknown" \
+                or resource_batched.get("code") != "inject_field_unknown" or opened:
+            comfy_poc.fail(f"入队没有失败关闭：{queued} {batched} {resource_queued} {resource_batched} {opened}")
         if open(pack_file, "rb").read() != pack_before or "NEW-BODY-150" not in open(library_path, encoding="utf-8").read():
             comfy_poc.fail("失败关闭时改了参考包或丢掉了已写回的文案")
-        if video_tasks.get("sv_panel", task_id).get("status") != "draft":
+        if video_tasks.get("sv_panel", task_id).get("status") != "draft" \
+                or video_tasks.get("sv_panel", resource_id).get("status") != "draft":
             comfy_poc.fail("失败的入队改了任务状态")
         try:
             video_tasks.get("other_tool", task_id)
@@ -1792,6 +1898,9 @@ def _check_library_protocol_fulfillment() -> None:
         if caller_pack is None or "write_files" in caller_pack.effective() or "network" in caller_pack.effective():
             comfy_poc.fail("执行信封后不该打开写文件或联网")
     finally:
+        from services.tools import host_choice
+
+        host_choice.reset_for_tests()
         sandbox.DATA_DIR = saved_data
         if saved_packs is None:
             os.environ.pop("MAS_TOOLPACKS_DIR", None)

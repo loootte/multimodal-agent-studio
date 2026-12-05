@@ -113,6 +113,20 @@ def _public(task: dict) -> dict:
     }
 
 
+def _required_images(value) -> list[str]:
+    """取出新建任务时已选的参考图。
+
+    职责：至少一张，顺序保留。输出目录和包授权不在这里要求。
+    参数：``value`` 是图片句柄列表。
+    返回值：句柄列表。
+    副作用：空列表或句柄不合格时抛 ``VideoError``。
+    """
+    found = _handles(value if isinstance(value, list) else None, _IMAGE, "图片句柄不正确。")
+    if not found:
+        raise VideoError("request_invalid", "任务要按顺序选择参考图。")
+    return found
+
+
 def _handles(value, pattern, label: str) -> list[str]:
     """检查一串句柄。
 
@@ -189,7 +203,7 @@ def create(owner: str, body: dict) -> dict:
     task = {
         "id": _ID + uuid.uuid4().hex,
         "owner": owner,
-        "image_handles": _handles(body.get("image_handles") or [], _IMAGE, "图片句柄不正确。"),
+        "image_handles": _required_images(body.get("image_handles")),
         "segment_handle": _one(body.get("segment_handle"), _SEGMENT, "段句柄不正确。"),
         "fps": _fps(body.get("fps")),
         "duration_sec": _duration(body.get("duration_sec")),

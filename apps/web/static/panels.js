@@ -81,6 +81,30 @@
     hostNote.hidden = !text;
   }
 
+  function choiceError(kind, message, code) {
+    const error = new Error(message);
+    error.code = code || (kind === "pick_director_pack" ? "pack_not_director" : "output_dir_not_granted");
+    return error;
+  }
+
+  async function chooseHostGrant(kind, posted, base) {
+    // 系统文件选择在宿主页面触发，不在面板 iframe 里。路径只留在宿主进程。
+    const which = kind === "pick_director_pack" ? "pick_director_pack" : "pick_output_directory";
+    const chosen = await call("POST", "/api/host/choose", { kind: which });
+    const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
+    if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")
+        || chosen.path || chosen.host_path) {
+      throw choiceError(which, "还没有选择。");
+    }
+    if (!window.confirm("确认由宿主保存这项授权。路径不会进入面板。")) {
+      await call("POST", "/api/host/choose/cancel", { choice: chosen.choice }).catch(() => {});
+      throw choiceError(which, "这次选择需要确认。", "confirm_required");
+    }
+    posted.host_choice = chosen.choice;
+    posted.confirmed = true;
+    return call("POST", `${base}/library`, posted);
+  }
+
   function characterPayload(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     let copy;
@@ -209,23 +233,7 @@
         }
         const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         const posted = { op: name, body: payload };
-        if (name === "host_request") {
-          const kind = payload.kind === "pick_director_pack" ? "pick_director_pack" : "pick_output_directory";
-          const label = kind === "pick_director_pack" ? "Director 包文件" : "输出目录";
-          const chosen = window.prompt(`选择${label}的本机路径。路径不会交给面板。`);
-          if (!chosen) {
-            const error = new Error("还没有选择。");
-            error.code = kind === "pick_director_pack" ? "pack_not_director" : "output_dir_not_granted";
-            throw error;
-          }
-          if (!window.confirm("确认由宿主保存这项授权。路径不会进入面板。")) {
-            const error = new Error("这次选择需要确认。");
-            error.code = "confirm_required";
-            throw error;
-          }
-          posted.host_path = String(chosen);
-          posted.confirmed = true;
-        }
+        if (name === "host_request") return chooseHostGrant(payload.kind, posted, base);
         return call("POST", `${base}/library`, posted);
       },
       protocol(message) {

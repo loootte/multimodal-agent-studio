@@ -942,6 +942,12 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
         if path == "/api/agents" or path.startswith("/api/agents/"):
             _agent_route(handler, method, path)
             return
+        if path == "/api/host/choose" and method == "POST":
+            _host_choose_route(handler)
+            return
+        if path == "/api/host/choose/cancel" and method == "POST":
+            _host_choose_cancel_route(handler)
+            return
         if path in ("/api/host/grants/directory", "/api/host/grants/pack") and method == "POST":
             _host_grant_route(handler, path.rsplit("/", 1)[-1])
             return
@@ -1347,6 +1353,41 @@ def _without_data_urls(value, *, keep_host_preview: bool = False):
     return value
 
 
+def _host_choose_route(handler: BaseHTTPRequestHandler) -> None:
+    """宿主页面弹出系统文件选择，只回选择号和显示名。
+
+    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框。路径留在宿主进程。
+    参数：``handler`` 是 HTTP 请求，正文只有 ``kind``。
+    返回值：无。
+    副作用：可能弹出系统对话框，并暂存路径。响应里没有路径。
+    """
+    from services.tools.host_choice import choose
+    from services.tools.video_host import VideoError
+
+    body = _read_json(handler)
+    try:
+        chosen = choose(body.get("kind") if isinstance(body, dict) else None)
+    except VideoError as exc:
+        _send_json(handler, 400, {"code": exc.code, "message": exc.message})
+        return
+    _send_json(handler, 200, chosen)
+
+
+def _host_choose_cancel_route(handler: BaseHTTPRequestHandler) -> None:
+    """放弃一次还没确认的系统选择。
+
+    职责：删掉暂存的路径。响应里没有路径。
+    参数：``handler`` 的正文带 ``choice``。
+    返回值：无。
+    副作用：丢掉这条选择。
+    """
+    from services.tools.host_choice import drop
+
+    body = _read_json(handler)
+    drop(body.get("choice") if isinstance(body, dict) else None)
+    _send_json(handler, 200, {"ok": True})
+
+
 def _host_grant_route(handler: BaseHTTPRequestHandler, kind: str) -> None:
     """宿主收下用户选定的目录或参考包，只回句柄。
 
@@ -1479,7 +1520,12 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         })
         return
     result = chat_run._library_call(pack, app, op, raw_body, revision=revision)
-    if isinstance(result, dict) and (isinstance(result.get("protocol"), dict) or isinstance(result.get("host_request"), dict)):
+    envelope = isinstance(result, dict) and (
+        isinstance(result.get("protocol"), dict)
+        or isinstance(result.get("host_request"), dict)
+        or isinstance(result.get("resource"), dict)
+    )
+    if envelope:
         from services.tools import protocol as host_protocol
 
         result = _without_data_urls(result)
@@ -1487,6 +1533,7 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
             pack.name, result,
             confirm=True if body.get("confirmed") is True else None,
             host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
+            host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
         )
         if isinstance(result, dict):
             result = _without_data_urls(result, keep_host_preview=True)

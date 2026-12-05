@@ -5,7 +5,7 @@
 交给调用方沙箱之前去掉 ``host_resolution``、文案正文、像素、data URL 和 blob 键。
 参数：无。本模块没有进程入口。
 返回值：无。
-副作用：可能读提供方数据目录里的 ``library.json`` 和 blob。不打开网络，不改库文件。
+副作用：可能读提供方数据目录里的 ``library.json`` 和 blob，并写回已授权的文案段。不打开网络。
 """
 
 from __future__ import annotations
@@ -170,20 +170,23 @@ def sandbox_result(op: str, result: dict) -> dict:
         rows = result.get("segments") if isinstance(result.get("segments"), list) else None
         if rows is None:
             rows = result.get("scenes") if isinstance(result.get("scenes"), list) else []
-        return {"segments": [_sandbox_segment(row) for row in rows if isinstance(row, dict)]}
+        return {"segments": [_sandbox_segment(row, with_label=True) for row in rows if isinstance(row, dict)]}
     return _sandbox_segment(result)
 
 
-def fulfill_library_result(caller: str, result, *, confirm=None, host_path=None, grants_root: str | None = None):
-    """把沙箱交回的协议或宿主选择信封做成面板能读的结果。
+def fulfill_library_result(
+    caller: str, result, *, confirm=None, host_path=None, host_choice=None, grants_root: str | None = None,
+):
+    """把沙箱交回的信封做成面板能读的结果。
 
-    职责：``protocol`` 信封在本进程执行，HTTP 结果是去掉 JSON-RPC 包装后的对象。
-    已授权的资源种类会在这里补上预览或整段文字。``host_request`` 由宿主选目录或参考包，只回授权句柄或已持有的确认。
-    不回路径和包正文。列表、已授权的读取和写回不逐次确认。沙箱没有交回信封时原样返回。
+    职责：``protocol`` 信封在本进程执行。``resource`` 信封写入或读出宿主持有的任务包。
+    ``host_request`` 用宿主已经选好的目录或包文件记授权，回句柄和显示名。
+    已授权的资源种类会补上预览或整段文字。不回路径和包正文。
+    列表、已授权的读取、写回和任务草稿不逐次确认。沙箱没有交回信封时原样返回。
     参数：``caller`` 是调用方工具名；``result`` 是 ``library()`` 的返回值；``confirm`` 是宿主已经确认的标记；
-    ``host_path`` 只由宿主页面提交，不进沙箱；``grants_root`` 是授权记录目录。
+    ``host_path`` 或 ``host_choice`` 只由宿主页面提交，不进沙箱；``grants_root`` 是授权记录目录。
     返回值：面板读取的对象，或原来的结果。
-    副作用：可能读提供方库、记授权。不把路径写进返回值。
+    副作用：可能读提供方库、写任务表、记授权。不把路径写进返回值。
     """
     if not isinstance(result, dict):
         return result
@@ -193,9 +196,14 @@ def fulfill_library_result(caller: str, result, *, confirm=None, host_path=None,
         allowed = confirm if op_name in CONFIRM_OPS else None
         parsed = _panel_payload(handle(caller, result, confirm=allowed, grants_root=grants_root))
         return _apply_resource_view(caller, op_name if isinstance(op_name, str) else "", parsed)
+    resource = result.get("resource")
+    if isinstance(resource, dict) and resource.get("kind"):
+        return _fulfill_resource(caller, resource)
     request = result.get("host_request")
     if isinstance(request, dict) and request.get("kind"):
-        return _fulfill_host_request(request, confirm=confirm, host_path=host_path, grants_root=grants_root)
+        return _fulfill_host_request(
+            request, confirm=confirm, host_path=host_path, host_choice=host_choice, grants_root=grants_root,
+        )
     return result
 
 
@@ -226,34 +234,92 @@ def _panel_payload(rpc: dict):
     return {"error": {"code": "request_invalid", "message": "协议结果不正确。"}}
 
 
-def _fulfill_host_request(request: dict, *, confirm, host_path, grants_root: str | None) -> dict:
+def _fulfill_host_request(
+    request: dict, *, confirm, host_path, host_choice, grants_root: str | None,
+) -> dict:
     """完成一次宿主选择。
 
-    职责：输出目录回 ``output_grant``。参考包只回已由宿主持有，不回包正文和路径。
-    参数：``request`` 是沙箱的 ``host_request``；``confirm`` 必须已确认；``host_path`` 是宿主页面给出的路径。
-    返回值：没有路径的对象。
-    副作用：确认通过后写入授权记录并审计。
+    职责：输出目录回 ``output_grant``。参考包回 ``pack_grant``（``pk_``）。
+    两者都带不含完整路径的 ``display_name``。不回包正文。
+    参数：``request`` 是沙箱的 ``host_request``；``confirm`` 必须已确认；
+    ``host_path`` 或 ``host_choice`` 是宿主页面已经拿到的选择，不来自沙箱。
+    返回值：句柄和显示名。没有路径。
+    副作用：确认通过后写入授权记录并审计。选择号用过即丢。
     """
+    from services.tools import host_choice as choices
+
     kind = request.get("kind")
     if kind not in ("pick_output_directory", "pick_director_pack"):
         return {"error": {"code": "request_invalid", "message": "未知的宿主请求。"}}
+    path = choices.take(host_choice) if host_choice else None
+    if path is None and isinstance(host_path, str) and host_path.strip():
+        path = host_path.strip()
     if confirm is not True:
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code="confirm_required")
         return {"error": {"code": "confirm_required", "message": "这次选择需要确认。"}}
-    if not isinstance(host_path, str) or not host_path.strip():
+    if not isinstance(path, str) or not path.strip():
         code = "output_dir_not_granted" if kind == "pick_output_directory" else "pack_not_director"
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=code)
         return {"error": {"code": code, "message": "还没有选择。"}}
+    name = choices.display_name(path)
+    if not name:
+        code = "path_forbidden"
+        output_grant.audit("output.grant", op=str(kind), ok=False, error_code=code)
+        return {"error": {"code": code, "message": "选择结果没有可以显示的名字。"}}
     try:
         store = output_grant.grants(grants_root)
         if kind == "pick_output_directory":
-            grant = store.grant_directory(host_path.strip())
-            return {"output_grant": grant}
-        store.grant_pack_file(host_path.strip())
+            grant = store.grant_directory(path.strip())
+            return {"output_grant": grant, "display_name": name}
+        grant = store.grant_pack_file(path.strip())
     except VideoError as exc:
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}
-    return {"held": True}
+    return {"pack_grant": grant, "display_name": name}
+
+
+def _fulfill_resource(caller: str, resource: dict) -> dict:
+    """履行一项宿主持有的资源。
+
+    职责：``video_task_pack`` 的创建、读取、更新和列表写入任务表并回 ``vt_`` 视图。
+    入队在注入字段未验证时失败关闭。草稿可以先不带输出目录和包授权。
+    参数：``caller`` 是调用方；``resource`` 是沙箱的 ``resource`` 信封。
+    返回值：任务视图，或错误对象。没有路径和包正文。
+    副作用：可能写任务文件。不提交 Comfy，不改 Director 包。每次都记审计。
+    """
+    from services.tools import video_tasks
+
+    kind = resource.get("kind")
+    op_name = resource.get("op") if isinstance(resource.get("op"), str) else ""
+    body = resource.get("body") if isinstance(resource.get("body"), dict) else {}
+    if kind != "video_task_pack" or op_name not in ("create", "read", "update", "list", "enqueue", "enqueue_batch"):
+        return {"error": {"code": "request_invalid", "message": "未知的资源请求。"}}
+    if not _has_resource(caller, "video_task_pack"):
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="protocol_not_granted")
+        return {"error": {"code": "protocol_not_granted", "message": "没有任务包授权。重新安装并勾选之后才会生效。"}}
+    try:
+        if op_name == "create":
+            result = {"task": video_tasks.create(caller, body)}
+        elif op_name == "read":
+            result = {"task": video_tasks.get(caller, body.get("id"))}
+        elif op_name == "update":
+            result = {"task": video_tasks.update(caller, body)}
+        elif op_name == "list":
+            result = video_tasks.list_tasks(caller)
+        elif op_name == "enqueue":
+            video_tasks.enqueue(caller, body.get("id"), batch=False)
+            result = {}
+        else:
+            tasks = body.get("tasks") if isinstance(body.get("tasks"), list) else None
+            if not isinstance(tasks, list):
+                raise VideoError("request_invalid", "批量入队要给任务列表。")
+            video_tasks.enqueue(caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True)
+            result = {}
+    except VideoError as exc:
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
+        return {"error": {"code": exc.code, "message": exc.message}}
+    output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
+    return result
 
 
 def handle(caller: str, message: dict, *, confirm=None, grants_root: str | None = None) -> dict:
@@ -835,8 +901,12 @@ def _segments(library: dict, *, with_text: bool) -> list[dict]:
         scene = scenes.get(scene_id)
         if not isinstance(scene, dict) or not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None:
             continue
+        title = _scene_title(scene)
+        index = 0
         for item in _stored_segments(scene_id, scene):
+            index += 1
             row = {"handle": item["handle"], "rating": item["rating"], "has_text": True}
+            row["label"] = _segment_label(title, index)
             if with_text:
                 row["text"] = item["text"]
             rows.append(row)
@@ -958,16 +1028,47 @@ def _sandbox_image(row: dict) -> dict:
     }
 
 
-def _sandbox_segment(row: dict) -> dict:
+def _scene_title(scene: dict) -> str:
+    """取出场景标题，供展示标签使用。
+
+    职责：只用 ``scene.title``。不改用户文案，也不把标题写回库。
+    参数：``scene`` 是场景对象。
+    返回值：压成一行的标题。没有标题时是空字符串。
+    副作用：无。
+    """
+    title = scene.get("title") if isinstance(scene, dict) else None
+    if not isinstance(title, str):
+        return ""
+    return " ".join(title.replace("<", " ").replace(">", " ").split())[:80]
+
+
+def _segment_label(title: str, index: int) -> str:
+    """做成一段的展示标签。
+
+    职责：形状是 ``<{场景标题} {两位序号}>``。序号从 01 起，只数本场有正文的段。
+    这不是提示词标记，也不写入 ``video_segments``。
+    参数：``title`` 是场景标题；``index`` 是本场序号，从 1 起。
+    返回值：展示标签。
+    副作用：无。
+    """
+    return f"<{title} {index:02d}>"
+
+
+def _sandbox_segment(row: dict, *, with_label: bool = False) -> dict:
     """沙箱可以留下的一段视频文案。
 
-    职责：只留句柄、分级和是否有正文。不留六节标志，不留正文，不留 ``simple_prompt``。
-    参数：``row`` 是宿主侧的一段，或仍带旧六节字段的对象。
+    职责：留句柄、分级和是否有正文。列表再带宿主派生的 ``label``。
+    不留六节标志，不留正文，不留 ``simple_prompt``。
+    参数：``row`` 是宿主侧的一段；``with_label`` 为真时附上展示标签。
     返回值：新的 dict。
     副作用：无。
     """
     rating = known_rating(row.get("rating")) or "general"
-    return {"handle": row.get("handle"), "rating": ink(rating), "has_text": _row_has_text(row)}
+    viewed = {"handle": row.get("handle"), "rating": ink(rating), "has_text": _row_has_text(row)}
+    label = row.get("label")
+    if with_label and isinstance(label, str) and label.startswith("<") and label.endswith(">") and "\n" not in label:
+        viewed["label"] = label
+    return viewed
 
 
 def _row_has_text(row: dict) -> bool:
