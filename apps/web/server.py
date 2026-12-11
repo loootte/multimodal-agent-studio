@@ -77,7 +77,11 @@ _LIBRARY_DATA_URL_MAX = 12 * 1024 * 1024
 _HOST_DIRECT_OPS = frozenset({"assets"})
 _BLOB_NAME = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _PNG_MAX = 8 * 1024 * 1024
-_PREVIEW_KINDS = frozenset({"full", "thumb"})
+_PREVIEW_KINDS = frozenset({"full", "thumb", "video"})
+_VIDEO_PREVIEW_MAX = 6 * 1024 * 1024
+_VIDEO_DATA_MIMES = frozenset({
+    "video/mp4", "video/webm", "video/x-matroska", "video/quicktime", "video/x-msvideo",
+})
 
 
 def _static_build() -> str:
@@ -1293,6 +1297,27 @@ def _data_url_size(url) -> int | None:
         return None
 
 
+def _video_data_url_size(url) -> int | None:
+    """量一条成片 data URL 解码后的字节数。
+
+    职责：只认 ``data:video/...;base64,``。其它媒体不算成片预览。
+    参数：``url`` 是候选 data URL。
+    返回值：字节数。不合格时为 None。
+    副作用：无。
+    """
+    if not isinstance(url, str) or ";base64," not in url:
+        return None
+    head, _, payload = url.partition(";base64,")
+    if not head.startswith("data:"):
+        return None
+    if head[len("data:"):] not in _VIDEO_DATA_MIMES:
+        return None
+    try:
+        return len(base64.b64decode(payload, validate=True))
+    except (ValueError, TypeError):
+        return None
+
+
 def _is_preview_marker(value) -> bool:
     """这个对象是不是「请宿主贴预览」的标记。
 
@@ -1327,8 +1352,12 @@ def _library_preview_budget(result: dict) -> tuple[dict, bool, bool]:
             exempt = False
             if isinstance(url, str) and url:
                 kind = value.get("preview")
-                size = _data_url_size(url)
-                limit = _PNG_MAX if kind == "full" else _thumb_limit()
+                if kind == "video":
+                    size = _video_data_url_size(url)
+                    limit = _VIDEO_PREVIEW_MAX
+                else:
+                    size = _data_url_size(url)
+                    limit = _PNG_MAX if kind == "full" else _thumb_limit()
                 if kind == "full" and state["fulls"] >= 1:
                     exempt = False
                 else:
@@ -1387,8 +1416,10 @@ def _host_choose_route(handler: BaseHTTPRequestHandler) -> None:
     from services.tools.video_host import VideoError
 
     body = _read_json(handler)
+    kind = body.get("kind") if isinstance(body, dict) else None
+    replace = isinstance(body, dict) and body.get("replace") is True
     try:
-        chosen = choose(body.get("kind") if isinstance(body, dict) else None)
+        chosen = choose(kind, reuse=kind == "pick_output_directory" and not replace)
     except VideoError as exc:
         _send_json(handler, 400, {"code": exc.code, "message": exc.message})
         return

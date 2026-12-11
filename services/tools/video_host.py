@@ -60,6 +60,7 @@ VIDEO_ERRORS = (
     "blob_unreadable",
     "library_unreadable",
     "protocol_not_implemented",
+    "preview_unavailable",
 )
 
 RATINGS = ("general", "adult")

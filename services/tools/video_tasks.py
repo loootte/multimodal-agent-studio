@@ -349,6 +349,134 @@ def list_tasks(owner: str) -> dict:
     return {"tasks": rows}
 
 
+def note_output_name(owner: str, task_id: str, name: str) -> None:
+    """记下已经拷进授权目录的文件名。
+
+    职责：只留文件名，不留目录。公开视图不带这个字段。删除任务时也不删文件。
+    参数：``owner`` 是调用方；``task_id`` 是任务；``name`` 是文件名。
+    返回值：无。
+    副作用：写任务表。名字不合格或任务不在时什么都不做。
+    """
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        return
+    with _lock:
+        _load()
+        task = _tasks.get(task_id)
+        if not task or task.get("owner") != owner:
+            return
+        task["output_name"] = name[:180]
+        _save()
+
+
+def task_preview(owner: str, task_id) -> dict:
+    """给面板的成片预览。
+
+    职责：只对 ``done`` 且文件已经在授权目录里的任务。返回 data URL，没有路径。
+    文件不在、还没完成、或太大时失败关闭。不读 Comfy 的输出目录。
+    参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
+    返回值：带 ``preview``、``host_preview``、``media``、``data_url`` 的对象。
+    副作用：读取授权目录里的一个文件。
+    """
+    import base64
+
+    from services.tools.output_grant import grants
+
+    raw = _load_owned(owner, task_id)
+    if raw.get("status") != "done":
+        raise VideoError("preview_unavailable", "只有已经拷进授权目录的成片可以预览。")
+    directory = grants().directory(raw.get("output_grant"))
+    path = _locate_copied(directory, raw)
+    if path is None:
+        raise VideoError("preview_unavailable", "授权目录里还没有这组成片。")
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise VideoError("preview_unavailable", "授权目录里还没有这组成片。") from exc
+    if size <= 0 or size > _PREVIEW_MAX:
+        raise VideoError("preview_unavailable", "这组成片太大，面板里放不下预览。")
+    ext = os.path.splitext(path)[1].lower()
+    media = _VIDEO_MIME.get(ext)
+    if not media:
+        raise VideoError("preview_unavailable", "这组成片不是可以在面板里播放的视频。")
+    try:
+        with open(path, "rb") as handle:
+            payload = handle.read()
+    except OSError as exc:
+        raise VideoError("preview_unavailable", "授权目录里还没有这组成片。") from exc
+    if len(payload) > _PREVIEW_MAX:
+        raise VideoError("preview_unavailable", "这组成片太大，面板里放不下预览。")
+    return {
+        "id": raw["id"],
+        "preview": "video",
+        "host_preview": True,
+        "media": media,
+        "data_url": "data:" + media + ";base64," + base64.b64encode(payload).decode("ascii"),
+    }
+
+
+_PREVIEW_MAX = 6 * 1024 * 1024
+_VIDEO_MIME = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".m4v": "video/mp4",
+    ".avi": "video/x-msvideo",
+}
+
+
+def _locate_copied(directory: str, task: dict) -> str | None:
+    """在授权目录里找到这次拷进去的成品。
+
+    职责：先用记下的文件名。没有时只在这个目录的第一层按展示名主干对扩展名。
+    不进入子目录，也不读 Comfy 的输出目录。
+    参数：``directory`` 是授权目录；``task`` 是任务记录。
+    返回值：文件的真实路径。没有时为 None。
+    副作用：可能列出授权目录的第一层。
+    """
+    real_dir = os.path.realpath(directory)
+    named = task.get("output_name")
+    if isinstance(named, str):
+        found = _file_in_dir(real_dir, named)
+        if found:
+            return found
+    from services.tools.video_run import product_stem
+
+    try:
+        stem = product_stem(_display_name(task))
+    except VideoError:
+        return None
+    try:
+        names = os.listdir(real_dir)
+    except OSError:
+        return None
+    matches = []
+    for name in names:
+        if not isinstance(name, str) or not name.startswith(stem + "."):
+            continue
+        path = _file_in_dir(real_dir, name)
+        if path:
+            matches.append(path)
+    matches.sort(key=lambda path: (0 if os.path.splitext(path)[1].lower() in _VIDEO_MIME else 1, path))
+    return matches[0] if matches else None
+
+
+def _file_in_dir(real_dir: str, name: str) -> str | None:
+    """确认文件名落在授权目录里面。
+
+    职责：拒绝分隔符和 ``..``。符号链接解析后仍必须在这个目录。
+    参数：``real_dir`` 是授权目录的真实路径；``name`` 是文件名。
+    返回值：真实路径。不合格时为 None。
+    副作用：无。
+    """
+    if not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        return None
+    path = os.path.realpath(os.path.join(real_dir, name))
+    if os.path.dirname(path) != real_dir or not os.path.isfile(path):
+        return None
+    return path
+
+
 def delete(owner: str, task_id) -> dict:
     """删除一条任务记录。
 

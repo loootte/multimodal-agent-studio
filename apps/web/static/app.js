@@ -211,10 +211,51 @@ async function approvePlan(messageId) {
   }, text, []);
 }
 
+// 同一面板可以连续提交多次出图。上一轮还在跑时排在后面等，不立刻失败。
+// 排队期间出图事件不再自动拆掉当前面板。
+let formChain = Promise.resolve();
+let panelHolds = 0;
+let inlineUntil = 0;
+
+function enqueueForm(task) {
+  const run = formChain.then(task, task);
+  formChain = run.then(() => {}, () => {});
+  return run;
+}
+
+function holdPanel(delta) {
+  panelHolds += delta;
+  if (panelHolds < 0) panelHolds = 0;
+}
+
+function holdsPanel() {
+  return panelHolds > 0 || Date.now() < inlineUntil;
+}
+
+async function waitTurnIdle() {
+  while (state.sending || (state.session && state.session.running)) {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+}
+
 // #53/#86 表单工具：同样的流式回合，只是请求发到 /tools/<name>/run，不经过对话模型。
 // 工具面板（panels.js）经 window.MASHost.runFormTool 调这里；页面本身不认识任何具体工具。
 async function runFormTool(tool, body, label) {
-  if (state.sending) return false;
+  const inline = Boolean(body && body.inline === true);
+  if (inline) holdPanel(1);
+  try {
+    return await enqueueForm(() => runFormToolNow(tool, body, label));
+  } finally {
+    if (inline) {
+      holdPanel(-1);
+      // 两张图之间面板还会读库。这段时间出图事件也不能把 iframe 拆掉。
+      inlineUntil = Date.now() + 2000;
+    }
+  }
+}
+
+async function runFormToolNow(tool, body, label) {
+  await waitTurnIdle();
   if (!tool) return false;
   if (!state.currentId) await createSession(false);
   const inline = Boolean(body && body.inline === true);
@@ -293,6 +334,8 @@ function openToolPanel(event) {
 // 两次 open 也就不会互相打架。之后要再开，点消息下方的按钮。
 const autoOpenedPanels = new Set();
 function autoOpenToolPanel(event) {
+  // 面板正在连续出图时，出图事件不能拆掉当前 iframe。
+  if (holdsPanel()) return;
   const key = `${state.currentId || ""}:${String(event.tool || "")}:${String(event.content_handle || "")}`;
   if (autoOpenedPanels.has(key)) return;
   autoOpenedPanels.add(key);
@@ -324,7 +367,12 @@ function noteBuild(response) {
   document.body.prepend(bar);
 }
 
-window.MASHost = Object.freeze({ runFormTool, runToolDraft, busy: () => Boolean(state.sending) });
+window.MASHost = Object.freeze({
+  runFormTool,
+  runToolDraft,
+  busy: () => Boolean(state.sending),
+  holdsPanel,
+});
 
 async function runTurn(url, body, userText, attachments, emit) {
   const onRunEvent = typeof emit === "function" ? emit : onEvent;

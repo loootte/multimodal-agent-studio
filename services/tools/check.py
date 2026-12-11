@@ -167,6 +167,8 @@ def self_check() -> None:
     _check_library_protocol_fulfillment()
     _check_referable_png_tuple()
     _check_video_tasks_survive_reload()
+    _check_issue_154()
+    _check_scene_video_waits_past_slice()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -2677,6 +2679,411 @@ def _check_video_tasks_survive_reload() -> None:
         sandbox.DATA_DIR = saved
         shutil.rmtree(root, ignore_errors=True)
     print("video tasks survive reload ok")
+
+
+def _scene_graph() -> dict:
+    """一份能注入的最小 API 图。"""
+    return {
+        "h3": {
+            "class_type": "MiniMaxH3Director",
+            "inputs": {
+                "duration": 1, "frame_rate": 8, "prompt": "old", "width": 8, "height": 8,
+                "builder_state": json.dumps({"duration": 1, "simple_prompt": "old"}),
+                "timeline_data": json.dumps({
+                    "resolution": "auto", "resolved_prompt": "old",
+                    "builder_state": {"duration": 1, "simple_prompt": "old"},
+                    "continuity": {"continuation_prompt": "old"},
+                    "items": [{"id": "image-1", "value": "old.png", "duration": 2}],
+                }),
+            },
+        },
+        "seed": {"class_type": "DaSiWa_SeedControl", "inputs": {
+            "seed_value": 3, "seed_control_state": json.dumps({"mode": "random", "last_seed": 3}),
+        }},
+    }
+
+
+def _check_scene_video_waits_past_slice() -> None:
+    """场景视频越过 600 秒等待段后仍等 Comfy 结束，不把还在跑的任务标成失败。"""
+    import shutil
+    import tempfile
+    import time
+
+    from services.tools import sandbox, video_run, video_tasks
+
+    root = tempfile.mkdtemp(prefix="sv-wait-")
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = root
+    video_tasks.reset_for_tests()
+    video_run.reset_for_tests()
+    try:
+        out = os.path.join(root, "out")
+        os.makedirs(out)
+        task = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+        task_id = task["id"]
+        clock = {"calls": [], "cancel": 0, "active_status": [], "active_progress": []}
+
+        class _Late:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-late"
+
+            def queued(self, prompt_id):
+                return prompt_id == "pid-late" and len(clock["calls"]) < 3
+
+            def running(self, prompt_id):
+                return prompt_id == "pid-late" and len(clock["calls"]) < 3
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                clock["calls"].append(timeout)
+                if on_event:
+                    on_event({"type": "progress", "percent": 15 * len(clock["calls"])})
+                view = video_tasks.get("sv_wait", task_id)
+                clock["active_status"].append(view.get("status"))
+                clock["active_progress"].append(view.get("progress_percent"))
+                if len(clock["calls"]) < 3:
+                    raise comfy_client.ComfyFailure(
+                        f"等待超时（{timeout} 秒）。视频和图片使用各自的超时，这次没有拿到输出。",
+                        None,
+                        prompt_id,
+                    )
+                return {"outputs": {"9": {"videos": [{"filename": "late.mp4", "type": "output"}]}}}
+
+            def download(self, item, output_dir):
+                dest = os.path.join(output_dir, item["filename"])
+                with open(dest, "wb") as handle:
+                    handle.write(b"late-video")
+                return dest
+
+        video_run.set_base_override("http://127.0.0.1:9")
+        video_run.set_client_factory(lambda _base: _Late())
+        started = time.monotonic()
+        video_run.start({
+            "owner": "sv_wait",
+            "id": task_id,
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 7,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        elapsed = time.monotonic() - started
+        finished = video_tasks.get("sv_wait", task_id)
+        product = os.path.join(out, "咖啡店 01 5秒 24帧.mp4")
+        if elapsed >= 5 or clock["calls"] != [600, 600, 600] or clock["cancel"] \
+                or clock["active_status"] != ["running", "running", "running"] \
+                or clock["active_progress"] != [15, 30, 45] \
+                or finished.get("status") != "done" \
+                or not os.path.isfile(product) or open(product, "rb").read() != b"late-video":
+            comfy_poc.fail(
+                f"越过等待段后任务不该失败：elapsed={elapsed:.2f} calls={clock['calls']} "
+                f"cancel={clock['cancel']} status={clock['active_status']} "
+                f"progress={clock['active_progress']} final={finished.get('status')} "
+                f"files={os.listdir(out)}"
+            )
+
+        erred = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+
+        class _Broken:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-err"
+
+            def queued(self, prompt_id):
+                return True
+
+            def running(self, prompt_id):
+                return True
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                raise comfy_client.ComfyFailure("ComfyUI 执行失败。", {"status_str": "error"}, prompt_id)
+
+        video_run.set_client_factory(lambda _base: _Broken())
+        video_run.start({
+            "owner": "sv_wait",
+            "id": erred["id"],
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 8,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        if video_tasks.get("sv_wait", erred["id"]).get("status") != "failed" or clock["cancel"]:
+            comfy_poc.fail("Comfy 执行失败仍应标失败，且不取消任务")
+
+        idle = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+
+        class _Gone:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-gone"
+
+            def queued(self, prompt_id):
+                return False
+
+            def running(self, prompt_id):
+                return False
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                raise comfy_client.ComfyFailure(
+                    f"等待超时（{timeout} 秒）。视频和图片使用各自的超时，这次没有拿到输出。",
+                    None,
+                    prompt_id,
+                )
+
+        video_run.set_client_factory(lambda _base: _Gone())
+        video_run.start({
+            "owner": "sv_wait",
+            "id": idle["id"],
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 9,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        if video_tasks.get("sv_wait", idle["id"]).get("status") != "failed" or clock["cancel"]:
+            comfy_poc.fail("队列里已经没有的超时仍应失败，且不取消 Comfy")
+    finally:
+        video_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("scene video waits past slice ok")
+
+
+def _check_issue_154() -> None:
+    """批量出图排队、记住的输出目录、history 发现、剧本分组和成片预览。"""
+    import shutil
+    import tempfile
+
+    from services.tools import host_choice, output_grant, protocol, sandbox, video_run, video_tasks
+
+    static = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static")
+    panels_js = open(os.path.join(static, "panels.js"), encoding="utf-8").read()
+    app_js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    if "enqueueForm" not in app_js or "holdsPanel" not in app_js or "if (holdsPanel()) return" not in app_js:
+        comfy_poc.fail("出图没有排队，或出图期间仍会因 tool.panel 拆掉面板")
+    if 'throw new Error("这一轮还没结束，等它结束再出图。")' in panels_js:
+        comfy_poc.fail("面板连续 api.run 仍会立刻失败")
+    if "replace === true" not in panels_js or "read_task_prefs" not in panels_js:
+        comfy_poc.fail("打开面板时没有复用记住的输出目录")
+
+    version_id = "ver_" + "ab" * 16
+    scene_id = "sc_" + "cd" * 16
+    script_id = "sp_" + "ef" * 16
+    other_scene = "sc_" + "12" * 16
+    library = {
+        "schema": "keyframe_manager.library/1",
+        "scene_ids": [scene_id, other_scene],
+        "script_ids": [script_id],
+        "scripts": {
+            script_id: {
+                "title": "第一集",
+                "description": "这段描述不能进参考图",
+                "scene_ids": [scene_id, scene_id],
+            },
+        },
+        "scenes": {
+            scene_id: {"title": "咖啡店", "keyframe_ids": ["kf1"]},
+            other_scene: {"title": "雨夜", "keyframe_ids": []},
+        },
+        "keyframes": {"kf1": {"active_version_id": version_id, "picture_name": "门口"}},
+        "versions": {
+            version_id: {
+                "id": version_id,
+                "status": "generated",
+                "image": {
+                    "blob": "blobs/" + "11" * 32 + ".png",
+                    "sha256": "11" * 32,
+                    "width": 8,
+                    "height": 8,
+                },
+            },
+        },
+    }
+    rows = [row for _scene, _frame, _version, row in protocol._iter_images(library, None)]
+    view = protocol.sandbox_result("list_referable_images", {"images": rows})
+    image = view["images"][0]
+    dumped = json.dumps(view, ensure_ascii=False)
+    if image.get("scene_title") != "咖啡店" or image.get("scripts") != [{"id": script_id, "title": "第一集"}] \
+            or "描述不能进参考图" in dumped or "scene_ids" in dumped:
+        comfy_poc.fail(f"参考图没有按剧本和场景分组：{view}")
+
+    hidden = os.path.join(tempfile.mkdtemp(prefix="comfy-out-"), "secret.mp4")
+    os.makedirs(os.path.dirname(hidden), exist_ok=True)
+    with open(hidden, "wb") as handle:
+        handle.write(b"disk-only")
+    empty = {"outputs": {}, "status": {"status_str": "success", "completed": True, "messages": []}}
+    if video_run.history_products(empty):
+        comfy_poc.fail("空 history 不该发现成品")
+    planted = tempfile.mkdtemp(prefix="grant-empty-")
+    try:
+        video_run._copy_history_product(object(), empty, planted, "文案 24帧")
+    except Exception as exc:
+        if getattr(exc, "code", None) != "request_invalid" or os.listdir(planted):
+            comfy_poc.fail(f"找不到成品时不该落文件：{exc} {os.listdir(planted)}")
+    else:
+        comfy_poc.fail("空 history 不该拷贝成功")
+    if open(hidden, "rb").read() != b"disk-only":
+        comfy_poc.fail("失败关闭时改了 Comfy 目录里的文件")
+
+    entry = {
+        "outputs": {
+            "9": {
+                "images": [{"filename": "frame.png", "type": "output"}],
+                "ui": {"gifs": [{"filename": hidden, "subfolder": "", "type": "output"}]},
+            },
+        },
+        "status": {"status_str": "success", "completed": True, "messages": [
+            ["executed", {"node": "3", "output": {"video": {"filename": "side.webm", "type": "output"}}}],
+        ]},
+    }
+    products = video_run.history_products(entry)
+    names = [item["filename"] for item in products]
+    if names[0] != "secret.mp4" or hidden in json.dumps(products) or "frame.png" not in names:
+        comfy_poc.fail(f"history 没有优先视频，或留下了路径：{products}")
+    seen = {}
+
+    class _Client:
+        def download(self, item, output_dir):
+            seen["item"] = dict(item)
+            dest = os.path.join(output_dir, item["filename"])
+            with open(dest, "wb") as handle:
+                handle.write(b"via-view")
+            return dest
+
+    grant_dir = tempfile.mkdtemp(prefix="grant-video-")
+    copied = video_run._copy_history_product(_Client(), entry, grant_dir, "<咖啡店 01> 5秒 24帧")
+    if copied != "咖啡店 01 5秒 24帧.mp4" or seen["item"]["filename"] != "secret.mp4" \
+            or open(os.path.join(grant_dir, copied), "rb").read() != b"via-view" \
+            or open(hidden, "rb").read() != b"disk-only":
+        comfy_poc.fail(f"成品没有经 /view 拷进授权目录：{copied} {seen}")
+
+    root = tempfile.mkdtemp(prefix="issue-154-")
+    saved = sandbox.DATA_DIR
+    try:
+        sandbox.DATA_DIR = root
+        out = os.path.join(root, "clips")
+        os.makedirs(out)
+        store = output_grant.grants(os.path.join(root, "host_grants"))
+        # grants() 无参时用 DATA_DIR。这里用同一份。
+        store = output_grant.grants()
+        handle_id = store.grant_directory(out)
+        video_tasks.remember_pref("output", handle_id, "clips")
+        opened = []
+
+        def _boom(_kind):
+            opened.append(_kind)
+            return out
+
+        host_choice.reset_for_tests()
+        host_choice.set_opener(_boom)
+        reused = host_choice.choose("pick_output_directory", reuse=True)
+        if opened or reused.get("display_name") != "clips" or "path" in reused or out in json.dumps(reused):
+            comfy_poc.fail(f"已有输出授权仍弹出选择：{opened} {reused}")
+        host_choice.choose("pick_output_directory", reuse=False)
+        if opened != ["pick_output_directory"]:
+            comfy_poc.fail("replace 时没有打开选择")
+
+        video_tasks.reset_for_tests()
+        task = video_tasks.create("preview_tool", {
+            "image_handles": [version_id],
+            "segment_handle": "vs_" + "ab" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "output_grant": handle_id,
+        })
+        video_tasks.mark_status("preview_tool", task["id"], "running", progress=40)
+        running = video_tasks.get("preview_tool", task["id"])
+        if running.get("progress_percent") != 40:
+            comfy_poc.fail(f"生成中没有 progress_percent：{running}")
+        try:
+            video_tasks.task_preview("preview_tool", task["id"])
+        except Exception as exc:
+            if getattr(exc, "code", None) != "preview_unavailable":
+                comfy_poc.fail(f"未完成任务不该预览：{exc}")
+        else:
+            comfy_poc.fail("未完成任务给出了预览")
+        with open(os.path.join(out, "clip.mp4"), "wb") as handle:
+            handle.write(b"mp4-bytes")
+        video_tasks.note_output_name("preview_tool", task["id"], "clip.mp4")
+        video_tasks.mark_status("preview_tool", task["id"], "done")
+        preview = video_tasks.task_preview("preview_tool", task["id"])
+        public = video_tasks.get("preview_tool", task["id"])
+        text = json.dumps({"preview": preview, "public": public}, ensure_ascii=False)
+        if preview.get("preview") != "video" or preview.get("host_preview") is not True \
+                or not str(preview.get("data_url") or "").startswith("data:video/mp4;base64,") \
+                or preview.get("media") != "video/mp4" or "output_name" in public or "data_url" in public \
+                or out in text or "clip.mp4" in json.dumps(public):
+            comfy_poc.fail(f"成片预览带了路径或没有像素：{text[:400]}")
+        saved_has = protocol._has_resource
+        protocol._has_resource = lambda _caller, kind: kind == "video_task_pack"
+        try:
+            fulfilled = protocol._fulfill_resource("preview_tool", {
+                "kind": "video_task_pack", "op": "preview", "body": {"id": task["id"]},
+            })
+        finally:
+            protocol._has_resource = saved_has
+        if fulfilled.get("data_url") != preview["data_url"] or "path" in fulfilled:
+            comfy_poc.fail(f"资源信封没有交回预览：{list(fulfilled)}")
+        video_tasks.delete("preview_tool", task["id"])
+        if not os.path.isfile(os.path.join(out, "clip.mp4")):
+            comfy_poc.fail("删除任务时删掉了授权目录里的成品")
+    finally:
+        host_choice.reset_for_tests()
+        video_tasks.reset_for_tests()
+        video_run.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(hidden), ignore_errors=True)
+        shutil.rmtree(planted, ignore_errors=True)
+        shutil.rmtree(grant_dir, ignore_errors=True)
+    print("issue 154 host ok")
 
 
 def main() -> None:
