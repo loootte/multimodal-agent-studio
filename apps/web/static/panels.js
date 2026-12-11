@@ -91,11 +91,24 @@
 
   async function chooseHostGrant(kind, posted, base) {
     // 只有选目录和选 API 图才走系统选择。读偏好不弹窗。路径只留在宿主进程。
+    // 已记住的输出目录直接复用。只有 body.replace === true 才再弹系统文件夹框。
     if (!HOST_PICK_KINDS.has(kind)) {
       throw choiceError(kind, "未知的宿主请求。", "request_invalid");
     }
+    const replace = Boolean(posted.body && posted.body.replace === true);
+    if (kind === "pick_output_directory" && !replace) {
+      const prefs = await call("POST", `${base}/library`, {
+        op: "host_request",
+        body: { kind: "read_task_prefs" },
+      });
+      const grant = prefs && prefs.output_grant;
+      if (typeof grant === "string" && /^od_[0-9a-f]{32}$/.test(grant)) {
+        const shown = typeof prefs.output_display_name === "string" ? prefs.output_display_name : "";
+        return { output_grant: grant, display_name: shown };
+      }
+    }
     const which = kind;
-    const chosen = await call("POST", "/api/host/choose", { kind: which });
+    const chosen = await call("POST", "/api/host/choose", { kind: which, replace });
     const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
     if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")
         || chosen.path || chosen.host_path) {
@@ -216,7 +229,7 @@
           ? `${tool.title}出图（${mode}本地提示词，${n} 张，${where}）`
           : `${tool.title}出图（${mode}${n} 张，${where}）`;
         if (!window.MASHost || typeof window.MASHost.runFormTool !== "function") throw new Error("页面还没准备好。");
-        if (window.MASHost.busy && window.MASHost.busy()) throw new Error("这一轮还没结束，等它结束再出图。");
+        // 连续出图在宿主里排队。忙着时等待，不把这一张立刻标失败，也不关掉面板。
         if (!inline) dialog.close();
         const result = await window.MASHost.runFormTool(tool.name, payload, label);
         if (!inline) return Boolean(result);

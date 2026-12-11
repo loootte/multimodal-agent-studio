@@ -247,21 +247,134 @@ def bind_prompt_id(event: dict, active_ids: set[str]) -> dict | None:
     return None
 
 
-def output_files(entry: dict) -> list[dict]:
-    found = []
-    outputs = entry.get("outputs") or {}
-    if not isinstance(outputs, dict):
-        return found
-    for node_out in outputs.values():
-        if not isinstance(node_out, dict):
-            continue
-        for key in ("images", "gifs", "videos", "audio"):
-            items = node_out.get(key) or []
-            if not isinstance(items, list):
+# 先保持原来的四类，再补自定义节点常用的桶。不读磁盘路径。
+_OUTPUT_BUCKETS = ("images", "gifs", "videos", "audio", "video", "gif", "animated", "files")
+
+
+def _output_basename(value: str) -> str:
+    """从 history 里的文件名取出给 /view 用的最后一段。
+
+    职责：绝对路径和 ``..`` 都丢掉目录，只留文件名。不打开那个路径。
+    参数：``value`` 是 history 里的 filename。
+    返回值：文件名。不能用时是空字符串。
+    副作用：无。
+    """
+    text = value.replace("\\", "/").strip()
+    if not text or ".." in text.split("/"):
+        return ""
+    name = os.path.basename(text)
+    if not name or name in (".", "..") or "/" in name or "\\" in name or len(name) > 180:
+        return ""
+    return name
+
+
+def _output_subfolder(filename: str, declared) -> str:
+    """给 /view 用的子目录。
+
+    职责：只接受相对子目录。绝对路径和 ``..`` 都不用。
+    参数：``filename`` 是原始文件名；``declared`` 是条目里的 subfolder。
+    返回值：子目录。没有时是空字符串。
+    副作用：无。
+    """
+    if isinstance(declared, str) and declared.strip():
+        sub = declared.replace("\\", "/").strip().strip("/")
+    else:
+        text = filename.replace("\\", "/")
+        sub = text.rsplit("/", 1)[0].strip("/") if "/" in text else ""
+    if not sub or sub.startswith("/") or (len(sub) >= 2 and sub[1] == ":"):
+        return ""
+    parts = [part for part in sub.split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts):
+        return ""
+    return "/".join(parts)[:180]
+
+
+def normalize_output_item(item) -> dict | None:
+    """收成 ``/view`` 能下载的文件描述。
+
+    职责：只要文件名、子目录和类型。目录部分不留下来打开。
+    参数：``item`` 是 history 里的一条，或一个文件名字符串。
+    返回值：描述。不能下载时为 None。
+    副作用：无。
+    """
+    if isinstance(item, str):
+        name = _output_basename(item)
+        if not name or "." not in name:
+            return None
+        return {"filename": name, "subfolder": _output_subfolder(item, ""), "type": "output"}
+    if not isinstance(item, dict):
+        return None
+    raw_name = item.get("filename")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    name = _output_basename(raw_name)
+    if not name:
+        return None
+    folder_type = item.get("type") if item.get("type") in ("output", "temp", "input") else "output"
+    return {
+        "filename": name,
+        "subfolder": _output_subfolder(raw_name, item.get("subfolder")),
+        "type": folder_type,
+    }
+
+
+def _collect_output_items(node_out, found: list, seen: set) -> None:
+    """从一个节点输出里收集可下载文件。
+
+    职责：标准四类之外，也认 ``video`` / ``animated`` / ``files``，以及包在 ``ui`` 里的同一份结构。
+    参数：``node_out`` 是一个节点的输出；``found`` 和 ``seen`` 是收集用的。
+    返回值：无。
+    副作用：往 ``found`` 里追加。
+    """
+    if not isinstance(node_out, dict):
+        return
+    sources = [node_out]
+    nested = node_out.get("ui")
+    if isinstance(nested, dict):
+        sources.append(nested)
+    for source in sources:
+        for key in _OUTPUT_BUCKETS:
+            items = source.get(key)
+            if isinstance(items, dict):
+                items = [items]
+            elif isinstance(items, str):
+                items = [items]
+            elif not isinstance(items, list):
                 continue
             for item in items:
-                if isinstance(item, dict) and item.get("filename"):
-                    found.append(item)
+                norm = normalize_output_item(item)
+                if not norm:
+                    continue
+                identity = (norm["filename"], norm["subfolder"], norm["type"])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                found.append(norm)
+
+
+def output_files(entry: dict) -> list[dict]:
+    found = []
+    seen = set()
+    if not isinstance(entry, dict):
+        return found
+    outputs = entry.get("outputs") or {}
+    if isinstance(outputs, dict):
+        for node_out in outputs.values():
+            _collect_output_items(node_out, found, seen)
+    status = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+    for message in status.get("messages") or []:
+        payload = None
+        kind = ""
+        if isinstance(message, (list, tuple)) and message:
+            kind = str(message[0])
+            payload = message[1] if len(message) > 1 else None
+        elif isinstance(message, dict):
+            kind = str(message.get("type") or "")
+            payload = message.get("data") if isinstance(message.get("data"), dict) else message
+        if kind != "executed" or not isinstance(payload, dict):
+            continue
+        output = payload.get("output") if isinstance(payload.get("output"), dict) else payload
+        _collect_output_items(output, found, seen)
     return found
 
 

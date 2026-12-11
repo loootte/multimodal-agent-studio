@@ -77,6 +77,7 @@ LIBRARY_SCHEMA = "keyframe_manager.library/1"
 IMAGE_RATING = "general"
 _VERSION_ID = re.compile(r"^ver_[0-9a-f]{32}$")
 _SCENE_ID = re.compile(r"^sc_[0-9a-f]{32}$")
+_SCRIPT_ID = re.compile(r"^sp_[0-9a-f]{32}$")
 _SEGMENT_ID = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
 _BLOB = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _GRANT = re.compile(r"^od_[0-9a-f]{32}$")
@@ -407,7 +408,7 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     body = resource.get("body") if isinstance(resource.get("body"), dict) else {}
     if kind != "video_task_pack" or op_name not in (
         "create", "read", "update", "list", "delete", "enqueue", "enqueue_batch",
-        "execute", "execute_batch", "prefs",
+        "execute", "execute_batch", "prefs", "preview",
     ):
         return {"error": {"code": "request_invalid", "message": "未知的资源请求。"}}
     if not _has_resource(caller, "video_task_pack"):
@@ -436,6 +437,8 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             result = video_tasks.delete(caller, body.get("id"))
         elif op_name == "prefs":
             result = video_tasks.read_prefs()
+        elif op_name == "preview":
+            result = video_tasks.task_preview(caller, body.get("id"))
         elif op_name == "enqueue":
             queued = video_tasks.enqueue(caller, body.get("id"), batch=False)
             result = {"ok": True, "queued": True, "task": queued["tasks"][0]}
@@ -966,6 +969,7 @@ def _iter_images(library: dict, scene_filter: str | None):
     keyframes = library.get("keyframes") if isinstance(library.get("keyframes"), dict) else {}
     versions = library.get("versions") if isinstance(library.get("versions"), dict) else {}
     order = library.get("scene_ids") if isinstance(library.get("scene_ids"), list) else []
+    groups = _scripts_by_scene(library)
     if scene_filter is not None:
         if scene_filter not in scenes:
             raise VideoError("handle_invalid", "找不到场景。")
@@ -984,6 +988,8 @@ def _iter_images(library: dict, scene_filter: str | None):
                 scene_id, frame, version if isinstance(version, dict) else {}, _picture_name(frame, index),
             )
             if row is not None and isinstance(version, dict):
+                row["scene_title"] = _group_label(scene.get("title"))
+                row["scripts"] = [dict(item) for item in groups.get(scene_id, [])]
                 yield scene_id, frame, version, row
 
 
@@ -1200,10 +1206,80 @@ def _sandbox_image(row: dict) -> dict:
         "width": row.get("width"),
         "height": row.get("height"),
         "scene_id": row.get("scene_id"),
+        "scene_title": _group_label(row.get("scene_title")),
+        "scripts": _sandbox_scripts(row.get("scripts")),
         "keyframe_id": row.get("keyframe_id"),
         "artifact_id": row.get("artifact_id"),
         "active": row.get("active") is True,
     }
+
+
+def _group_label(value) -> str:
+    """分组标签。
+
+    职责：场景标题和剧本标题都只留一行短文字。路径、分隔符和 ``..`` 丢掉。
+    参数：``value`` 是库里的标题。
+    返回值：可以给面板看的标签。没有时是空字符串。
+    副作用：无。
+    """
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.replace("<", " ").replace(">", " ").split())
+    if not text or "/" in text or "\\" in text or ".." in text:
+        return ""
+    return text[:80]
+
+
+def _scripts_by_scene(library: dict) -> dict[str, list[dict]]:
+    """按场景收集剧本标签。
+
+    职责：读库里的 ``scripts`` / ``script_ids``。一份剧本是标题和有序场景 id。
+    同一场景可以属于多份剧本。描述不放进参考图。
+    参数：``library`` 是关键帧库。
+    返回值：场景 id 到 ``{id, title}`` 列表。
+    副作用：无。
+    """
+    scripts = library.get("scripts") if isinstance(library.get("scripts"), dict) else {}
+    order = library.get("script_ids") if isinstance(library.get("script_ids"), list) else []
+    if not order:
+        order = [key for key in scripts if isinstance(key, str)]
+    grouped: dict[str, list[dict]] = {}
+    for script_id in order:
+        if not isinstance(script_id, str) or _SCRIPT_ID.fullmatch(script_id) is None:
+            continue
+        item = scripts.get(script_id)
+        if not isinstance(item, dict):
+            continue
+        tag = {"id": script_id, "title": _group_label(item.get("title"))}
+        scene_ids = item.get("scene_ids") if isinstance(item.get("scene_ids"), list) else []
+        seen = set()
+        for scene_id in scene_ids:
+            if not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None or scene_id in seen:
+                continue
+            seen.add(scene_id)
+            grouped.setdefault(scene_id, []).append(dict(tag))
+    return grouped
+
+
+def _sandbox_scripts(value) -> list[dict]:
+    """沙箱可以留下的剧本标签。
+
+    职责：只有 ``sp_`` 句柄和标题。不留描述。
+    参数：``value`` 是宿主侧的剧本列表。
+    返回值：新的列表。
+    副作用：无。
+    """
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value[:40]:
+        if not isinstance(item, dict):
+            continue
+        script_id = item.get("id")
+        if not isinstance(script_id, str) or _SCRIPT_ID.fullmatch(script_id) is None:
+            continue
+        out.append({"id": script_id, "title": _group_label(item.get("title"))})
+    return out
 
 
 def _scene_title(scene: dict) -> str:

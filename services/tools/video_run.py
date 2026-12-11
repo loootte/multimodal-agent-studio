@@ -278,8 +278,8 @@ def _execute(snapshot: dict) -> None:
         )
 
     entry = client.wait(prompt_id, 600, on_event=_on_event)
-    product = _choose_product(entry)
-    _copy_product(client, product, snapshot["output_dir"], snapshot["display_name"])
+    filename = _copy_history_product(client, entry, snapshot["output_dir"], snapshot["display_name"])
+    video_tasks.note_output_name(snapshot["owner"], snapshot["id"], filename)
 
 
 def _upload_png(client, raw: bytes) -> str:
@@ -305,27 +305,130 @@ def _upload_png(client, raw: bytes) -> str:
     return uploaded
 
 
+_VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}
+_AUDIO_EXT = {".mp3", ".wav", ".flac", ".aac", ".ogg"}
+_IMAGE_EXT = {".gif", ".webp", ".png", ".jpg", ".jpeg", ".apng"}
+
+
+def _product_rank(item: dict) -> int:
+    """成品的优先顺序。
+
+    职责：视频容器优先于音频和图片。同级里 history 原来的顺序不动。
+    参数：``item`` 是可下载描述。
+    返回值：越小越优先。
+    副作用：无。
+    """
+    ext = os.path.splitext(item.get("filename") or "")[1].lower()
+    if ext in _VIDEO_EXT:
+        return 0
+    if ext in _AUDIO_EXT:
+        return 1
+    if ext in _IMAGE_EXT:
+        return 2
+    return 9
+
+
+def history_products(entry: dict) -> list[dict]:
+    """从 history 里列出可以经 ``/view`` 下载的成品。
+
+    职责：用现有的 ``output_files``（含标准桶、``ui``、``executed`` 消息）。
+    不读 Comfy 的输出目录。没有可用扩展名的条目丢掉。
+    参数：``entry`` 是 history 的一条记录。
+    返回值：按视频、音频、图片排过的描述列表。
+    副作用：可能把 PoC 目录放进导入路径。
+    """
+    _ensure_poc()
+    import comfy_client
+
+    ranked = []
+    for index, item in enumerate(comfy_client.output_files(entry if isinstance(entry, dict) else {})):
+        if _product_rank(item) > 2:
+            continue
+        ranked.append(( _product_rank(item), index, item))
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    return [item for _rank, _index, item in ranked]
+
+
 def _choose_product(entry: dict) -> dict:
     """从 history 里挑一个可下载的成品。
 
-    职责：先视频，再动图，再音频，最后图片。都没有就失败。
+    职责：先视频，再音频，再图片。都没有就失败。不猜磁盘目录。
     参数：``entry`` 是 history 的一条记录。
     返回值：带 ``filename`` 的对象。
     副作用：找不到时抛 ``VideoError(request_invalid)``。
     """
-    outputs = entry.get("outputs") if isinstance(entry, dict) else None
-    if not isinstance(outputs, dict):
+    products = history_products(entry)
+    if not products:
         raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
-    for bucket in ("videos", "gifs", "audio", "images"):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
+    return products[0]
+
+
+def _download_product(client, entry: dict, product: dict, temporary: str) -> str | None:
+    """用现有的 ``save_outputs`` 或 ``/view`` 把这一份成品下载到临时目录。
+
+    职责：``save_outputs`` 会把 history 里能下的文件都放进临时目录。对得上文件名就用它。
+    对不上再按这一条描述调用 ``download``（``/view``）。两条都失败就返回 None，交给下一条。
+    不打开 Comfy 输出目录。
+    参数：``client`` 可能有 ``save_outputs`` 和 ``download``；``entry`` 是 history；
+    ``product`` 是选中的描述；``temporary`` 是临时目录。
+    返回值：下载到的文件路径，或 None。
+    副作用：可能请求本机 Comfy 的 ``/view``。
+    """
+    wanted = product.get("filename")
+    if hasattr(client, "save_outputs"):
+        try:
+            saved = client.save_outputs(entry, temporary)
+        except Exception:
+            saved = []
+        if isinstance(saved, str):
+            saved = [saved]
+        if isinstance(saved, list):
+            for path in saved:
+                if isinstance(path, str) and os.path.isfile(path) and os.path.basename(path) == wanted:
+                    return path
+    if hasattr(client, "download"):
+        try:
+            saved = client.download(product, temporary)
+        except Exception:
+            return None
+        if isinstance(saved, str) and os.path.isfile(saved) and os.path.getsize(saved) > 0:
+            return saved
+    return None
+
+
+def _copy_history_product(client, entry: dict, directory: str, display_name: str) -> str:
+    """把 history 里能下载的成品拷进授权目录。
+
+    职责：按优先顺序试每一条。下载失败就试下一条。全部失败则失败关闭。
+    参数：``client`` 是 Comfy 客户端；``entry`` 是 history；``directory`` 是授权目录；
+    ``display_name`` 是展示名。
+    返回值：授权目录里的文件名。
+    副作用：在授权目录写一个文件。找不到时抛 ``VideoError(request_invalid)``。
+    """
+    products = history_products(entry)
+    if not products:
+        raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+    for product in products:
+        try:
+            filename = product_filename(display_name, product.get("filename"))
+        except VideoError:
+            continue
+        temporary = tempfile.mkdtemp(prefix="mas-video-")
+        try:
+            saved = _download_product(client, entry, product, temporary)
+            if not isinstance(saved, str) or not os.path.isfile(saved) or os.path.getsize(saved) <= 0:
                 continue
-            items = node_out.get(bucket)
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if isinstance(item, dict) and isinstance(item.get("filename"), str) and item.get("filename"):
-                    return item
+            target = os.path.join(directory, filename)
+            real_dir = os.path.realpath(directory)
+            real_target = os.path.realpath(target)
+            if os.path.dirname(real_target) != real_dir:
+                raise VideoError("output_dir_not_granted", "这个输出目录没有授权。")
+            part = target + ".part"
+            shutil.copyfile(saved, part)
+            os.replace(part, target)
+            return filename
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
     raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
 
 
@@ -338,22 +441,9 @@ def _copy_product(client, product: dict, directory: str, display_name: str) -> N
     返回值：无。
     副作用：在授权目录写一个文件。
     """
-    filename = product_filename(display_name, product.get("filename"))
-    temporary = tempfile.mkdtemp(prefix="mas-video-")
-    try:
-        saved = client.download(product, temporary)
-        if not isinstance(saved, str) or not os.path.isfile(saved):
-            raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
-        target = os.path.join(directory, filename)
-        real_dir = os.path.realpath(directory)
-        real_target = os.path.realpath(target)
-        if os.path.dirname(real_target) != real_dir:
-            raise VideoError("output_dir_not_granted", "这个输出目录没有授权。")
-        part = target + ".part"
-        shutil.copyfile(saved, part)
-        os.replace(part, target)
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
+    filename = _copy_history_product(client, {"outputs": {"0": {"videos": [product]}}}, directory, display_name)
+    if not filename:
+        raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
 
 
 def _open_client(base: str):

@@ -65,16 +65,25 @@ def display_name(path: str) -> str:
     return name[:80]
 
 
-def choose(kind: str) -> dict:
+def choose(kind: str, *, reuse: bool = False) -> dict:
     """弹出一次系统选择并暂存路径。
 
     职责：目录必须已存在。包必须是一个已存在的 ``.json`` 文件。取消时不暂存。
+    ``reuse`` 为真且已经有仍存在的输出目录授权时，不再弹文件夹框，沿用那次授权。
     参数：``kind`` 是 ``pick_output_directory`` 或 ``pick_comfy_api_graph``。
     返回值：``choice`` 和 ``display_name``。没有路径。
-    副作用：可能弹出系统对话框，并在内存里记下路径。
+    副作用：可能弹出系统对话框，并在内存里记下路径。复用时不弹窗。
     """
     if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
         raise VideoError("request_invalid", "未知的宿主请求。")
+    if reuse and kind == "pick_output_directory":
+        remembered = _remembered_output()
+        if remembered is not None:
+            path, name = remembered
+            token = _CHOICE + uuid.uuid4().hex
+            with _lock:
+                _pending[token] = path
+            return {"choice": token, "display_name": name}
     path = _open(kind)
     if not isinstance(path, str) or not path.strip():
         code = "output_dir_not_granted" if kind == "pick_output_directory" else "pack_not_director"
@@ -117,6 +126,32 @@ def drop(choice) -> None:
     副作用：从内存里删掉这条选择。
     """
     take(choice)
+
+
+def _remembered_output():
+    """已经记住、并且目录还在的输出授权。
+
+    职责：给打开面板时复用。目录不在或句柄对不上就返回 None，不猜别的目录。
+    参数：无。
+    返回值：``(真实路径, 显示名)``，或 None。
+    副作用：可能读偏好和授权记录。不弹窗。
+    """
+    from services.tools import output_grant, video_tasks
+
+    prefs = video_tasks.read_prefs()
+    handle = prefs.get("output_grant")
+    if not isinstance(handle, str) or not handle:
+        return None
+    try:
+        path = output_grant.grants().directory(handle)
+    except VideoError:
+        return None
+    name = prefs.get("output_display_name") or output_grant.grants().label_for(handle) or ""
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name:
+        name = display_name(path)
+    if not name:
+        return None
+    return os.path.realpath(path), name
 
 
 def _open(kind: str):

@@ -155,6 +155,18 @@ API 图按 `class_type` 写入，不写死节点号。`inputs.timeline_data` 与
 
 `run_director_pack` 的参考包句柄仍是 `pk_`。场景视频选中的 API 图句柄是 `ag_`。成片目录是 `od_`。沙箱参数里没有路径，沙箱不能列目录，也不能任意写。成片由宿主写入已确认的目录。`rating` 为 adult 时，旧的写目录文件名仍使用 `adult_` 前缀。场景视频成品文件名另按展示名清理。
 
+### issue 154 的宿主协议
+
+同一面板的 `api.run`（`inline: true`）由宿主页面排队。上一轮还在出图时等待它结束，不再立刻抛「这一轮还没结束，等它结束再出图。」排队期间 `tool.panel` 事件不重新打开面板，避免拆掉当前 iframe。草稿出图 `api.draft.generate` 仍是忙则拒绝。
+
+`host_request` 的 `read_task_prefs` 仍然不弹系统选择。`pick_output_directory` 在已有且目录还在的 `od_` 时直接复用，不弹文件夹框。面板要换目录时，`body.replace` 必须是 `true`，宿主才调用 `POST /api/host/choose`，正文是 `{kind: "pick_output_directory", replace: true}`。没有 `replace: true` 时，这条接口也不弹窗，沿用记住的目录。`pick_comfy_api_graph` 仍每次弹文件框。
+
+成品发现仍只走 Comfy history、`/view` 和已有的 `save_outputs`。history 里除了 `images` / `gifs` / `videos` / `audio`，也认 `video`、`gif`、`animated`、`files`，以及包在 `ui` 里或 `status.messages` 的 `executed.output` 里的同样结构。文件名如果带目录，只取最后一段交给 `/view`，不打开那个路径。找不到或下载失败就失败关闭，不扫描 Comfy 的输出目录。`running` 的任务仍只带已有的 `progress_percent`，没有新的进度消息。
+
+`list_referable_images` 和 `get_referable_image` 的每一行在原有句柄、`picture_name`、预览之外，增加 `scene_title`（字符串）和 `scripts`（`[{id, title}]`）。`id` 是 `sp_` 加 32 位小写 hex。宿主从关键帧库的 `scripts` 和有序的 `script_ids` 读取：每份剧本是 `{title, description, scene_ids}`。描述不进参考图列表。没有剧本时 `scripts` 是空数组。
+
+成片预览：面板经已有的 `resource_request` 发送 `{kind: "video_task_pack", op: "preview", body: {id}}`。沙箱应原样交回 `resource` 信封，`confirm` 为 false。宿主只在任务 `done` 且文件已在授权目录时返回 `{id, preview: "video", host_preview: true, media, data_url}`。`media` 是 `video/mp4`、`video/webm`、`video/x-matroska`、`video/quicktime` 或 `video/x-msvideo`。没有路径。未完成、文件不在或超过 6 MiB 时返回 `preview_unavailable`。删除任务仍不删除授权目录里的文件。面板不自己 `fetch`。
+
 出图和这条出视频共用宿主的一条 Comfy 队列（`services/tools/comfy_queue.py`）。沙箱不能提交。批量视频可以等指定的出图任务结束后再占队列。现有内置 `generate_video` 的单图参数不变。
 
 ### `local_resource`
