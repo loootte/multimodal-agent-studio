@@ -238,7 +238,7 @@ def _execute(snapshot: dict) -> None:
     """上传、注入、提交并拷贝成品。
 
     职责：只使用 history 里能下载的文件。发现不了就失败，不猜 Comfy 磁盘目录。
-    不改 ``filename_prefix``。
+    不改 ``filename_prefix``。等待分段超时且 Comfy 仍在排队或运行时继续等，不把任务标成失败，也不取消。
     参数：``snapshot`` 是后台快照。
     返回值：无。
     副作用：上传图片，提交本机 Comfy，在授权目录写文件。
@@ -277,7 +277,7 @@ def _execute(snapshot: dict) -> None:
             snapshot["owner"], snapshot["id"], "running", progress=int(percent),
         )
 
-    entry = client.wait(prompt_id, 600, on_event=_on_event)
+    entry = _wait_for_finish(client, prompt_id, _on_event)
     filename = _copy_history_product(client, entry, snapshot["output_dir"], snapshot["display_name"])
     video_tasks.note_output_name(snapshot["owner"], snapshot["id"], filename)
 
@@ -303,6 +303,61 @@ def _upload_png(client, raw: bytes) -> str:
     if not isinstance(uploaded, str) or not uploaded or "/" in uploaded or "\\" in uploaded:
         raise VideoError("path_forbidden", "上传结果不是文件名。")
     return uploaded
+
+
+_WAIT_SLICE = 600
+
+
+def _wait_timeout(exc: BaseException) -> bool:
+    """这次失败是不是「等到时间还没结束」。
+
+    职责：只认 Comfy 客户端的等待超时句子。真正的执行错误和中断不是超时。
+    参数：``exc`` 是 ``wait`` 抛出的异常。
+    返回值：超时为 True。
+    副作用：无。
+    """
+    text = getattr(exc, "message", None)
+    if not isinstance(text, str) or not text:
+        text = str(exc)
+    return "等待超时" in text
+
+
+def _job_active(client, prompt_id: str) -> bool:
+    """Comfy 里这次任务是不是还在排队或正在跑。
+
+    职责：问客户端的 ``queued`` / ``running``。任一为真就继续等。问不到时也继续等，
+    避免把还在跑的任务标成失败。不取消任务。
+    参数：``client`` 是 Comfy 客户端；``prompt_id`` 是这次提交的 id。
+    返回值：还没结束时为 True。
+    副作用：可能查询本机 Comfy 的队列。
+    """
+    for name in ("queued", "running"):
+        ask = getattr(client, name, None)
+        if not callable(ask):
+            continue
+        try:
+            if ask(prompt_id) is True:
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _wait_for_finish(client, prompt_id: str, on_event):
+    """等到 Comfy 真正结束。
+
+    职责：每一段仍用现有的 ``wait``。段超时且任务还在排队或正在跑时再等一段，不标失败，也不取消。
+    执行错误和中断原样抛出。段超时且队列里已经没有这次任务时，也原样抛出。
+    参数：``client`` 有 ``wait``；``prompt_id`` 是这次提交；``on_event`` 继续转发进度。
+    返回值：成功的 history 条目。
+    副作用：可能长时间占用调用方线程。不取消 Comfy。
+    """
+    while True:
+        try:
+            return client.wait(prompt_id, _WAIT_SLICE, on_event=on_event)
+        except Exception as exc:
+            if not _wait_timeout(exc) or not _job_active(client, prompt_id):
+                raise
 
 
 _VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}

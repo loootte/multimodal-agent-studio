@@ -168,6 +168,7 @@ def self_check() -> None:
     _check_referable_png_tuple()
     _check_video_tasks_survive_reload()
     _check_issue_154()
+    _check_scene_video_waits_past_slice()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -2678,6 +2679,221 @@ def _check_video_tasks_survive_reload() -> None:
         sandbox.DATA_DIR = saved
         shutil.rmtree(root, ignore_errors=True)
     print("video tasks survive reload ok")
+
+
+def _scene_graph() -> dict:
+    """一份能注入的最小 API 图。"""
+    return {
+        "h3": {
+            "class_type": "MiniMaxH3Director",
+            "inputs": {
+                "duration": 1, "frame_rate": 8, "prompt": "old", "width": 8, "height": 8,
+                "builder_state": json.dumps({"duration": 1, "simple_prompt": "old"}),
+                "timeline_data": json.dumps({
+                    "resolution": "auto", "resolved_prompt": "old",
+                    "builder_state": {"duration": 1, "simple_prompt": "old"},
+                    "continuity": {"continuation_prompt": "old"},
+                    "items": [{"id": "image-1", "value": "old.png", "duration": 2}],
+                }),
+            },
+        },
+        "seed": {"class_type": "DaSiWa_SeedControl", "inputs": {
+            "seed_value": 3, "seed_control_state": json.dumps({"mode": "random", "last_seed": 3}),
+        }},
+    }
+
+
+def _check_scene_video_waits_past_slice() -> None:
+    """场景视频越过 600 秒等待段后仍等 Comfy 结束，不把还在跑的任务标成失败。"""
+    import shutil
+    import tempfile
+    import time
+
+    from services.tools import sandbox, video_run, video_tasks
+
+    root = tempfile.mkdtemp(prefix="sv-wait-")
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = root
+    video_tasks.reset_for_tests()
+    video_run.reset_for_tests()
+    try:
+        out = os.path.join(root, "out")
+        os.makedirs(out)
+        task = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+        task_id = task["id"]
+        clock = {"calls": [], "cancel": 0, "active_status": [], "active_progress": []}
+
+        class _Late:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-late"
+
+            def queued(self, prompt_id):
+                return prompt_id == "pid-late" and len(clock["calls"]) < 3
+
+            def running(self, prompt_id):
+                return prompt_id == "pid-late" and len(clock["calls"]) < 3
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                clock["calls"].append(timeout)
+                if on_event:
+                    on_event({"type": "progress", "percent": 15 * len(clock["calls"])})
+                view = video_tasks.get("sv_wait", task_id)
+                clock["active_status"].append(view.get("status"))
+                clock["active_progress"].append(view.get("progress_percent"))
+                if len(clock["calls"]) < 3:
+                    raise comfy_client.ComfyFailure(
+                        f"等待超时（{timeout} 秒）。视频和图片使用各自的超时，这次没有拿到输出。",
+                        None,
+                        prompt_id,
+                    )
+                return {"outputs": {"9": {"videos": [{"filename": "late.mp4", "type": "output"}]}}}
+
+            def download(self, item, output_dir):
+                dest = os.path.join(output_dir, item["filename"])
+                with open(dest, "wb") as handle:
+                    handle.write(b"late-video")
+                return dest
+
+        video_run.set_base_override("http://127.0.0.1:9")
+        video_run.set_client_factory(lambda _base: _Late())
+        started = time.monotonic()
+        video_run.start({
+            "owner": "sv_wait",
+            "id": task_id,
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 7,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        elapsed = time.monotonic() - started
+        finished = video_tasks.get("sv_wait", task_id)
+        product = os.path.join(out, "咖啡店 01 5秒 24帧.mp4")
+        if elapsed >= 5 or clock["calls"] != [600, 600, 600] or clock["cancel"] \
+                or clock["active_status"] != ["running", "running", "running"] \
+                or clock["active_progress"] != [15, 30, 45] \
+                or finished.get("status") != "done" \
+                or not os.path.isfile(product) or open(product, "rb").read() != b"late-video":
+            comfy_poc.fail(
+                f"越过等待段后任务不该失败：elapsed={elapsed:.2f} calls={clock['calls']} "
+                f"cancel={clock['cancel']} status={clock['active_status']} "
+                f"progress={clock['active_progress']} final={finished.get('status')} "
+                f"files={os.listdir(out)}"
+            )
+
+        erred = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+
+        class _Broken:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-err"
+
+            def queued(self, prompt_id):
+                return True
+
+            def running(self, prompt_id):
+                return True
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                raise comfy_client.ComfyFailure("ComfyUI 执行失败。", {"status_str": "error"}, prompt_id)
+
+        video_run.set_client_factory(lambda _base: _Broken())
+        video_run.start({
+            "owner": "sv_wait",
+            "id": erred["id"],
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 8,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        if video_tasks.get("sv_wait", erred["id"]).get("status") != "failed" or clock["cancel"]:
+            comfy_poc.fail("Comfy 执行失败仍应标失败，且不取消任务")
+
+        idle = video_tasks.create("sv_wait", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+
+        class _Gone:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-gone"
+
+            def queued(self, prompt_id):
+                return False
+
+            def running(self, prompt_id):
+                return False
+
+            def cancel(self, prompt_id, interrupt=True):
+                clock["cancel"] += 1
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                raise comfy_client.ComfyFailure(
+                    f"等待超时（{timeout} 秒）。视频和图片使用各自的超时，这次没有拿到输出。",
+                    None,
+                    prompt_id,
+                )
+
+        video_run.set_client_factory(lambda _base: _Gone())
+        video_run.start({
+            "owner": "sv_wait",
+            "id": idle["id"],
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 600, "height": 900}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "<咖啡店 01> 5秒 24帧",
+            "output_dir": out,
+            "seed": 9,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        if video_tasks.get("sv_wait", idle["id"]).get("status") != "failed" or clock["cancel"]:
+            comfy_poc.fail("队列里已经没有的超时仍应失败，且不取消 Comfy")
+    finally:
+        video_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("scene video waits past slice ok")
 
 
 def _check_issue_154() -> None:
