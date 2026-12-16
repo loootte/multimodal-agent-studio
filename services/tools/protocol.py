@@ -1,6 +1,8 @@
 """本机跨工具协议。形状由已安装包声明，传输只在宿主进程内。
 
 职责：关键帧工具经 ``library.protocol_ops`` 提供四项能力。场景视频工具经 ``protocol.calls`` 调用。
+``tela_video`` 经 ``library.protocol_ops`` 提供三个生成调用。场景视频经授权记录里的 ``handoff_calls`` 交给宿主，
+由宿主在本进程转给 tela，沙箱之间不直接调用。
 运行时白名单只读授权记录。``get_referable_image`` 的 ``host_resolution`` 只给宿主定位 PNG。
 交给调用方沙箱之前去掉 ``host_resolution``、文案正文、像素、data URL 和 blob 键。
 参数：无。本模块没有进程入口。
@@ -52,6 +54,13 @@ RESOURCE_KINDS = (
     "scene_video_copy_text",
     "scene_video_copy_write",
     "video_task_pack",
+    "tela_video_task",
+    "tela_video_result",
+)
+TELA_OPS = (
+    "create_tela_video_task",
+    "get_tela_video_task",
+    "get_tela_video_result",
 )
 TASK_OPS = frozenset({
     "create_video_task",
@@ -100,7 +109,11 @@ _OP_TEXT = {
     "execute_video_task": "把一个已排队的任务提交到本机 Comfy。",
     "execute_video_task_batch": "把当前所有已排队的任务提交到本机 Comfy。",
     "get_video_task_prefs": "读取上次选过的输出目录和 API 图。只有句柄和显示名。",
+    "create_tela_video_task": "请宿主为 tela 记下或启动一次视频任务。沙箱不运行 tela。",
+    "get_tela_video_task": "读取一条 tela 视频任务的状态。没有路径和像素。",
+    "get_tela_video_result": "读取一条 tela 视频任务的分级、失败原因，以及成品能否预览。",
 }
+_QUANT_KEYS = frozenset({"quant", "quantization", "quant_mode"})
 
 # 宿主已经读到的像素和文案。不进入交给沙箱的结果。
 _pixels: dict[tuple[str, str], bytes] = {}
@@ -396,10 +409,11 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     """履行一项宿主持有的资源。
 
     职责：``video_task_pack`` 的创建、读取、更新和列表写入任务表并回带 ``display_name`` 的 ``vt_`` 视图。
-    ``delete`` 只删草稿，并且必须已经由宿主确认。入队因参考图落点未验证而失败关闭。
+    ``delete`` 必须已经由宿主确认。``backend`` 为 ``tela_video`` 时只保存交接，不启动 tela。
+    确认后的执行才按任务后端分发：Comfy 仍走原来的队列，tela 每个任务启动一次 render。
     参数：``caller`` 是调用方；``resource`` 是沙箱的 ``resource`` 信封；``confirm`` 为真表示宿主页面已确认。
     返回值：任务视图，或错误对象。没有路径和包正文。
-    副作用：可能写任务文件。不提交 Comfy，不改 Director 包。每次都记审计。
+    副作用：可能写任务文件。创建、更新和入队不启动 tela。每次都记审计。
     """
     from services.tools import video_tasks
 
@@ -423,14 +437,16 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     if op_name in ("execute", "execute_batch") and resource.get("submit_prompt") is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
         return {"ok": False, "queued": False}
+    handoff = resource.get("handoff") if isinstance(resource.get("handoff"), dict) else None
+    tela_store = op_name in ("create", "update", "enqueue", "enqueue_batch") and _resource_targets_tela(body, handoff, resource)
     try:
-        _apply_task_fields(caller, body)
+        _apply_task_fields(caller, body, handoff=handoff)
         if op_name == "create":
-            result = {"task": video_tasks.create(caller, body)}
+            result = {"task": video_tasks.create(caller, body, handoff=handoff)}
         elif op_name == "read":
             result = {"task": video_tasks.get(caller, body.get("id"))}
         elif op_name == "update":
-            result = {"task": video_tasks.update(caller, body)}
+            result = {"task": video_tasks.update(caller, body, handoff=handoff)}
         elif op_name == "list":
             result = video_tasks.list_tasks(caller)
         elif op_name == "delete":
@@ -458,7 +474,21 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             result = {"ok": True, "queued": True, "tasks": started["tasks"]}
     except VideoError as exc:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
+        if tela_store:
+            output_grant.audit(
+                "protocol.call", op="create_tela_video_task", caller=str(caller or ""), provider="tela_video",
+                ok=False, error_code=exc.code,
+            )
         return {"error": {"code": exc.code, "message": exc.message}}
+    if tela_store:
+        rating = None
+        task = result.get("task") if isinstance(result, dict) else None
+        if isinstance(task, dict) and task.get("rating") in ("general", "adult"):
+            rating = task["rating"]
+        output_grant.audit(
+            "protocol.call", op="create_tela_video_task", caller=str(caller or ""), provider="tela_video",
+            ok=True, rating=rating,
+        )
     output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
     return result
 
@@ -467,10 +497,10 @@ def handle(caller: str, message: dict, *, confirm=None, grants_root: str | None 
     """处理一条本机协议调用。
 
     职责：接受 JSON-RPC ``tools/list`` / ``tools/call``，也接受包返回的 ``protocol`` 信封。
-    调用方能调哪些名字，只看授权记录里的 ``calls``。提供方只看授权记录里的 ``protocol_ops``。
+    调用方能调哪些名字，只看授权记录里的 ``calls`` 或 ``handoff_calls``。提供方只看授权记录里的 ``protocol_ops``。
     参数：``caller`` 是调用方工具名；``message`` 是请求；``confirm`` 是确认；``grants_root`` 是授权目录。
     返回值：JSON-RPC 响应。``content`` 只有去掉宿主字段之后的文本。
-    副作用：可能读提供方库、占队列、写已授权目录。
+    副作用：可能读提供方库、占队列、写已授权目录。tela 的创建在 ``starts_generation`` 为真且已确认时才启动进程。
     """
     message_id = message.get("id") if isinstance(message, dict) else None
     op_name = ""
@@ -480,14 +510,24 @@ def handle(caller: str, message: dict, *, confirm=None, grants_root: str | None 
         op_name, arguments = _unpack(message)
         if op_name == "tools/list":
             return _ok(message_id, {"tools": _listed(caller)})
-        if op_name not in IMPLEMENTED:
+        if op_name not in IMPLEMENTED and op_name not in TELA_OPS:
             raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
-        _require_call(caller, op_name)
+        if op_name in TELA_OPS:
+            kind = "tela_video_result" if op_name == "get_tela_video_result" else "tela_video_task"
+            require_tela_grant(caller, op_name, kind)
+            starts = _tela_starts(message, op_name)
+            if starts and not output_grant.confirmed(confirm, op_name):
+                raise VideoError("confirm_required", "这次协议调用需要确认。")
+        else:
+            _require_call(caller, op_name)
         if _forbidden_argument(arguments):
             raise VideoError("path_forbidden", "协议参数里不能带路径、像素或文案。")
         if op_name in CONFIRM_OPS and not output_grant.confirmed(confirm, op_name):
             raise VideoError("confirm_required", "这次协议调用需要确认。")
-        payload = _dispatch(caller, op_name, arguments, grants_root)
+        if op_name in TELA_OPS:
+            payload = _tela_call(caller, op_name, arguments, message)
+        else:
+            payload = _dispatch(caller, op_name, arguments, grants_root)
         if op_name in PROVIDER_OPS:
             payload = sandbox_result(op_name, payload)
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -569,6 +609,7 @@ def _listed(caller: str) -> list[dict]:
     副作用：可能读授权记录。
     """
     allowed = set(_call_names(caller))
+    handoff = set(_handoff_names(caller))
     resources = set(_resource_names(caller))
     out = []
     for name in PROVIDER_OPS + HOST_OPS:
@@ -592,6 +633,16 @@ def _listed(caller: str) -> list[dict]:
                     "scene_id": {"type": "string"},
                 },
             },
+        })
+    for name in TELA_OPS:
+        if name not in allowed and name not in handoff:
+            continue
+        if _provider(name, required=False) is None:
+            continue
+        out.append({
+            "name": name,
+            "description": _OP_TEXT[name],
+            "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"id": {"type": "string"}}},
         })
     return out
 
@@ -686,6 +737,180 @@ def _require_call(caller: str, name: str) -> None:
         raise VideoError("protocol_not_granted", "没有文案写回授权。重新安装并勾选之后才会生效。")
 
 
+def require_tela_grant(caller: str, op: str, kind: str) -> None:
+    """核对一次 tela 协议调用的授权。
+
+    职责：调用方要有 ``calls`` 或 ``handoff_calls``。提供方要有 ``protocol_ops`` 和对应资源种类。
+    参数：``caller`` 是调用方工具名；``op`` 是三个 tela 操作之一；``kind`` 是资源种类。
+    返回值：无。
+    副作用：可能读授权记录。没有授权时抛 ``VideoError``。
+    """
+    if op not in TELA_OPS:
+        raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
+    expected = "tela_video_result" if op == "get_tela_video_result" else "tela_video_task"
+    if kind != expected:
+        raise VideoError("request_invalid", "资源种类不正确。")
+    if op not in set(_call_names(caller)) | set(_handoff_names(caller)):
+        raise VideoError("protocol_not_granted", "这项协议能力没有授权。重新安装并勾选之后才会生效。")
+    provider = _provider(op)
+    wanted = _handoff_provider_name(caller)
+    if wanted and provider.name != wanted:
+        raise VideoError("provider_unavailable", "交接的提供方没有这项能力。")
+    if kind not in _resource_names(provider.name):
+        raise VideoError("protocol_not_granted", "没有这项 tela 资源授权。重新安装并勾选之后才会生效。")
+
+
+def _handoff_names(caller: str) -> list[str]:
+    """调用方授权记录里的交接调用。
+
+    职责：没有这条就当空名单，不回读 tool.json。
+    参数：``caller`` 是工具名。
+    返回值：操作名列表。
+    副作用：可能读授权记录。
+    """
+    from services.tools import packs
+
+    pack = packs.find(caller) if isinstance(caller, str) else None
+    if pack is None:
+        return []
+    return list(packs.authorized_protocol(pack).get("handoff_calls") or [])
+
+
+def _handoff_provider_name(caller: str) -> str | None:
+    """调用方授权记录里的交接提供方。
+
+    职责：没有这条就返回 None，改由实际提供这项操作的工具决定。
+    参数：``caller`` 是工具名。
+    返回值：工具名，或 None。
+    副作用：可能读授权记录。
+    """
+    from services.tools import packs
+
+    pack = packs.find(caller) if isinstance(caller, str) else None
+    if pack is None:
+        return None
+    provider = packs.authorized_protocol(pack).get("handoff_provider")
+    return provider if isinstance(provider, str) else None
+
+
+def _resource_targets_tela(body, handoff, resource) -> bool:
+    """这次资源请求是不是交给 tela。
+
+    职责：看 ``target``、任务上的 ``backend`` 或交接提供方。不启动进程。
+    参数：``body`` 是任务正文；``handoff`` 是交接信封；``resource`` 是资源信封。
+    返回值：交给 tela 时为 True。
+    副作用：无。
+    """
+    if isinstance(resource, dict) and resource.get("target") == "tela_video":
+        return True
+    if isinstance(handoff, dict) and handoff.get("provider") == "tela_video":
+        return True
+    if isinstance(body, dict) and body.get("backend") == "tela_video":
+        return True
+    tasks = body.get("tasks") if isinstance(body, dict) else None
+    if isinstance(tasks, list):
+        return any(isinstance(item, dict) and item.get("backend") == "tela_video" for item in tasks)
+    return False
+
+
+def _tela_starts(message: dict, op: str) -> bool:
+    """这次 tela 调用要不要启动生成。
+
+    职责：信封写了 ``starts_generation`` 就以它为准。没有信封的创建调用视为要启动，因此需要确认。
+    参数：``message`` 是协议消息；``op`` 是操作名。
+    返回值：要启动时为 True。
+    副作用：无。
+    """
+    envelope = message.get("protocol") if isinstance(message, dict) else None
+    if isinstance(envelope, dict) and "starts_generation" in envelope:
+        return envelope.get("starts_generation") is True
+    return op == "create_tela_video_task"
+
+
+def _tela_call(caller: str, op: str, arguments: dict, message: dict) -> dict:
+    """执行一次已经授权的 tela 协议调用。
+
+    职责：创建且 ``starts_generation`` 为 false 时只保存任务。为 true 时在已经确认之后启动一次 render。
+    查询只返回沙箱视图。
+    参数：``caller`` 是调用方；``op`` 是三个操作之一；``arguments`` 是参数；``message`` 是原始消息。
+    返回值：沙箱视图。
+    副作用：可能写任务并启动进程。
+    """
+    from services.tools import video_tasks
+
+    if op == "create_tela_video_task":
+        payload = dict(arguments) if isinstance(arguments, dict) else {}
+        payload["backend"] = "tela_video"
+        created = video_tasks.create(caller, payload)
+        if _tela_starts(message, op):
+            launched = video_tasks.launch_tela(caller, created["id"], audit_call=False)
+            return _tela_spec_view(launched)
+        return _tela_spec_view(created)
+    if not isinstance(arguments, dict) or set(arguments) - {"id"}:
+        raise VideoError("handle_invalid", "任务句柄不正确。")
+    view = video_tasks.get(caller, arguments.get("id"))
+    if view.get("backend") != "tela_video":
+        raise VideoError("request_invalid", "这不是 tela 视频任务。")
+    return _tela_status_view(caller, view, result=op == "get_tela_video_result")
+
+
+def _tela_spec_view(view: dict) -> dict:
+    """把任务视图收成创建调用可以留下的规格。
+
+    职责：只留句柄和生成规格。不留状态、路径、像素和文案正文。
+    参数：``view`` 是公开任务视图。
+    返回值：新的 dict。
+    副作用：无。
+    """
+    keys = (
+        "id", "image_handles", "image_ratings", "segment_handle", "segment_rating",
+        "output_grant", "frame_count", "duration_sec", "fps", "size", "steps", "seed", "rating",
+    )
+    spec = {}
+    for key in keys:
+        if key in view and view[key] is not None:
+            value = view[key]
+            spec[key] = list(value) if isinstance(value, list) else value
+    return spec
+
+
+def _tela_status_view(caller: str, view: dict, *, result: bool) -> dict:
+    """把公开任务收成查询或读结果的沙箱视图。
+
+    职责：只留句柄、后端、状态、进度、分级、显示名和失败原因。读结果再加 ``preview_ready``。
+    不留 data URL 和路径。
+    参数：``caller`` 是调用方；``view`` 是公开任务视图；``result`` 为真时是读结果。
+    返回值：新的 dict。
+    副作用：读结果时可能查看授权目录里有没有成品。
+    """
+    from services.tools import video_tasks
+
+    status = view.get("status")
+    if status not in ("draft", "queued", "running", "done", "failed"):
+        raise VideoError("request_invalid", "任务状态不正确。")
+    rating = view.get("rating")
+    if rating not in ("general", "adult"):
+        raise VideoError("rating_invalid", "分级只能是 general 或 adult。")
+    out = {"id": view.get("id"), "backend": "tela_video", "status": status, "rating": rating}
+    if status == "running":
+        progress = view.get("progress_percent")
+        out["progress_percent"] = progress if isinstance(progress, int) and not isinstance(progress, bool) else 0
+    elif status in ("draft", "queued"):
+        out["progress_percent"] = 0
+    else:
+        progress = view.get("progress_percent")
+        out["progress_percent"] = progress if isinstance(progress, int) and not isinstance(progress, bool) else None
+    name = view.get("display_name")
+    if isinstance(name, str) and name.strip() and "/" not in name and "\\" not in name and ".." not in name and not name.startswith("vt_"):
+        out["display_name"] = name.strip()
+    reason = view.get("failure_reason")
+    if isinstance(reason, str) and reason:
+        out["failure_reason"] = reason
+    if result:
+        out["preview_ready"] = status == "done" and video_tasks.preview_file_ready(caller, view.get("id"))
+    return out
+
+
 def _provider(op: str, required: bool = True):
     """哪个已安装工具的授权记录提供这项能力。
 
@@ -721,7 +946,7 @@ def _forbidden_argument(arguments: dict) -> bool:
     副作用：无。
     """
     for key, value in arguments.items():
-        if key in _STRIP_KEYS or key == "host_resolution":
+        if key in _STRIP_KEYS or key in _QUANT_KEYS or key == "host_resolution":
             return True
         if isinstance(value, str) and output_grant._looks_like_path(value):
             return True
@@ -736,7 +961,7 @@ def _leaks(text: str) -> bool:
     返回值：泄漏时为 True。
     副作用：无。
     """
-    return "data:image" in text or "iVBORw0KGgo" in text or "host_resolution" in text
+    return "data:image" in text or "data:video" in text or "iVBORw0KGgo" in text or "host_resolution" in text
 
 
 def _dispatch(caller: str, name: str, arguments: dict, grants_root: str | None):
@@ -760,11 +985,12 @@ def _dispatch(caller: str, name: str, arguments: dict, grants_root: str | None):
     raise VideoError("protocol_not_implemented", "这项协议能力没有实现。")
 
 
-def _apply_task_fields(caller: str, body) -> None:
+def _apply_task_fields(caller: str, body, handoff=None) -> None:
     """信封里的授权和句柄先写回任务。
 
     职责：执行和入队以宿主任务表为准。信封里带了字段就先更新，不另用一份过期正文。
-    参数：``caller`` 是调用方；``body`` 是任务或带 ``tasks`` 的对象。
+    tela 任务不写 API 图授权。交接只在单条任务上附带。
+    参数：``caller`` 是调用方；``body`` 是任务或带 ``tasks`` 的对象；``handoff`` 是 tela 交接信封。
     返回值：无。
     副作用：可能写任务表。
     """
@@ -775,6 +1001,12 @@ def _apply_task_fields(caller: str, body) -> None:
     rows = body.get("tasks") if isinstance(body.get("tasks"), list) else [body]
     for item in rows:
         if not isinstance(item, dict) or not item.get("id"):
+            continue
+        if not video_tasks.contains(caller, item.get("id")):
+            continue
+        backend = item.get("backend") or video_tasks.stored_backend(caller, item.get("id"))
+        if backend == "tela_video" or _resource_targets_tela(item, handoff, {}):
+            video_tasks.update(caller, item, handoff=handoff if len(rows) == 1 else None)
             continue
         fields = {
             key: item[key] for key in (

@@ -2,7 +2,9 @@
 
 职责：任务是普通宿主资源，不进关键帧库，也不进调用方沙箱的库文件。
 工具经本机协议创建、读取、更新、列出、删除和入队。
-入队核对通过后立刻标成 queued，上传和提交在后台进行。参考包不能入队。
+入队核对通过后立刻标成 queued。ComfyUI 任务在确认执行后走原来的后台提交。
+``backend`` 为 ``tela_video`` 的创建、更新和入队只保存任务和交接，不启动 tela。
+确认执行时，排队中的 tela 任务才各启动一次 ``tela render``。参考包不能入队。
 参数：无。本模块没有进程入口。
 返回值：无。
 副作用：在宿主数据目录写入任务记录，并可能启动后台跑图。
@@ -20,6 +22,34 @@ import uuid
 from services.tools.video_host import VideoError
 
 _SCHEMA = "mas.video_task/1"
+_TELA = "tela_video"
+_COMFY = "comfyui"
+_FAILURE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_TELA_FPS = 24
+_H3_STRIDE = 17
+_H3_OFFSET = 5
+_SIZE_MAX = 4096
+_STEP_MAX = 100
+_SEED_MAX = 2**32 - 1
+_QUANT_KEYS = frozenset({"quant", "quantization", "quant_mode"})
+_PIXEL_KEYS = frozenset({
+    "data_url", "pixels", "png", "png_base64", "base64", "image_bytes", "blob_bytes",
+})
+_PATH_KEYS = frozenset({
+    "path", "output_dir", "output_path", "directory", "folder", "output_directory",
+})
+_COPY_KEYS = frozenset({
+    "subject_definitions", "summary", "retention_analysis", "detailed_description",
+    "overall_soundscape", "non_diegetic_music", "video_copy", "video_segments",
+    "simple_prompt", "prompt", "copy", "text", "sections",
+})
+_TELA_FIELDS = (
+    "image_handles", "image_ratings", "segment_handle", "segment_rating", "output_grant",
+    "frame_count", "duration_sec", "fps", "size", "steps", "seed", "rating",
+)
+_TELA_ONLY = (
+    "image_ratings", "segment_rating", "frame_count", "size", "steps", "seed", "handoff", "rating",
+)
 _ID = "vt_"
 _IMAGE = re.compile(r"^ver_[0-9a-f]{32}$")
 _SEGMENT = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
@@ -136,7 +166,7 @@ def _public(task: dict) -> dict:
     返回值：新的 dict。展示名不在这份返回值之外另存。
     副作用：可能读取关键帧库。不改任务记录。
     """
-    return {
+    view = {
         "id": task["id"],
         "image_handles": list(task["image_handles"]),
         "segment_handle": task["segment_handle"],
@@ -151,6 +181,24 @@ def _public(task: dict) -> dict:
         "error_code": task.get("error_code") if task.get("status") == "failed" else None,
         "display_name": _display_name(task),
     }
+    backend = task.get("backend")
+    if backend in (_COMFY, _TELA):
+        view["backend"] = backend
+    if task.get("rating") in ("general", "adult"):
+        view["rating"] = task["rating"]
+    if task.get("status") == "failed":
+        reason = task.get("failure_reason") or task.get("error_code")
+        if isinstance(reason, str) and _FAILURE.fullmatch(reason):
+            view["failure_reason"] = reason
+    if backend == _TELA:
+        view.pop("graph_grant", None)
+        view.pop("graph_display_name", None)
+        for key in ("image_ratings", "segment_rating", "frame_count", "size", "steps", "seed"):
+            if key not in task:
+                continue
+            value = task[key]
+            view[key] = list(value) if isinstance(value, list) else value
+    return view
 
 
 def _grant_label(handle) -> str | None:
@@ -246,16 +294,19 @@ def _grant(value, pattern, code: str):
     return value
 
 
-def create(owner: str, body: dict) -> dict:
+def create(owner: str, body: dict, *, handoff=None) -> dict:
     """新建一个任务包。
 
     职责：字段只收句柄和意图。状态从 ``draft`` 开始。没带输出目录或 API 图时，用上次记下的句柄补上。
-    参数：``owner`` 是调用方工具名；``body`` 含图片句柄、段句柄和 fps。
+    ``backend`` 为 ``tela_video`` 时只保存规格和交接，不启动 tela，也不附带 API 图授权。
+    参数：``owner`` 是调用方工具名；``body`` 含图片句柄、段句柄和 fps；``handoff`` 是 tela 交接信封。
     返回值：任务视图。
-    副作用：写入宿主任务表。可能读偏好文件。
+    副作用：写入宿主任务表。可能读偏好文件。tela 任务会先核对授权。
     """
     if not isinstance(body, dict):
         raise VideoError("request_invalid", "任务必须是对象。")
+    if _wants_tela(body, handoff):
+        return _create_tela(owner, body, handoff)
     body = _with_prefs(body)
     task = {
         "id": _ID + uuid.uuid4().hex,
@@ -268,6 +319,8 @@ def create(owner: str, body: dict) -> dict:
         "graph_grant": _grant(body.get("graph_grant"), _GRAPH, "pack_not_director"),
         "status": "draft",
     }
+    if body.get("backend") == _COMFY:
+        task["backend"] = _COMFY
     with _lock:
         _load()
         _tasks[task["id"]] = task
@@ -304,16 +357,20 @@ def get(owner: str, task_id) -> dict:
     return _public(task)
 
 
-def update(owner: str, body: dict) -> dict:
+def update(owner: str, body: dict, *, handoff=None) -> dict:
     """更新一个仍是草稿的任务包。
 
     职责：只改调用方传来的意图字段。不改状态为已入队。
-    参数：``owner`` 是调用方；``body`` 含 ``id`` 和要改的字段。
+    任务或请求是 ``tela_video`` 时改规格和交接，不启动 tela。显式改回 ``comfyui`` 时去掉 tela 规格。
+    参数：``owner`` 是调用方；``body`` 含 ``id`` 和要改的字段；``handoff`` 是 tela 交接信封。
     返回值：任务视图。
-    副作用：写回任务表。
+    副作用：写回任务表。tela 任务会先核对授权。
     """
     if not isinstance(body, dict):
         raise VideoError("request_invalid", "任务必须是对象。")
+    existing = _load_owned(owner, body.get("id"))
+    if _wants_tela(body, handoff) or (existing.get("backend") == _TELA and body.get("backend") != _COMFY):
+        return _update_tela(owner, existing, body, handoff)
     with _lock:
         _load()
         task = _tasks.get(body.get("id"))
@@ -331,6 +388,10 @@ def update(owner: str, body: dict) -> dict:
             task["output_grant"] = _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted")
         if "graph_grant" in body:
             task["graph_grant"] = _grant(body.get("graph_grant"), _GRAPH, "pack_not_director")
+        if body.get("backend") == _COMFY:
+            task["backend"] = _COMFY
+            for key in _TELA_ONLY:
+                task.pop(key, None)
         _save()
         return _public(task)
 
@@ -525,11 +586,15 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             task.pop("error_code", None)
         elif status == "failed":
             code = error_code if isinstance(error_code, str) and error_code else "request_invalid"
-            task["error_code"] = code[:80]
+            code = code[:80]
+            task["error_code"] = code
+            if _FAILURE.fullmatch(code):
+                task["failure_reason"] = code
             task.pop("progress_percent", None)
         else:
             task.pop("progress_percent", None)
             task.pop("error_code", None)
+            task.pop("failure_reason", None)
         _save()
 
 
@@ -584,9 +649,10 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
 
 
 def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
-    """把已排队的任务提交到本机 Comfy。
+    """把已排队的任务提交到本机执行。
 
     职责：单条必须已经是 ``queued``。批量提交这个调用方当前所有排队任务，不看选择子集。
+    ``comfyui`` 和没有后端的任务仍走 Comfy。``tela_video`` 每个任务启动一次 ``tela render``，不再要求 API 图。
     参数：``owner`` 是调用方；``task_id`` 是单条句柄；``batch`` 为真时忽略句柄。
     返回值：``{"ok", "queued", "tasks"}``。刚提交时状态仍可能是 ``queued``，轮到才变 ``running``。
     副作用：核对通过后启动后台线程。核对失败的任务标成 ``failed``。
@@ -609,6 +675,15 @@ def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
         raw = _load_owned(owner, item)
         if raw.get("status") != "queued":
             raise VideoError("request_invalid", "只有排队中的任务可以提交。")
+        if raw.get("backend") == _TELA:
+            view = _public(raw)
+            try:
+                _launch_tela(owner, raw, display_name=view.get("display_name") or "")
+            except VideoError as exc:
+                mark_status(owner, item, "failed", error_code=exc.code)
+                raise
+            started.append(view)
+            continue
         if raw.get("pack_grant") and not raw.get("graph_grant"):
             mark_status(owner, item, "failed", error_code="pack_not_director")
             raise VideoError("pack_not_director", "这份草稿仍绑着旧的参考包授权，请重新选择 API 图。")
@@ -749,6 +824,457 @@ def _with_prefs(body: dict) -> dict:
     if not filled.get("graph_grant") and prefs.get("graph_grant"):
         filled["graph_grant"] = prefs["graph_grant"]
     return filled
+
+
+def stored_backend(owner: str, task_id) -> str | None:
+    """读取一条任务已经记下的后端。
+
+    职责：没有任务，或后端不是两个已知值时，返回 None。不改状态。
+    参数：``owner`` 是调用方；``task_id`` 是句柄。
+    返回值：``comfyui``、``tela_video`` 或 None。
+    副作用：可能读任务文件。
+    """
+    with _lock:
+        _load()
+        task = _tasks.get(task_id) if isinstance(task_id, str) else None
+        if not task or task.get("owner") != owner:
+            return None
+        backend = task.get("backend")
+    return backend if backend in (_COMFY, _TELA) else None
+
+
+def contains(owner: str, task_id) -> bool:
+    """这个调用方是否已经有这条任务。
+
+    职责：给协议层判断要不要先更新。不改状态。
+    参数：``owner`` 是调用方；``task_id`` 是句柄。
+    返回值：有则为 True。
+    副作用：可能读任务文件。
+    """
+    return stored_backend(owner, task_id) is not None or _owned_any(owner, task_id)
+
+
+def preview_file_ready(owner: str, task_id) -> bool:
+    """成品是否已经在授权目录里。
+
+    职责：只回答是或否。不读文件字节，也不把路径交出去。
+    参数：``owner`` 是调用方；``task_id`` 是句柄。
+    返回值：任务已是 ``done`` 且文件在授权目录里时为 True。
+    副作用：可能列出授权目录的第一层。
+    """
+    from services.tools.output_grant import grants
+
+    try:
+        raw = _load_owned(owner, task_id)
+        directory = grants().directory(raw.get("output_grant"))
+    except VideoError:
+        return False
+    if raw.get("status") != "done":
+        return False
+    return _locate_copied(directory, raw) is not None
+
+
+def launch_tela(owner: str, task_id: str, *, audit_call: bool = True) -> dict:
+    """启动一条已经确认的 tela 任务。
+
+    职责：草稿先标成排队，然后启动一次 ``tela render``。已经在排队的直接启动。
+    参数：``owner`` 是调用方；``task_id`` 是句柄；``audit_call`` 为真时记一条协议审计。
+    返回值：启动前的任务视图。状态可能仍是 ``queued``。
+    副作用：核对授权后启动后台进程。失败时把任务标成 ``failed``。
+    """
+    raw = _load_owned(owner, task_id)
+    if raw.get("backend") != _TELA:
+        raise VideoError("backend_invalid", "这不是 tela 视频任务。")
+    if raw.get("status") == "draft":
+        enqueue(owner, task_id)
+        raw = _load_owned(owner, task_id)
+    view = _public(raw)
+    try:
+        _launch_tela(owner, raw, display_name=view.get("display_name") or "", audit_call=audit_call)
+    except VideoError as exc:
+        mark_status(owner, task_id, "failed", error_code=exc.code)
+        raise
+    return view
+
+
+def _owned_any(owner: str, task_id) -> bool:
+    """任务是否属于这个调用方，不管有没有后端字段。
+
+    职责：旧的 Comfy 任务没有 backend。``contains`` 仍要认出它们。
+    参数：``owner`` 是调用方；``task_id`` 是句柄。
+    返回值：属于则为 True。
+    副作用：可能读任务文件。
+    """
+    with _lock:
+        _load()
+        task = _tasks.get(task_id) if isinstance(task_id, str) else None
+    return bool(task and task.get("owner") == owner)
+
+
+def _wants_tela(body: dict, handoff) -> bool:
+    """这次请求是不是要走 tela。
+
+    职责：后端和交接必须一致。缺省后端不是 tela。
+    参数：``body`` 是任务对象；``handoff`` 是交接信封或 None。
+    返回值：要走 tela 时为 True。
+    副作用：两边冲突或写出第三种后端时抛 ``VideoError(backend_invalid)``。
+    """
+    backend = body.get("backend")
+    handoff_tela = isinstance(handoff, dict) and (
+        handoff.get("provider") == _TELA or handoff.get("op") == "create_tela_video_task"
+    )
+    if backend == _TELA or handoff_tela:
+        if backend not in (None, "", _TELA):
+            raise VideoError("backend_invalid", "后端只能是 comfyui 或 tela_video。")
+        return True
+    if backend not in (None, "", _COMFY):
+        raise VideoError("backend_invalid", "后端只能是 comfyui 或 tela_video。")
+    return False
+
+
+def _create_tela(owner: str, body: dict, handoff) -> dict:
+    """新建一条 tela 任务。
+
+    职责：核对授权和规格，状态固定为 ``draft``。不启动进程。
+    参数：``owner`` 是调用方；``body`` 是任务对象；``handoff`` 是交接信封。
+    返回值：任务视图。
+    副作用：写入任务表。
+    """
+    from services.tools.output_grant import grants
+    from services.tools.protocol import require_tela_grant
+
+    require_tela_grant(owner, "create_tela_video_task", "tela_video_task")
+    spec = _agreed_spec(body, handoff)
+    grants().directory(spec["output_grant"])
+    task_id = spec.pop("id", None)
+    if isinstance(task_id, str) and contains(owner, task_id):
+        return _update_tela(owner, _load_owned(owner, task_id), body, handoff)
+    if not isinstance(task_id, str):
+        task_id = _ID + uuid.uuid4().hex
+    task = {
+        "id": task_id,
+        "owner": owner,
+        "backend": _TELA,
+        "status": "draft",
+        "handoff": _stored_handoff(spec, task_id),
+    }
+    task.update(spec)
+    with _lock:
+        _load()
+        if task_id in _tasks:
+            raise VideoError("handle_invalid", "任务句柄不正确。")
+        _tasks[task_id] = task
+        _save()
+        return _public(task)
+
+
+def _update_tela(owner: str, existing: dict, body: dict, handoff) -> dict:
+    """改一条 tela 任务的规格。
+
+    职责：不改状态，不启动进程，不留下 API 图授权。
+    参数：``owner`` 是调用方；``existing`` 是当前记录；``body`` 是新字段；``handoff`` 是交接信封。
+    返回值：任务视图。
+    副作用：写回任务表。
+    """
+    from services.tools.output_grant import grants
+    from services.tools.protocol import require_tela_grant
+
+    require_tela_grant(owner, "create_tela_video_task", "tela_video_task")
+    merged = dict(existing)
+    merged.update({key: body[key] for key in body if key != "status"})
+    merged["backend"] = _TELA
+    spec = _agreed_spec(merged, handoff)
+    spec.pop("id", None)
+    grants().directory(spec["output_grant"])
+    with _lock:
+        _load()
+        task = _tasks.get(existing["id"])
+        if not task or task.get("owner") != owner:
+            raise VideoError("handle_invalid", "没有这个任务。")
+        for key in _TELA_ONLY:
+            task.pop(key, None)
+        task.pop("graph_grant", None)
+        task.update(spec)
+        task["backend"] = _TELA
+        task["handoff"] = _stored_handoff(spec, existing["id"])
+        _save()
+        return _public(task)
+
+
+def _launch_tela(owner: str, raw: dict, *, display_name: str, audit_call: bool = True) -> None:
+    """核对之后启动一次 render。
+
+    职责：授权失败或规格失败时记协议审计。成功启动后也记一条。不在这里等待进程结束。
+    参数：``owner`` 是调用方；``raw`` 是排队中的任务；``display_name`` 是展示名；``audit_call`` 控制协议审计。
+    返回值：无。
+    副作用：可能启动后台进程，并记审计。审计不带文案和路径。
+    """
+    from services.tools import tela_run
+    from services.tools.output_grant import audit
+    from services.tools.protocol import require_tela_grant
+
+    try:
+        require_tela_grant(owner, "create_tela_video_task", "tela_video_task")
+        snapshot = tela_run.prepare(owner, raw, display_name=display_name)
+    except VideoError as exc:
+        if audit_call:
+            audit(
+                "protocol.call", op="create_tela_video_task", caller=owner, provider=_TELA,
+                ok=False, error_code=exc.code,
+            )
+        raise
+    if audit_call:
+        rating = raw.get("rating") if raw.get("rating") in ("general", "adult") else None
+        audit(
+            "protocol.call", op="create_tela_video_task", caller=owner, provider=_TELA,
+            ok=True, rating=rating,
+        )
+    tela_run.start(snapshot)
+
+
+def _agreed_spec(body: dict, handoff) -> dict:
+    """让任务正文和交接正文变成同一份规格。
+
+    职责：两边都给时，对齐后的规格必须相同。交接缺失时只信任务正文。
+    参数：``body`` 是任务对象；``handoff`` 是交接信封或 None。
+    返回值：规范化规格。可能含 ``id``。
+    副作用：不一致时抛 ``VideoError(request_invalid)``。
+    """
+    spec = _normalize_tela(body, task=True)
+    if not isinstance(handoff, dict) or not isinstance(handoff.get("body"), dict):
+        return spec
+    other = _normalize_tela(handoff["body"], task=False)
+    left = {key: spec[key] for key in spec if key != "id"}
+    right = {key: other[key] for key in other if key != "id"}
+    if left != right:
+        raise VideoError("request_invalid", "交接规格和任务不一致。")
+    if "id" not in spec and "id" in other:
+        spec["id"] = other["id"]
+    return spec
+
+
+def _stored_handoff(spec: dict, task_id: str) -> dict:
+    """留下可以写进任务表的交接。
+
+    职责：只留句柄和规格。``starts_generation`` 固定为 false，避免把保存这一步当成启动。
+    参数：``spec`` 是规范化规格；``task_id`` 是任务句柄。
+    返回值：新的交接对象。
+    副作用：无。
+    """
+    body = {key: spec[key] for key in _TELA_FIELDS if key in spec}
+    body["id"] = task_id
+    return {
+        "transport": "in_process",
+        "network": False,
+        "provider": _TELA,
+        "op": "create_tela_video_task",
+        "body": body,
+        "confirm": False,
+        "audit": True,
+        "grant": "grant_record_only",
+        "resource_kind": "tela_video_task",
+        "starts_generation": False,
+    }
+
+
+def _normalize_tela(body: dict, *, task: bool) -> dict:
+    """把 tela 请求收成句柄和规格。
+
+    职责：对齐 ``17k+5``，帧率固定 24，分级按墨水原则。拒绝量化、路径、像素、文案正文和 API 图。
+    参数：``body`` 是请求对象；``task`` 为真时允许带 ``backend`` 和 ``status``，但它们不进入规格。
+    返回值：新的规格。有合法 ``id`` 时带上。
+    副作用：不修改 ``body``。不合法时抛 ``VideoError``。
+    """
+    import math
+
+    if not isinstance(body, dict):
+        raise VideoError("request_invalid", "任务必须是对象。")
+    keys: set[str] = set()
+    _collect_keys(body, keys)
+    if "__bytes__" in keys or keys & _PIXEL_KEYS:
+        raise VideoError("pixels_forbidden", "像素不能进入 tela 视频任务。")
+    if keys & _PATH_KEYS:
+        raise VideoError("path_forbidden", "路径不能进入 tela 视频任务。")
+    if keys & _COPY_KEYS:
+        raise VideoError("copy_refused", "视频文案不保存在 tela 视频任务里。")
+    if keys & _QUANT_KEYS or "graph_grant" in keys:
+        raise VideoError("request_invalid", "量化由宿主固定，请求不能改。" if keys & _QUANT_KEYS else "tela 生成不使用 API 图授权。")
+    allowed = set(_TELA_FIELDS) | {"id"}
+    if task:
+        allowed |= {"backend", "status", "owner", "handoff", "progress_percent", "error_code", "failure_reason", "output_name"}
+    if set(body) - allowed:
+        raise VideoError("request_invalid", "任务含有无法识别的字段。")
+    if "fps" in body and body.get("fps") not in (None, _TELA_FPS):
+        raise VideoError("request_invalid", "tela 生成的帧率是 24。")
+    images = body.get("image_handles")
+    ratings = body.get("image_ratings")
+    if not isinstance(images, list) or not images or not isinstance(ratings, list) or len(ratings) != len(images):
+        raise VideoError("handle_invalid", "图片句柄不正确。")
+    seen = []
+    checked = []
+    for handle, rating in zip(images, ratings):
+        if not isinstance(handle, str) or _IMAGE.fullmatch(handle) is None or handle in seen:
+            raise VideoError("handle_invalid", "图片句柄不正确。")
+        if rating not in ("general", "adult"):
+            raise VideoError("rating_invalid", "分级只能是 general 或 adult。")
+        seen.append(handle)
+        checked.append(rating)
+    segment = body.get("segment_handle")
+    segment_rating = body.get("segment_rating")
+    if not isinstance(segment, str) or _SEGMENT.fullmatch(segment) is None or not segment.startswith("vs_"):
+        raise VideoError("handle_invalid", "段句柄不正确。")
+    if segment_rating not in ("general", "adult"):
+        raise VideoError("rating_invalid", "分级只能是 general 或 adult。")
+    rating = "adult" if "adult" in checked or segment_rating == "adult" else "general"
+    if "rating" in body and body.get("rating") != rating:
+        raise VideoError("rating_invalid", "分级必须跟墨水原则一致。")
+    frames = _snap_request(body, math)
+    if frames % _TELA_FPS == 0:
+        duration = frames // _TELA_FPS
+    else:
+        duration = frames / _TELA_FPS
+    spec = {
+        "image_handles": seen,
+        "image_ratings": checked,
+        "segment_handle": segment,
+        "segment_rating": segment_rating,
+        "output_grant": _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted"),
+        "frame_count": frames,
+        "duration_sec": duration,
+        "fps": _TELA_FPS,
+        "size": _tela_size(body.get("size")),
+        "steps": _tela_steps(body.get("steps")),
+        "seed": _tela_seed(body.get("seed")),
+        "rating": rating,
+    }
+    if spec["output_grant"] is None:
+        raise VideoError("output_dir_not_granted", "输出目录还没有按目录授权。")
+    if "id" in body and body.get("id") not in (None, ""):
+        if not isinstance(body.get("id"), str) or not body["id"].startswith(_ID) or len(body["id"]) != len(_ID) + 32:
+            raise VideoError("handle_invalid", "任务句柄不正确。")
+        spec["id"] = body["id"]
+    return spec
+
+
+def _collect_keys(value, keys: set[str]) -> None:
+    """收集嵌套对象的键。
+
+    职责：用来拒绝像素、路径和量化开关。不把正文抄出去。
+    参数：``value`` 是任意 JSON 值；``keys`` 是收集用的集合。
+    返回值：无。
+    副作用：往 ``keys`` 里加键名。发现字节时加入 ``__bytes__``。
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(key, str):
+                keys.add(key)
+            _collect_keys(child, keys)
+        return
+    if isinstance(value, list):
+        for child in value:
+            _collect_keys(child, keys)
+        return
+    if isinstance(value, (bytes, bytearray)):
+        keys.add("__bytes__")
+
+
+def _snap_request(body: dict, math) -> int:
+    """从时长或帧数得到对齐后的帧数。
+
+    职责：两者都缺则拒绝。只给一个就按那个对齐。两个都给时，对齐结果必须相同。
+    参数：``body`` 是 tela 请求；``math`` 是 math 模块。
+    返回值：``17k+5`` 上的帧数。
+    副作用：对不齐时抛 ``VideoError(duration_invalid)``。
+    """
+    has_duration = "duration_sec" in body and body.get("duration_sec") is not None
+    has_frames = "frame_count" in body and body.get("frame_count") is not None
+    if not has_duration and not has_frames:
+        raise VideoError("duration_invalid", "要指定时长或帧数。")
+    snapped_duration = None
+    snapped_frames = None
+    if has_duration:
+        duration = body.get("duration_sec")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration):
+            raise VideoError("duration_invalid", "时长还不是一个正数。")
+        if duration <= 0 or duration > 600:
+            raise VideoError("duration_invalid", "时长还不是一个正数。")
+        snapped_duration = _snap_frames(duration * _TELA_FPS, math)
+    if has_frames:
+        raw = body.get("frame_count")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise VideoError("duration_invalid", "时长还不是一个正数。")
+        snapped_frames = _snap_frames(raw, math)
+    if snapped_duration is not None and snapped_frames is not None and snapped_duration != snapped_frames:
+        raise VideoError("duration_invalid", "时长和帧数对不齐。")
+    return snapped_frames if snapped_frames is not None else snapped_duration
+
+
+def _snap_frames(raw_frames, math) -> int:
+    """把帧数对齐到 H3 的 ``17k+5``。
+
+    职责：不足 5 帧时抬到 5。半帧向上。对齐后超过 600 秒则拒绝。
+    参数：``raw_frames`` 是按 24 fps 计的帧数；``math`` 是 math 模块。
+    返回值：对齐后的整数帧数。
+    副作用：不是正数或超过上限时抛 ``VideoError(duration_invalid)``。
+    """
+    if isinstance(raw_frames, bool) or not isinstance(raw_frames, (int, float)) or not math.isfinite(raw_frames) or raw_frames <= 0:
+        raise VideoError("duration_invalid", "时长还不是一个正数。")
+    if raw_frames < _H3_OFFSET:
+        snapped = _H3_OFFSET
+    else:
+        slots = int(math.floor((raw_frames - _H3_OFFSET) / _H3_STRIDE + 0.5))
+        if slots < 0:
+            slots = 0
+        snapped = _H3_STRIDE * slots + _H3_OFFSET
+    if snapped / _TELA_FPS > 600:
+        raise VideoError("duration_invalid", "时长还不是一个正数。")
+    return snapped
+
+
+def _tela_size(value) -> str:
+    """取出宽高都是 32 的倍数的尺寸。
+
+    职责：只接受 ``宽x高``。两边都不超过 4096。
+    参数：``value`` 是请求里的 ``size``。
+    返回值：规范化的 ``宽x高``。
+    副作用：不合法时抛 ``VideoError(size_invalid)``。
+    """
+    if not isinstance(value, str):
+        raise VideoError("size_invalid", "尺寸必须是 32 的倍数。")
+    match = re.fullmatch(r"([1-9][0-9]*)x([1-9][0-9]*)", value)
+    if match is None:
+        raise VideoError("size_invalid", "尺寸必须是 32 的倍数。")
+    width = int(match.group(1))
+    height = int(match.group(2))
+    if width > _SIZE_MAX or height > _SIZE_MAX or width % 32 or height % 32:
+        raise VideoError("size_invalid", "尺寸必须是 32 的倍数。")
+    return f"{width}x{height}"
+
+
+def _tela_steps(value) -> int:
+    """取出步数。
+
+    职责：只接受 1 到 100 的整数。布尔值不算。
+    参数：``value`` 是请求里的 ``steps``。
+    返回值：步数。
+    副作用：不合法时抛 ``VideoError(steps_invalid)``。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > _STEP_MAX:
+        raise VideoError("steps_invalid", "步数必须是 1 到 100 的整数。")
+    return value
+
+
+def _tela_seed(value) -> int:
+    """取出种子。
+
+    职责：只接受 0 到 4294967295 的整数。布尔值不算。
+    参数：``value`` 是请求里的 ``seed``。
+    返回值：种子。
+    副作用：不合法时抛 ``VideoError(seed_invalid)``。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _SEED_MAX:
+        raise VideoError("seed_invalid", "种子必须是 0 到 4294967295 的整数。")
+    return value
 
 
 def reset_for_tests() -> None:

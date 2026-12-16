@@ -169,6 +169,7 @@ def self_check() -> None:
     _check_video_tasks_survive_reload()
     _check_issue_154()
     _check_scene_video_waits_past_slice()
+    _check_tela_host()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -3084,6 +3085,469 @@ def _check_issue_154() -> None:
         shutil.rmtree(planted, ignore_errors=True)
         shutil.rmtree(grant_dir, ignore_errors=True)
     print("issue 154 host ok")
+
+
+def _check_tela_host() -> None:
+    """宿主安装 issue 164 的两份清单，并在确认执行时为每条 tela 任务启动一次 render。"""
+    import shutil
+    import tempfile
+
+    from services.tools import output_grant, packs, protocol, sandbox, tela_run, video_tasks
+    from services.tools.video_host import TELA_QUANT, VideoError
+
+    banned = "D:" + "\\tela"
+    for module in (tela_run, video_tasks, protocol, packs):
+        text = open(module.__file__, encoding="utf-8").read()
+        if banned in text or "D:/tela" in text:
+            comfy_poc.fail(f"{module.__name__} 写死了 tela 安装目录")
+    comfy_host = {
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True,
+        "resolves_pixels": True, "output": "granted_directory", "fixed_resolution": "768P",
+        "inject_verified": True, "cancel": False,
+    }
+    if packs._host_execution_problems(comfy_host):
+        comfy_poc.fail("原来的 Comfy host_execution 被 tela 字段校验带坏了")
+    root = tempfile.mkdtemp(prefix="mas-tela-host-")
+    data = os.path.join(root, "data")
+    installed = os.path.join(root, "packs")
+    os.makedirs(data)
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    saved_png = protocol.load_referable_png
+    saved_text = protocol.load_segment_text
+    secret_text = "copy-secret-body"
+    secret_pixels = b"pixels-secret"
+    ver = "ver_" + "ab" * 16
+    vs = "vs_" + "cd" * 16
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = installed
+        sandbox.DATA_DIR = data
+        video_tasks.reset_for_tests()
+        tela_run.reset_for_tests()
+        output_grant.clear_audit()
+        _install_issue_164_packs(root)
+        scene = packs.find("scene_video")
+        tela = packs.find("tela_video")
+        if scene is None or tela is None:
+            comfy_poc.fail("scene_video 或 tela_video 没有装上")
+        for pack in (scene, tela):
+            perms = set(pack.grant_record().get("permissions") or [])
+            if perms & {"network", "read_local_content", "write_files", "send_local_to_model"}:
+                comfy_poc.fail(f"{pack.name} 的沙箱权限被打开了：{perms}")
+        if scene.grant_record().get("protocol", {}).get("handoff_calls") != list(protocol.TELA_OPS):
+            comfy_poc.fail(f"交接调用没有写入授权：{scene.grant_record()}")
+        if tela.grant_record().get("library", {}).get("protocol_ops") != list(protocol.TELA_OPS):
+            comfy_poc.fail(f"tela 的 protocol_ops 没有写入授权：{tela.grant_record()}")
+        try:
+            tela_run.locations()
+        except VideoError as exc:
+            if exc.code != "tela_unavailable" or banned in exc.message:
+                comfy_poc.fail(f"缺少配置时不应该猜安装目录：{exc.code} {exc.message}")
+        else:
+            comfy_poc.fail("没有配置也解析出了 tela 路径")
+        file_bin = os.path.join(root, "from-file-tela")
+        with open(os.path.join(data, "tela.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "schema": "mas.tela/1",
+                "executable": file_bin,
+                "checkpoint": os.path.join(root, "from-file-ckpt"),
+                "text_encoder": os.path.join(root, "from-file-text"),
+                "ffmpeg": os.path.join(root, "from-file-ffmpeg"),
+            }, handle)
+        if tela_run.locations()["executable"] != file_bin:
+            comfy_poc.fail("没有读取数据目录里的 tela.json")
+        env_bin = os.path.join(root, "from-env-tela")
+        os.environ["MAS_TELA_BIN"] = env_bin
+        if tela_run.locations()["executable"] != env_bin or tela_run.locations()["checkpoint"] != os.path.join(root, "from-file-ckpt"):
+            comfy_poc.fail("环境变量没有盖过配置文件里的可执行文件")
+        os.environ.pop("MAS_TELA_BIN", None)
+        out_dir = os.path.join(root, "out")
+        os.makedirs(out_dir)
+        grant = output_grant.grants().grant_directory(out_dir)
+        record_path = os.path.join(root, "record.json")
+        exe = _write_fake_tela(root, "tela-ok", record_path, fail=False)
+        fail_exe = _write_fake_tela(root, "tela-fail", record_path, fail=True)
+        for name in ("checkpoint", "text-encoder", "ffmpeg"):
+            with open(os.path.join(root, name), "wb") as handle:
+                handle.write(b"weight")
+        tela_run.set_locations_for_tests({
+            "executable": exe,
+            "checkpoint": os.path.join(root, "checkpoint"),
+            "text_encoder": os.path.join(root, "text-encoder"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+
+        def fake_png(handle):
+            if handle != ver:
+                raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+            return secret_pixels, 32, 32
+
+        def fake_text(handle):
+            if handle != vs:
+                raise VideoError("request_invalid", "没有可用的视频文案。")
+            return secret_text
+
+        protocol.load_referable_png = fake_png
+        protocol.load_segment_text = fake_text
+        body = _tela_body(ver, vs, grant, seed=7, adult=True)
+        created = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "create", "target": "tela_video",
+            "handoff": _tela_handoff(body), "body": body,
+        })
+        task = created.get("task") if isinstance(created, dict) else None
+        if not task or not str(task.get("id") or "").startswith("vt_") or task.get("backend") != "tela_video" \
+                or task.get("status") != "draft" or task.get("rating") != "adult" or "graph_grant" in task:
+            comfy_poc.fail(f"创建 tela 任务没有返回 vt_ 视图：{created}")
+        task_id = task["id"]
+        dumped = json.dumps(created, ensure_ascii=False)
+        if secret_text in dumped or secret_pixels.hex() in dumped or out_dir in dumped or "data:video" in dumped:
+            comfy_poc.fail("创建结果把文案、像素或路径交回了沙箱")
+        if os.path.exists(record_path + ".8") or os.path.exists(record_path + ".7"):
+            comfy_poc.fail("创建任务时就启动了 tela")
+        if not any(item.get("op") == "create_tela_video_task" and item.get("ok") is True for item in output_grant.audit_log()):
+            comfy_poc.fail(f"创建交接没有审计：{output_grant.audit_log()}")
+        body["id"] = task_id
+        body["seed"] = 8
+        updated = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "update", "target": "tela_video",
+            "handoff": _tela_handoff(body), "body": body,
+        })
+        if updated.get("task", {}).get("seed") != 8 or updated.get("task", {}).get("status") != "draft":
+            comfy_poc.fail(f"更新没有保存规格：{updated}")
+        if os.path.exists(record_path + ".8"):
+            comfy_poc.fail("更新任务时启动了 tela")
+        queued = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "enqueue", "target": "tela_video",
+            "handoff": _tela_handoff(body), "body": body,
+        })
+        if queued.get("task", {}).get("status") != "queued" or os.path.exists(record_path + ".8"):
+            comfy_poc.fail(f"入队不应该启动 tela：{queued}")
+        held = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "execute_batch", "submit_prompt": True, "body": {},
+        }, confirm=None)
+        held_code = held.get("code") or (held.get("error") or {}).get("code")
+        if held_code != "confirm_required" or video_tasks.get("scene_video", task_id).get("status") != "queued":
+            comfy_poc.fail(f"未确认的批量执行不该启动：{held}")
+        second = _tela_body(ver, vs, grant, seed=9, adult=False)
+        second_task = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "create", "target": "tela_video",
+            "handoff": _tela_handoff(second), "body": second,
+        }).get("task")
+        second["id"] = second_task["id"]
+        protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "enqueue", "target": "tela_video",
+            "handoff": _tela_handoff(second), "body": second,
+        })
+        asked = protocol.handle("scene_video", {"protocol": {
+            "op": "get_tela_video_task", "provider": "tela_video", "body": {"id": task_id},
+            "confirm": False, "starts_generation": False,
+        }})
+        asked_body = json.loads(asked["result"]["content"][0]["text"])
+        if asked_body.get("status") != "queued" or asked_body.get("preview_ready") is not None \
+                or "data:" in json.dumps(asked_body) or secret_text in json.dumps(asked_body) or out_dir in json.dumps(asked_body):
+            comfy_poc.fail(f"查询任务的沙箱视图不对：{asked_body}")
+        started = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "execute_batch", "submit_prompt": True, "body": {},
+        }, confirm=True)
+        if started.get("ok") is not True or len(started.get("tasks") or []) != 2:
+            comfy_poc.fail(f"确认执行没有收下两条 tela 任务：{started}")
+        tela_run.wait_background()
+        rows = []
+        for seed_name in ("8", "9"):
+            path = record_path + "." + seed_name
+            if not os.path.isfile(path):
+                comfy_poc.fail(f"应该每个任务一个 tela render，缺少种子 {seed_name}")
+            rows.append(json.load(open(path, encoding="utf-8")))
+        seeds = []
+        for row in rows:
+            argv = row["argv"]
+            if argv[1] != "render" or "serve" in argv or argv.count("--quant") != 1 \
+                    or argv[argv.index("--quant") + 1] != TELA_QUANT:
+                comfy_poc.fail(f"tela 命令不是 Phase 1 的 render：{argv}")
+            if "--frames" not in argv or argv[argv.index("--frames") + 1] != "192":
+                comfy_poc.fail(f"8 秒没有对齐到 192 帧：{argv}")
+            if row.get("ffmpeg") != os.path.join(root, "ffmpeg") or row.get("prompt") != secret_text:
+                comfy_poc.fail("ffmpeg 或文案没有注入到 tela 进程")
+            if secret_pixels.hex() not in row.get("refs"):
+                comfy_poc.fail("参考图像素没有注入到 tela 进程")
+            seeds.append(int(argv[argv.index("--seed") + 1]))
+        if sorted(seeds) != [8, 9]:
+            comfy_poc.fail(f"两条任务的种子不对：{seeds}")
+        if (task_id, 40) not in tela_run.progress_events() or (second_task["id"], 40) not in tela_run.progress_events():
+            comfy_poc.fail(f"进度没有写回任务：{tela_run.progress_events()}")
+        done = video_tasks.get("scene_video", task_id)
+        if done.get("status") != "done" or done.get("progress_percent") is not None or done.get("rating") != "adult":
+            comfy_poc.fail(f"完成后的任务视图不对：{done}")
+        listed = video_tasks.list_tasks("scene_video")
+        if not any(item.get("id") == task_id and item.get("backend") == "tela_video" and item.get("rating") == "adult" for item in listed["tasks"]):
+            comfy_poc.fail(f"任务列表没有把后端和分级交给面板事件：{listed}")
+        result = protocol.handle("scene_video", {"protocol": {
+            "op": "get_tela_video_result", "provider": "tela_video", "body": {"id": task_id},
+            "confirm": False, "starts_generation": False,
+        }})
+        result_body = json.loads(result["result"]["content"][0]["text"])
+        result_text = json.dumps(result_body, ensure_ascii=False)
+        if result_body.get("preview_ready") is not True or "data:" in result_text or secret_text in result_text \
+                or out_dir in result_text or result_body.get("failure_reason"):
+            comfy_poc.fail(f"读结果不应该带预览字节或路径：{result_body}")
+        preview = video_tasks.task_preview("scene_video", task_id)
+        if not str(preview.get("data_url") or "").startswith("data:video/"):
+            comfy_poc.fail(f"成品进入授权目录后没有 data:video 预览：{preview}")
+        if secret_text in json.dumps(output_grant.audit_log(), ensure_ascii=False) or out_dir in json.dumps(output_grant.audit_log()):
+            comfy_poc.fail("审计里出现了文案或路径")
+        bad = _tela_body(ver, vs, grant, seed=1, adult=False)
+        bad["quant"] = "dit=w4a8"
+        rejected = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "create", "target": "tela_video", "body": bad,
+        })
+        rejected_code = rejected.get("code") or (rejected.get("error") or {}).get("code")
+        if rejected_code != "request_invalid" or os.path.exists(record_path + ".1"):
+            comfy_poc.fail(f"请求里的量化没有被拒绝：{rejected}")
+        tela_run.set_locations_for_tests({
+            "executable": fail_exe,
+            "checkpoint": os.path.join(root, "checkpoint"),
+            "text_encoder": os.path.join(root, "text-encoder"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        failed_body = _tela_body(ver, vs, grant, seed=3, adult=False)
+        failed_task = protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "create", "target": "tela_video",
+            "handoff": _tela_handoff(failed_body), "body": failed_body,
+        }).get("task")
+        failed_body["id"] = failed_task["id"]
+        protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "enqueue", "target": "tela_video",
+            "handoff": _tela_handoff(failed_body), "body": failed_body,
+        })
+        protocol._fulfill_resource("scene_video", {
+            "kind": "video_task_pack", "op": "execute", "submit_prompt": True,
+            "body": {"id": failed_task["id"]},
+        }, confirm=True)
+        tela_run.wait_background()
+        failed_view = video_tasks.get("scene_video", failed_task["id"])
+        if failed_view.get("status") != "failed" or failed_view.get("failure_reason") != "tela_failed":
+            comfy_poc.fail(f"失败原因没有回到任务视图：{failed_view}")
+        failed_result = json.loads(protocol.handle("scene_video", {"protocol": {
+            "op": "get_tela_video_result", "provider": "tela_video", "body": {"id": failed_task["id"]},
+            "starts_generation": False,
+        }})["result"]["content"][0]["text"])
+        if failed_result.get("failure_reason") != "tela_failed" or failed_result.get("preview_ready") is not False:
+            comfy_poc.fail(f"失败结果视图不对：{failed_result}")
+        comfy_task = video_tasks.create("scene_video", {
+            "image_handles": [ver], "segment_handle": vs, "fps": 24, "output_grant": grant,
+        })
+        if comfy_task.get("backend") == "tela_video" or "graph_grant" not in comfy_task:
+            comfy_poc.fail(f"缺省后端不再是 Comfy：{comfy_task}")
+        video_tasks.enqueue("scene_video", comfy_task["id"])
+        try:
+            video_tasks.execute("scene_video", comfy_task["id"])
+        except VideoError as exc:
+            if exc.code != "pack_not_director":
+                comfy_poc.fail(f"Comfy 任务没有继续要求 API 图：{exc.code}")
+        else:
+            comfy_poc.fail("没有 API 图的 Comfy 任务被提交了")
+        if video_tasks.get("scene_video", comfy_task["id"]).get("status") != "failed":
+            comfy_poc.fail("Comfy 失败没有留下 failed")
+        stranger = protocol.handle("other_tool", {"protocol": {
+            "op": "get_tela_video_task", "provider": "tela_video", "body": {"id": task_id},
+        }})
+        if stranger.get("error", {}).get("data", {}).get("code") != "protocol_not_granted":
+            comfy_poc.fail(f"未授权的查询没有被拒绝：{stranger}")
+        if not any(item.get("op") == "get_tela_video_task" and item.get("ok") is False for item in output_grant.audit_log()):
+            comfy_poc.fail("未授权的查询没有审计")
+    finally:
+        protocol.load_referable_png = saved_png
+        protocol.load_segment_text = saved_text
+        tela_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        output_grant.clear_audit()
+        sandbox.DATA_DIR = saved_data
+        os.environ.pop("MAS_TELA_BIN", None)
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("tela host ok")
+
+
+def _install_issue_164_packs(root: str) -> None:
+    """安装带新字段的 scene_video 和 tela_video 清单。
+
+    职责：字段对齐已推送的工具包。不把真实提示词写进测试。
+    参数：``root`` 是临时目录。
+    返回值：无。
+    副作用：把两个包装进测试用的工具目录。
+    """
+    from services.tools import packs
+    from services.tools.video_host import TELA_QUANT
+
+    def base(name, order):
+        return {
+            "schema": packs.SCHEMA, "name": name, "version": "0.1.0",
+            "description": "检查用的视频工具包。", "order": order, "mutating": True, "confirm": "always",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {
+                "read_local_content": False, "network": False, "write_files": False,
+                "send_local_to_model": False, "ui": True,
+            },
+            "ui": {"title": name, "panel": {"script": "ui/panel.js", "title": name, "mount": "dialog"}},
+            "content": {"rating": "adult", "min_age": 18, "label": "成人模式", "confirm": "开启前确认已满 18 岁。"},
+        }
+
+    scene = base("scene_video", 17)
+    scene["library"] = {"panel_ops": ["protocol_request", "host_request", "read_task_prefs", "request_video", "resource_request"], "host_ops": []}
+    scene["protocol"] = {
+        "role": "consumer", "transport": "in_process", "network": False, "provider": "keyframe_manager",
+        "calls": [
+            "list_referable_images", "get_referable_image", "list_video_copy_scenes",
+            "get_scene_video_copy", "set_scene_video_copy", "execute_video_task_batch",
+        ],
+        "resources": ["referable_image_preview", "scene_video_copy_text", "scene_video_copy_write", "video_task_pack"],
+        "handoff_provider": "tela_video",
+        "handoff_calls": ["create_tela_video_task", "get_tela_video_task", "get_tela_video_result"],
+        "handoff_calls_exist_in_host": False,
+    }
+    scene["tela_handoff"] = {
+        "provider": "tela_video", "transport": "in_process", "network": False,
+        "default_backend": "comfyui", "backends": ["comfyui", "tela_video"],
+        "calls": ["create_tela_video_task", "get_tela_video_task", "get_tela_video_result"],
+        "calls_exist_in_host": False,
+        "resource_kinds": ["tela_video_task", "tela_video_result"],
+        "graph_grant": False, "runner": "tela_render", "one_process_per_task": True, "serve": False,
+        "quant": TELA_QUANT, "quant_parameter": False, "frame_rule": "17k+5", "fps": 24,
+        "size_multiple": 32, "sandbox_runs_tela": False, "implemented_in": "multimodal-agent-studio",
+    }
+    scene["host_execution"] = {
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True, "resolves_pixels": True,
+        "output": "granted_directory", "fixed_resolution": "768P", "inject_verified": True, "cancel": False,
+    }
+    tela = base("tela_video", 18)
+    tela["library"] = {"panel_ops": ["describe"], "host_ops": [], "protocol_ops": [
+        "create_tela_video_task", "get_tela_video_task", "get_tela_video_result",
+    ]}
+    tela["protocol"] = {
+        "role": "provider", "transport": "in_process", "network": False,
+        "calls": ["create_tela_video_task", "get_tela_video_task", "get_tela_video_result"],
+        "resources": ["tela_video_task", "tela_video_result"],
+        "calls_exist_in_host": False,
+    }
+    tela["host_execution"] = {
+        "runner": "tela_render", "one_process_per_task": True, "serve": False, "quant": TELA_QUANT,
+        "quant_parameter": False, "sandbox_runs_tela": False, "output": "granted_directory",
+        "cancel": False, "implemented_in": "multimodal-agent-studio", "exists_in_host": False,
+    }
+    extra = dict(scene, surprise=True)
+    if not packs.validate_manifest(extra):
+        comfy_poc.fail("不认识的清单字段没有被拒绝")
+    for manifest in (scene, tela):
+        problems = packs.validate_manifest(manifest)
+        if problems:
+            comfy_poc.fail(f"{manifest['name']} 清单没有通过：{problems}")
+        folder = os.path.join(root, manifest["name"])
+        os.makedirs(os.path.join(folder, "ui"))
+        with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'local_resource': True}\n")
+        with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function(){});\n")
+        info = packs.inspect(folder)
+        if info["problems"]:
+            comfy_poc.fail(f"{manifest['name']} 安装检查失败：{info['problems']}")
+        packs.install(folder, info["accept"])
+
+
+def _tela_body(image: str, segment: str, grant: str, *, seed: int, adult: bool) -> dict:
+    """拼一条 tela 任务正文。
+
+    职责：只放句柄和规格。不放文案、像素、路径或量化开关。
+    参数：``image``、``segment``、``grant`` 是句柄；``seed`` 是种子；``adult`` 决定图分级。
+    返回值：新的 dict。
+    副作用：无。
+    """
+    rating = "adult" if adult else "general"
+    return {
+        "backend": "tela_video",
+        "image_handles": [image],
+        "image_ratings": [rating],
+        "segment_handle": segment,
+        "segment_rating": rating,
+        "output_grant": grant,
+        "duration_sec": 8,
+        "fps": 24,
+        "size": "672x992",
+        "steps": 20,
+        "seed": seed,
+        "rating": rating,
+        "status": "draft",
+    }
+
+
+def _tela_handoff(body: dict) -> dict:
+    """拼一条不启动生成的交接信封。
+
+    职责：和工具包交给宿主的形状一致。确认留在批量执行。
+    参数：``body`` 是任务正文。
+    返回值：交接对象。
+    副作用：无。
+    """
+    spec = {key: body[key] for key in body if key not in ("backend", "status")}
+    return {
+        "transport": "in_process", "network": False, "provider": "tela_video",
+        "op": "create_tela_video_task", "body": spec, "confirm": False, "audit": True,
+        "grant": "grant_record_only", "resource_kind": "tela_video_task",
+        "starts_generation": False, "exists_in_host": False,
+    }
+
+
+def _write_fake_tela(root: str, name: str, record_path: str, *, fail: bool) -> str:
+    """写一个不生成真实视频的假 tela。
+
+    职责：成功时记下参数、文案和参考图，并写出一个假的 mp4。失败时直接退出。
+    参数：``root`` 是临时目录；``name`` 是文件名；``record_path`` 是记录文件；``fail`` 为真时退出码为 1。
+    返回值：可执行文件路径。
+    副作用：写文件并加上可执行权限。
+    """
+    import stat
+
+    path = os.path.join(root, name)
+    if fail:
+        script = "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+    else:
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"record = {json.dumps(record_path)}\n"
+            "argv = sys.argv\n"
+            "def val(flag):\n"
+            "    return argv[argv.index(flag) + 1] if flag in argv else ''\n"
+            "prompt = ''\n"
+            "pref = val('--prompt')\n"
+            "if pref.startswith('@'):\n"
+            "    prompt = open(pref[1:], encoding='utf-8').read()\n"
+            "refs = []\n"
+            "index = 0\n"
+            "while index < len(argv):\n"
+            "    if argv[index] == '--ref':\n"
+            "        refs.append(open(argv[index + 1], 'rb').read().hex())\n"
+            "        index += 2\n"
+            "        continue\n"
+            "    index += 1\n"
+            "entry = {'argv': argv, 'ffmpeg': os.environ.get('TELA_FFMPEG'), 'prompt': prompt, 'refs': refs}\n"
+            "with open(record + '.' + val('--seed'), 'w', encoding='utf-8') as handle:\n"
+            "    json.dump(entry, handle)\n"
+            "print('progress 40', flush=True)\n"
+            "out = val('-o')\n"
+            "if out:\n"
+            "    with open(out, 'wb') as handle:\n"
+            "        handle.write(b'fake-mp4')\n"
+        )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(script)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+    return path
 
 
 def main() -> None:

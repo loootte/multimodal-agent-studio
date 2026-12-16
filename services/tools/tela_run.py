@@ -1,0 +1,406 @@
+"""把已排队的 tela 视频任务交给本机 ``tela render``。
+
+职责：每个任务启动一个进程，用完即退出。不启动常驻 ``tela serve``，也不打开端口。
+量化固定为 Phase 1。参考图像素和文案正文只在这个进程里使用，不交回沙箱。
+可执行文件、主模型、文本编码器和 ffmpeg 由宿主配置，不写死安装目录。
+参数：无。本模块没有进程入口。
+返回值：无。
+副作用：可能读取关键帧图和文案，并在已授权的输出目录写成品。
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import threading
+
+from services.tools.output_grant import audit, grants
+from services.tools.video_host import TELA_QUANT, VideoError
+
+_ENV_KEYS = {
+    "executable": "MAS_TELA_BIN",
+    "checkpoint": "MAS_TELA_CHECKPOINT",
+    "text_encoder": "MAS_TELA_TEXT_ENCODER",
+    "ffmpeg": "MAS_TELA_FFMPEG",
+}
+_LOCATION_KEYS = ("executable", "checkpoint", "text_encoder", "ffmpeg")
+_QUANT_KEYS = frozenset({"quant", "quantization", "quant_mode"})
+_lock = threading.Lock()
+_threads: list[threading.Thread] = []
+_override: dict | None = None
+_progress_seen: list[tuple[str, int]] = []
+
+
+def set_locations_for_tests(locations) -> None:
+    """检查时替换 tela 的四个位置。
+
+    职责：传入四个路径，或 None 恢复按环境和配置文件读取。不写安装目录。
+    参数：``locations`` 是含 executable、checkpoint、text_encoder、ffmpeg 的字典，或 None。
+    返回值：无。
+    副作用：替换进程内的位置覆盖。
+    """
+    global _override
+    _override = dict(locations) if isinstance(locations, dict) else None
+
+
+def reset_for_tests() -> None:
+    """清掉检查用的替换，并等后台进程结束。
+
+    职责：避免一条检查的可执行文件漏到下一条。
+    参数：无。
+    返回值：无。
+    副作用：等待已经启动的后台线程，最多几秒，并清空进度记录。
+    """
+    global _override
+    wait_background()
+    _override = None
+    _progress_seen.clear()
+
+
+def wait_background(timeout: float = 5) -> None:
+    """等后台 ``tela render`` 结束。
+
+    职责：检查用来观察成品是否落地。正式页面不等这条。
+    参数：``timeout`` 是每条线程最多等的秒数。
+    返回值：无。
+    副作用：阻塞到线程结束或超时。
+    """
+    with _lock:
+        pending = list(_threads)
+        _threads.clear()
+    for thread in pending:
+        thread.join(timeout)
+
+
+def progress_events() -> list[tuple[str, int]]:
+    """后台已经写入过的进度。
+
+    职责：给检查看这次有没有把百分比写进任务。不交给沙箱。
+    参数：无。
+    返回值：``(任务句柄, 百分比)`` 列表的副本。
+    副作用：无。
+    """
+    with _lock:
+        return list(_progress_seen)
+
+
+def locations() -> dict:
+    """解析本机 tela 的四个路径。
+
+    职责：检查覆盖优先，其次是环境变量，再次是数据目录里的 ``tela.json``。
+    四项缺一就失败。不猜测、不写入任何预装目录。
+    参数：无。
+    返回值：``executable``、``checkpoint``、``text_encoder``、``ffmpeg`` 四个字符串。
+    副作用：可能读取配置文件。缺配置时抛 ``VideoError(tela_unavailable)``。
+    """
+    if isinstance(_override, dict):
+        found = _take(_override)
+    else:
+        found = {}
+        stored = _file_locations()
+        for key, env_name in _ENV_KEYS.items():
+            env_value = os.environ.get(env_name)
+            if isinstance(env_value, str) and env_value.strip():
+                found[key] = env_value.strip()
+            elif isinstance(stored.get(key), str) and stored[key].strip():
+                found[key] = stored[key].strip()
+    return _require_locations(found)
+
+
+def build_argv(spec: dict, places: dict, *, prompt_file: str, ref_files: list[str], output_path: str) -> list[str]:
+    """拼一次 ``tela render`` 的参数。
+
+    职责：子命令固定为 render。量化固定为 Phase 1，不从规格里读。
+    参考图和文案用宿主临时文件注入。不包含 ``serve``。
+    参数：``spec`` 是已经核对过的规格；``places`` 是四个路径；``prompt_file`` 是文案文件；
+    ``ref_files`` 是参考图文件；``output_path`` 是授权目录里的成品路径。
+    返回值：传给子进程的参数列表。
+    副作用：规格里夹带量化开关时抛 ``VideoError(request_invalid)``。
+    """
+    if not isinstance(spec, dict) or set(spec) & _QUANT_KEYS:
+        raise VideoError("request_invalid", "量化由宿主固定，请求不能改。")
+    argv = [
+        places["executable"],
+        "render",
+        "--checkpoint", places["checkpoint"],
+        "--text-encoder", places["text_encoder"],
+        "--quant", TELA_QUANT,
+        "--size", str(spec["size"]),
+        "--frames", str(spec["frame_count"]),
+        "--steps", str(spec["steps"]),
+        "--seed", str(spec["seed"]),
+        "--prompt", "@" + prompt_file,
+    ]
+    for ref in ref_files:
+        argv.extend(["--ref", ref])
+    argv.extend(["-o", output_path])
+    if "serve" in argv:
+        raise VideoError("request_invalid", "tela 不常驻服务。")
+    return argv
+
+
+def prepare(owner: str, task: dict, *, display_name: str) -> dict:
+    """在启动进程前备好这一次渲染。
+
+    职责：按句柄向关键帧管理器取像素和文案，写进宿主临时文件。核对输出授权和四个路径。
+    不把像素、正文或路径放进返回给面板的对象。这里只返回后台线程用的快照。
+    参数：``owner`` 是调用方；``task`` 是宿主任务记录；``display_name`` 是派生的展示名。
+    返回值：后台快照。
+    副作用：读关键帧库和配置。失败时删掉已经写下的临时文件，并抛 ``VideoError``。
+    """
+    from services.tools import protocol
+    from services.tools.video_run import product_filename
+
+    if task.get("backend") != "tela_video":
+        raise VideoError("backend_invalid", "这不是 tela 视频任务。")
+    if task.get("status") != "queued":
+        raise VideoError("request_invalid", "只有排队中的任务可以提交。")
+    if set(task) & _QUANT_KEYS:
+        raise VideoError("request_invalid", "量化由宿主固定，请求不能改。")
+    output = task.get("output_grant")
+    if not isinstance(output, str) or not output:
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    directory = grants().directory(output)
+    places = _existing(locations())
+    handles = task.get("image_handles")
+    if not isinstance(handles, list) or not handles:
+        raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+    filename = product_filename(display_name, "clip.mp4")
+    output_path = os.path.join(directory, filename)
+    folder = tempfile.mkdtemp(prefix="mas-tela-")
+    try:
+        ref_files = []
+        for index, handle in enumerate(handles):
+            raw, _width, _height = protocol.load_referable_png(handle)
+            if not isinstance(raw, bytes) or not raw:
+                raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+            ref_path = os.path.join(folder, f"ref-{index}.png")
+            with open(ref_path, "wb") as handle_io:
+                handle_io.write(raw)
+            ref_files.append(ref_path)
+        text = protocol.load_segment_text(task.get("segment_handle"))
+        if not isinstance(text, str) or not text.strip():
+            raise VideoError("request_invalid", "没有可用的视频文案。")
+        prompt_file = os.path.join(folder, "prompt.txt")
+        with open(prompt_file, "w", encoding="utf-8") as handle_io:
+            handle_io.write(text)
+        argv = build_argv(
+            task, places, prompt_file=prompt_file, ref_files=ref_files, output_path=output_path,
+        )
+    except Exception:
+        _remove_tree(folder)
+        raise
+    env = dict(os.environ)
+    env["TELA_FFMPEG"] = places["ffmpeg"]
+    env["TELA_OVERWRITE"] = "1"
+    return {
+        "owner": owner,
+        "id": task["id"],
+        "argv": argv,
+        "env": env,
+        "folder": folder,
+        "output_path": output_path,
+        "output_name": filename,
+    }
+
+
+def start(snapshot: dict) -> None:
+    """在后台跑这一次 ``tela render``。
+
+    职责：调用方立刻返回。一个任务一个进程，不留下常驻服务。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：启动一条后台线程。
+    """
+    thread = threading.Thread(target=_guarded, args=(snapshot,), daemon=True)
+    with _lock:
+        _threads.append(thread)
+    thread.start()
+
+
+def _guarded(snapshot: dict) -> None:
+    """跑完或失败后改任务状态。
+
+    职责：成功标成 ``done``。失败标成 ``failed`` 并留下短错误码。临时文件在结束后删除。
+    参数：``snapshot`` 是后台快照。
+    返回值：无。
+    副作用：可能改任务状态，并记审计。审计不带文案和路径。
+    """
+    from services.tools import video_tasks
+
+    try:
+        _execute(snapshot)
+    except VideoError as exc:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
+        audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        return
+    except Exception:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="tela_failed")
+        audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code="tela_failed")
+        return
+    finally:
+        _remove_tree(snapshot.get("folder"))
+    video_tasks.note_output_name(snapshot["owner"], snapshot["id"], snapshot["output_name"])
+    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
+    audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=True)
+
+
+def _execute(snapshot: dict) -> None:
+    """启动一次 render 并等它退出。
+
+    职责：读标准输出里的 ``progress N``，写回任务百分比。退出码不是 0 或成品没落地就失败。
+    不把标准输出交回沙箱。
+    参数：``snapshot`` 是后台快照。
+    返回值：无。
+    副作用：创建子进程，并可能改进度。
+    """
+    from services.tools import video_tasks
+
+    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
+    _remember_progress(snapshot["id"], 0)
+    try:
+        process = subprocess.Popen(
+            snapshot["argv"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=snapshot["env"],
+            cwd=snapshot.get("folder") or None,
+        )
+    except OSError as exc:
+        raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
+    assert process.stdout is not None
+    for raw_line in process.stdout:
+        percent = _progress_line(raw_line)
+        if percent is None:
+            continue
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+        _remember_progress(snapshot["id"], percent)
+    process.wait()
+    if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
+        raise VideoError("tela_failed", "tela 没有生成成品。")
+
+
+def _progress_line(raw_line: bytes) -> int | None:
+    """从一行输出里取出百分比。
+
+    职责：只认 ``progress N`` 或单独一个整数。其它输出忽略，避免把文案当进度。
+    参数：``raw_line`` 是子进程的一行标准输出。
+    返回值：0 到 100 的整数。认不出时为 None。
+    副作用：无。
+    """
+    try:
+        text = raw_line.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return None
+    if text.lower().startswith("progress "):
+        text = text.split(None, 1)[1].strip()
+    if not text.isdigit():
+        return None
+    percent = int(text)
+    if percent > 100:
+        return None
+    return percent
+
+
+def _remember_progress(task_id: str, percent: int) -> None:
+    """记下一次进度，供检查核对。
+
+    职责：只留句柄和整数。不留路径和文案。
+    参数：``task_id`` 是任务句柄；``percent`` 是百分比。
+    返回值：无。
+    副作用：追加进程内列表。
+    """
+    with _lock:
+        _progress_seen.append((task_id, percent))
+        if len(_progress_seen) > 200:
+            del _progress_seen[:-200]
+
+
+def _take(source: dict) -> dict:
+    """从一份字典里抄出非空路径。
+
+    职责：只抄四个已知键。不接受其它键当成路径来源。
+    参数：``source`` 是覆盖或配置对象。
+    返回值：新的字典。
+    副作用：无。
+    """
+    found = {}
+    for key in _LOCATION_KEYS:
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            found[key] = value.strip()
+    return found
+
+
+def _require_locations(found: dict) -> dict:
+    """四个路径必须齐全。
+
+    职责：少一项就失败，不补默认安装目录。
+    参数：``found`` 是已经抄出的路径。
+    返回值：四个键都在的新字典。
+    副作用：缺项时抛 ``VideoError(tela_unavailable)``。
+    """
+    if any(key not in found for key in _LOCATION_KEYS):
+        raise VideoError("tela_unavailable", "本机 tela 还没有配置可执行文件、主模型、文本编码器或 ffmpeg。")
+    return {key: found[key] for key in _LOCATION_KEYS}
+
+
+def _existing(places: dict) -> dict:
+    """确认四个路径都指向文件，并且可执行文件可以运行。
+
+    职责：在启动前失败。不搜索其它目录。
+    参数：``places`` 是 ``locations`` 的返回值。
+    返回值：同一份路径。
+    副作用：文件不存在或不能执行时抛 ``VideoError(tela_unavailable)``。
+    """
+    for key in _LOCATION_KEYS:
+        if not os.path.isfile(places[key]):
+            raise VideoError("tela_unavailable", "本机 tela 还没有配置可执行文件、主模型、文本编码器或 ffmpeg。")
+    if os.name != "nt" and not os.access(places["executable"], os.X_OK):
+        raise VideoError("tela_unavailable", "本机 tela 还没有配置可执行文件、主模型、文本编码器或 ffmpeg。")
+    return places
+
+
+def _file_locations() -> dict:
+    """读取数据目录里的 tela 配置。
+
+    职责：文件不在或坏了就当没配置。只认四个路径字段。
+    参数：无。
+    返回值：可能不完整的路径字典。
+    副作用：可能读 ``tela.json``。
+    """
+    import json
+
+    from services.tools import sandbox
+
+    base = sandbox.DATA_DIR or os.environ.get("MAS_DATA_DIR")
+    if not base:
+        return {}
+    path = os.path.join(os.path.realpath(base), "tela.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema") not in (None, "mas.tela/1"):
+        return {}
+    return _take(data)
+
+
+def _remove_tree(folder) -> None:
+    """删掉一次渲染的临时目录。
+
+    职责：只删宿主自己创建的临时目录。授权目录里的成品不在这里。
+    参数：``folder`` 是临时目录。空值时什么都不做。
+    返回值：无。
+    副作用：删除该目录。删不掉就留下，不把错误交回沙箱。
+    """
+    import shutil
+
+    if not isinstance(folder, str) or not folder:
+        return
+    shutil.rmtree(folder, ignore_errors=True)
