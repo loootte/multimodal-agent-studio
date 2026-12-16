@@ -2,6 +2,7 @@
 
 职责：每个任务启动一个进程，用完即退出。不启动常驻 ``tela serve``，也不打开端口。
 量化固定为 Phase 1。参考图像素和文案正文只在这个进程里使用，不交回沙箱。
+``--preview on`` 让采样 HUD 在标准错误不是终端时也写出来。宿主只从中取出 ``step N/M``。
 可执行文件、主模型、文本编码器和 ffmpeg 由宿主配置，不写死安装目录。
 参数：无。本模块没有进程入口。
 返回值：无。
@@ -11,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -26,6 +28,9 @@ _ENV_KEYS = {
 }
 _LOCATION_KEYS = ("executable", "checkpoint", "text_encoder", "ffmpeg")
 _QUANT_KEYS = frozenset({"quant", "quantization", "quant_mode"})
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_STEP = re.compile(r"\bstep\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+_STEP_MAX = 10000
 _lock = threading.Lock()
 _threads: list[threading.Thread] = []
 _override: dict | None = None
@@ -112,6 +117,7 @@ def build_argv(spec: dict, places: dict, *, prompt_file: str, ref_files: list[st
     """拼一次 ``tela render`` 的参数。
 
     职责：子命令固定为 render。量化固定为 Phase 1，不从规格里读。
+    ``--preview on`` 让 HUD 在标准错误不是终端时也输出 ``step N/M``。
     参考图和文案用宿主临时文件注入。不包含 ``serve``。
     参数：``spec`` 是已经核对过的规格；``places`` 是四个路径；``prompt_file`` 是文案文件；
     ``ref_files`` 是参考图文件；``output_path`` 是授权目录里的成品路径。
@@ -126,6 +132,7 @@ def build_argv(spec: dict, places: dict, *, prompt_file: str, ref_files: list[st
         "--checkpoint", places["checkpoint"],
         "--text-encoder", places["text_encoder"],
         "--quant", TELA_QUANT,
+        "--preview", "on",
         "--size", str(spec["size"]),
         "--frames", str(spec["frame_count"]),
         "--steps", str(spec["steps"]),
@@ -253,8 +260,8 @@ def _guarded(snapshot: dict) -> None:
 def _execute(snapshot: dict) -> None:
     """启动一次 render 并等它退出。
 
-    职责：读标准输出里的 ``progress N``，写回任务百分比。退出码不是 0 或成品没落地就失败。
-    不把标准输出交回沙箱。
+    职责：标准输出里的 ``progress N`` 和标准错误 HUD 里的 ``step N/M`` 都写回任务。
+    标准错误可以带路径和文件名，这里只留下步数，不保存原文。退出码不是 0 或成品没落地就失败。
     参数：``snapshot`` 是后台快照。
     返回值：无。
     副作用：创建子进程，并可能改进度。
@@ -268,22 +275,86 @@ def _execute(snapshot: dict) -> None:
             snapshot["argv"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=snapshot["env"],
             cwd=snapshot.get("folder") or None,
         )
     except OSError as exc:
         raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
-    assert process.stdout is not None
-    for raw_line in process.stdout:
-        percent = _progress_line(raw_line)
-        if percent is None:
-            continue
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
-        _remember_progress(snapshot["id"], percent)
+    assert process.stderr is not None
+    reader = threading.Thread(
+        target=_read_stderr,
+        args=(process.stderr, snapshot["owner"], snapshot["id"]),
+        daemon=True,
+    )
+    reader.start()
+    try:
+        assert process.stdout is not None
+        for raw_line in process.stdout:
+            percent = _progress_line(raw_line)
+            if percent is None:
+                continue
+            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+            _remember_progress(snapshot["id"], percent)
+    finally:
+        reader.join()
     process.wait()
     if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
         raise VideoError("tela_failed", "tela 没有生成成品。")
+
+
+def _read_stderr(pipe, owner: str, task_id: str) -> None:
+    """读完标准错误，只把采样步数写回任务。
+
+    职责：HUD 在管道上仍会写出 ``step N/M``。其它文字，包括路径和成品文件名，读过即丢。
+    参数：``pipe`` 是子进程的标准错误；``owner`` 是调用方；``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能把百分比和步数写进任务。不保存管道里的原文。
+    """
+    from services.tools import video_tasks
+
+    try:
+        for raw_line in pipe:
+            found = _sampling_step(raw_line)
+            if found is None:
+                continue
+            step, steps = found
+            percent = (step * 100) // steps
+            video_tasks.mark_status(
+                owner, task_id, "running", progress=percent, step=step, steps=steps,
+            )
+            _remember_progress(task_id, percent)
+    except Exception:
+        return
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
+def _sampling_step(raw_line: bytes) -> tuple[int, int] | None:
+    """从 HUD 文本里取出当前步和总步数。
+
+    职责：只认 ``step N/M``。去掉 ANSI 颜色。``done N/M``、``N/M blocks`` 和 ``s/step`` 都不是采样步。
+    同一段里有多次时用最后一次。不返回原文。
+    参数：``raw_line`` 是标准错误的一段字节。
+    返回值：``(当前步, 总步数)``。认不出时为 None。当前步从 1 计，且不超过总步数。
+    副作用：无。
+    """
+    try:
+        text = raw_line.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    text = _ANSI.sub("", text)
+    found = None
+    for match in _STEP.finditer(text):
+        step = int(match.group(1))
+        steps = int(match.group(2))
+        if step < 1 or steps < 1 or step > steps or steps > _STEP_MAX:
+            continue
+        found = (step, steps)
+    return found
 
 
 def _progress_line(raw_line: bytes) -> int | None:

@@ -170,6 +170,7 @@ def self_check() -> None:
     _check_issue_154()
     _check_scene_video_waits_past_slice()
     _check_generation_timing()
+    _check_tela_sampling_progress()
     _check_tela_host()
 
 
@@ -3248,6 +3249,127 @@ def _check_generation_timing() -> None:
         sandbox.DATA_DIR = saved
         shutil.rmtree(root, ignore_errors=True)
     print("generation timing ok")
+
+
+def _check_tela_sampling_progress() -> None:
+    """tela 的采样 HUD 在非终端上也能变成进度条和 step N/M。原文不进任务视图。"""
+    import shutil
+    import stat
+    import tempfile
+    import time
+
+    from apps.web import server
+    from services.tools import sandbox, tela_run, video_tasks
+    from services.tools.video_host import TELA_QUANT
+
+    hud = (
+        "\x1b[15A\r\x1b[38;2;180;180;180mstep 3/20\x1b[0m   "
+        "SECRETPATH\\ckpt.safetensors  D:/out/clip.mp4\x1b[K\n"
+        "12/50 blocks\n"
+        "1.2 s/step\n"
+        "done 20/20\n"
+        "\x1b[0mstep 8/20\x1b[0m   SECRETPATH\\ckpt.safetensors clip.mp4\n"
+    )
+    if tela_run._sampling_step(hud.encode("utf-8")) != (8, 20):
+        comfy_poc.fail("HUD 里最后一次 step N/M 没有被取出来")
+    for raw in (b"12/50 blocks\n", b"1.2 s/step\n", b"done 20/20\n", b"step 0/20\n", b"step 21/20\n", b"step 8/0\n"):
+        if tela_run._sampling_step(raw) is not None:
+            comfy_poc.fail(f"不该把这段当成采样步：{raw!r}")
+    if tela_run._sampling_step("noise step 4/20 then step 19/20 SECRETPATH".encode("utf-8")) != (19, 20):
+        comfy_poc.fail("同一段里应该留下最后一次 step N/M")
+
+    argv = tela_run.build_argv(
+        {"size": "672x992", "frame_count": 192, "steps": 20, "seed": 1},
+        {"executable": "tela", "checkpoint": "ckpt", "text_encoder": "text", "ffmpeg": "ffmpeg"},
+        prompt_file="prompt.txt", ref_files=["ref.png"], output_path="out.mp4",
+    )
+    if argv.count("--quant") != 1 or argv[argv.index("--quant") + 1] != TELA_QUANT \
+            or TELA_QUANT != "dit=asym_w4a8:int8" or argv.count("--preview") != 1 \
+            or argv[argv.index("--preview") + 1] != "on" or "serve" in argv:
+        comfy_poc.fail(f"render 参数没有在保持 Phase 1 的同时打开 HUD：{argv}")
+    route = open(server.__file__, encoding="utf-8").read()
+    if "def _video_task_status_route" not in route or "video_tasks.list_tasks(name)" not in route:
+        comfy_poc.fail("任务状态接口不再返回公开任务视图")
+
+    root = tempfile.mkdtemp(prefix="tela-step-")
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = root
+    video_tasks.reset_for_tests()
+    tela_run.reset_for_tests()
+    go = os.path.join(root, "go")
+    out = os.path.join(root, "clip.mp4")
+    try:
+        exe = os.path.join(root, "tela-hud")
+        with open(exe, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "sys.stderr.write(" + repr(hud) + ")\n"
+                "sys.stderr.flush()\n"
+                "go = sys.argv[sys.argv.index('--go') + 1]\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "deadline = time.time() + 4\n"
+                "while time.time() < deadline and not os.path.exists(go):\n"
+                "    time.sleep(0.05)\n"
+                "open(out, 'wb').write(b'fake-mp4')\n"
+            )
+        os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        task = video_tasks.create("step_tool", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 8,
+        })
+        folder = os.path.join(root, "tmp")
+        os.makedirs(folder)
+        tela_run.start({
+            "owner": "step_tool",
+            "id": task["id"],
+            "argv": [exe, "--go", go, "-o", out],
+            "env": os.environ.copy(),
+            "folder": folder,
+            "output_path": out,
+            "output_name": "clip.mp4",
+        })
+        seen = None
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            view = video_tasks.get("step_tool", task["id"])
+            if view.get("generation_step") == 8:
+                seen = view
+                break
+            time.sleep(0.05)
+        listed = video_tasks.list_tasks("step_tool")
+        listed_row = next(item for item in listed["tasks"] if item.get("id") == task["id"])
+        stored = open(os.path.join(root, "video_tasks.json"), encoding="utf-8").read()
+        if seen is None or seen.get("status") != "running" or seen.get("progress_percent") != 40 \
+                or seen.get("generation_steps") != 20 or listed_row.get("generation_step") != 8 \
+                or listed_row.get("generation_steps") != 20 or listed_row.get("progress_percent") != 40 \
+                or "SECRETPATH" in json.dumps(seen) or "SECRETPATH" in json.dumps(listed_row) \
+                or "SECRETPATH" in stored or "clip.mp4" in json.dumps(seen) or seen.get("steps") == 8:
+            comfy_poc.fail(f"生成中的公开视图没有 step 8/20：{seen}")
+        if (task["id"], 40) not in tela_run.progress_events() or (task["id"], 15) not in tela_run.progress_events():
+            comfy_poc.fail(f"步数没有换成百分比：{tela_run.progress_events()}")
+    finally:
+        try:
+            open(go, "w", encoding="utf-8").write("1")
+        except OSError:
+            pass
+        tela_run.reset_for_tests()
+        finished = video_tasks.get("step_tool", task["id"]) if "task" in dir() else {}
+        if finished:
+            done_text = json.dumps(finished)
+            if finished.get("status") != "done" or finished.get("progress_percent") is not None \
+                    or "generation_step" in finished or "generation_steps" in finished \
+                    or "SECRETPATH" in done_text:
+                video_tasks.reset_for_tests()
+                sandbox.DATA_DIR = saved
+                shutil.rmtree(root, ignore_errors=True)
+                comfy_poc.fail(f"结束后不该再带采样步或 HUD 原文：{finished}")
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("tela sampling progress ok")
 
 
 def _check_issue_154() -> None:
