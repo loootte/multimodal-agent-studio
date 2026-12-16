@@ -5,6 +5,7 @@
 入队核对通过后立刻标成 queued。ComfyUI 任务在确认执行后走原来的后台提交。
 ``backend`` 为 ``tela_video`` 的创建、更新和入队只保存任务和交接，不启动 tela。
 确认执行时，排队中的 tela 任务才各启动一次 ``tela render``。参考包不能入队。
+生成真正开始和结束时记下墙钟时间。公开视图再给出耗时秒数，不把片长当成耗时。
 参数：无。本模块没有进程入口。
 返回值：无。
 副作用：在宿主数据目录写入任务记录，并可能启动后台跑图。
@@ -17,6 +18,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import uuid
 
 from services.tools.video_host import VideoError
@@ -58,6 +60,10 @@ _GRAPH = re.compile(r"^ag_[0-9a-f]{32}$")
 _lock = threading.Lock()
 _tasks: dict[str, dict] = {}
 _loaded = False
+_clock = time.time
+_EPOCH_MAX = 10**11
+_TIMING_STORED = ("generation_started_at", "generation_finished_at")
+_TIMING_EXTRA = ("generation_elapsed_sec", "generation_timing")
 
 
 def _store_path() -> str | None:
@@ -137,6 +143,107 @@ def _plain_number(value) -> str:
     return str(value)
 
 
+def set_clock_for_tests(clock) -> None:
+    """检查时替换记生成耗时的钟。
+
+    职责：传入返回 Unix 秒的可调用对象。传 None 恢复 ``time.time``。
+    参数：``clock`` 是可调用对象或 None。
+    返回值：无。
+    副作用：替换进程内的钟。不改已经写下的时间。
+    """
+    global _clock
+    _clock = clock if callable(clock) else time.time
+
+
+def _now() -> int:
+    """当前 Unix 秒。
+
+    职责：生成开始和结束都用同一只钟。检查可以换掉它。
+    参数：无。
+    返回值：非负整数秒。钟坏了时退回 ``time.time``。
+    副作用：无。
+    """
+    stamped = _epoch(_clock())
+    if stamped is None:
+        stamped = _epoch(time.time())
+    return 0 if stamped is None else stamped
+
+
+def _epoch(value) -> int | None:
+    """收下已经记下的 Unix 秒。
+
+    职责：只接受有限的非负数字。布尔值不算。缺了或坏了就当没记过，不另造一个时间。
+    参数：``value`` 是任务记录里的时间。
+    返回值：整数秒。不能用时为 None。
+    副作用：无。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or value != value or value > _EPOCH_MAX:
+        return None
+    return int(value)
+
+
+def _clear_generation_times(task: dict) -> None:
+    """去掉这一次生成的开始和结束时间。
+
+    职责：任务回到还没开始的状态时，旧的耗时不能留下来。
+    参数：``task`` 是内存里的任务。
+    返回值：无。
+    副作用：从这条记录上删掉两个时间字段。
+    """
+    for key in _TIMING_STORED:
+        task.pop(key, None)
+
+
+def _stamp_generation_end(task: dict) -> None:
+    """在生成结束时记下时间。
+
+    职责：只有这次已经有开始时间、还没有结束时间时才记。没开始过的失败不补时间。
+    参数：``task`` 是内存里的任务。
+    返回值：无。
+    副作用：可能写入 ``generation_finished_at``。
+    """
+    if _epoch(task.get("generation_started_at")) is None:
+        return
+    if _epoch(task.get("generation_finished_at")) is not None:
+        return
+    task["generation_finished_at"] = _now()
+
+
+def _generation_view(task: dict) -> dict:
+    """给面板的生成耗时。
+
+    职责：耗时是开始生成到结束的墙钟秒数，不是片长 ``duration_sec``。
+    生成中用当前时间减开始时间。还没开始不给耗时。
+    已经结束但没有记下时间的，标成 ``unrecorded``，不补时间。
+    参数：``task`` 是内存里的任务。
+    返回值：要并进公开视图的字段。``generation_timing`` 一定有。
+    ``none`` 是还没开始；``running`` 是生成中；``recorded`` 是记下了开始和结束；
+    ``unrecorded`` 是已结束但没有时间。耗时和两个时间只在用得上时出现。
+    副作用：无。不改任务记录。
+    """
+    status = task.get("status")
+    started = _epoch(task.get("generation_started_at"))
+    finished = _epoch(task.get("generation_finished_at"))
+    if status == "running" and started is not None:
+        return {
+            "generation_timing": "running",
+            "generation_started_at": started,
+            "generation_elapsed_sec": max(0, _now() - started),
+        }
+    if status in ("done", "failed") and started is not None and finished is not None:
+        return {
+            "generation_timing": "recorded",
+            "generation_started_at": started,
+            "generation_finished_at": finished,
+            "generation_elapsed_sec": max(0, finished - started),
+        }
+    if status in ("done", "failed"):
+        return {"generation_timing": "unrecorded"}
+    return {"generation_timing": "none"}
+
+
 def _display_name(task: dict) -> str:
     """在展示时派生任务名称。
 
@@ -161,9 +268,10 @@ def _display_name(task: dict) -> str:
 def _public(task: dict) -> dict:
     """交给调用方的任务视图。
 
-    职责：只有句柄、意图和派生的 ``display_name``。没有路径、像素和文案正文。
+    职责：只有句柄、意图、派生的 ``display_name`` 和生成耗时。没有路径、像素和文案正文。
+    耗时来自开始和结束的墙钟时间，不是 ``duration_sec``。
     参数：``task`` 是内存里的任务。
-    返回值：新的 dict。展示名不在这份返回值之外另存。
+    返回值：新的 dict。展示名和耗时不在这份返回值之外另存。
     副作用：可能读取关键帧库。不改任务记录。
     """
     view = {
@@ -198,6 +306,7 @@ def _public(task: dict) -> dict:
                 continue
             value = task[key]
             view[key] = list(value) if isinstance(value, list) else value
+    view.update(_generation_view(task))
     return view
 
 
@@ -565,6 +674,9 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
     """后台改一条任务的状态。
 
     职责：接受 ``queued``、``running``、``done``、``failed``。失败不再退回草稿。
+    第一次离开非运行状态、进入 ``running`` 时记下生成开始。之后的进度更新不改这个开始时间。
+    进入 ``done`` 或 ``failed`` 时，若这次已经开始且还没有结束时间，记下结束。
+    还没开始就失败，或回到排队，都不补时间。
     参数：``owner`` 是调用方；``task_id`` 是任务；``status`` 是新状态；
     ``error_code`` 只在失败时留下；``progress`` 是 0 到 100 的整数。
     返回值：无。
@@ -577,14 +689,19 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
         task = _tasks.get(task_id)
         if not task or task.get("owner") != owner:
             return
+        previous = task.get("status")
         task["status"] = status
         if status == "running":
+            if previous != "running":
+                task["generation_started_at"] = _now()
+                task.pop("generation_finished_at", None)
             if isinstance(progress, int) and not isinstance(progress, bool):
                 task["progress_percent"] = max(0, min(100, progress))
             elif not isinstance(task.get("progress_percent"), int):
                 task["progress_percent"] = 0
             task.pop("error_code", None)
         elif status == "failed":
+            _stamp_generation_end(task)
             code = error_code if isinstance(error_code, str) and error_code else "request_invalid"
             code = code[:80]
             task["error_code"] = code
@@ -592,6 +709,10 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
                 task["failure_reason"] = code
             task.pop("progress_percent", None)
         else:
+            if status == "done":
+                _stamp_generation_end(task)
+            else:
+                _clear_generation_times(task)
             task.pop("progress_percent", None)
             task.pop("error_code", None)
             task.pop("failure_reason", None)
@@ -618,7 +739,7 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
     """只把任务标成排队。
 
     职责：``draft``、``done``、``failed`` 变成 ``queued``。不核对 Comfy，不上传，不提交。
-    已经在排队的保持原样。正在生成的拒绝。
+    已经在排队的保持原样。正在生成的拒绝。回到排队时清掉上一次的生成时间。
     参数：``owner`` 是调用方；``task_id`` 是任务或任务列表；``batch`` 表示批量。
     返回值：``{"ok", "queued", "tasks"}``。
     副作用：写任务表。不启动后台线程。
@@ -642,6 +763,7 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
                 task["status"] = "queued"
                 task.pop("progress_percent", None)
                 task.pop("error_code", None)
+                _clear_generation_times(task)
             changed.append(task)
         _save()
         views = [_public(task) for task in changed]
@@ -1101,7 +1223,10 @@ def _normalize_tela(body: dict, *, task: bool) -> dict:
         raise VideoError("request_invalid", "量化由宿主固定，请求不能改。" if keys & _QUANT_KEYS else "tela 生成不使用 API 图授权。")
     allowed = set(_TELA_FIELDS) | {"id"}
     if task:
-        allowed |= {"backend", "status", "owner", "handoff", "progress_percent", "error_code", "failure_reason", "output_name"}
+        allowed |= {
+            "backend", "status", "owner", "handoff", "progress_percent", "error_code",
+            "failure_reason", "output_name", *_TIMING_STORED, *_TIMING_EXTRA,
+        }
     if set(body) - allowed:
         raise VideoError("request_invalid", "任务含有无法识别的字段。")
     if "fps" in body and body.get("fps") not in (None, _TELA_FPS):
@@ -1283,9 +1408,10 @@ def reset_for_tests() -> None:
     职责：检查之间使用。不删别的工具的数据。
     参数：无。
     返回值：无。
-    副作用：清空进程内任务表，并忘掉已加载标记。
+    副作用：清空进程内任务表，忘掉已加载标记，并把记时的钟恢复成 ``time.time``。
     """
-    global _loaded
+    global _loaded, _clock
     with _lock:
         _tasks.clear()
         _loaded = False
+        _clock = time.time

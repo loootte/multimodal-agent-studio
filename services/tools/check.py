@@ -169,6 +169,7 @@ def self_check() -> None:
     _check_video_tasks_survive_reload()
     _check_issue_154()
     _check_scene_video_waits_past_slice()
+    _check_generation_timing()
     _check_tela_host()
 
 
@@ -2895,6 +2896,358 @@ def _check_scene_video_waits_past_slice() -> None:
         sandbox.DATA_DIR = saved
         shutil.rmtree(root, ignore_errors=True)
     print("scene video waits past slice ok")
+
+
+def _check_generation_timing() -> None:
+    """生成耗时从真正开始记到结束。旧任务没有时间时仍能读，也不补时间。"""
+    import shutil
+    import stat
+    import tempfile
+
+    from services.tools import sandbox, tela_run, video_run, video_tasks
+
+    root = tempfile.mkdtemp(prefix="vt-timing-")
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = root
+    video_tasks.reset_for_tests()
+    video_run.reset_for_tests()
+    tela_run.reset_for_tests()
+    box = {"now": 1_700_000_000}
+    video_tasks.set_clock_for_tests(lambda: box["now"])
+    try:
+        owner = "timing_tool"
+        draft = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+        if draft.get("generation_timing") != "none" or "generation_elapsed_sec" in draft \
+                or "generation_started_at" in draft:
+            comfy_poc.fail(f"还没开始的任务不该有耗时：{draft}")
+        video_tasks.enqueue(owner, draft["id"])
+        queued = video_tasks.get(owner, draft["id"])
+        if queued.get("generation_timing") != "none" or "generation_elapsed_sec" in queued:
+            comfy_poc.fail(f"排队中的任务不该有耗时：{queued}")
+
+        video_tasks.mark_status(owner, draft["id"], "running", progress=0)
+        box["now"] = 1_700_000_030
+        video_tasks.mark_status(owner, draft["id"], "running", progress=40)
+        running = video_tasks.get(owner, draft["id"])
+        if running.get("generation_timing") != "running" or running.get("generation_started_at") != 1_700_000_000 \
+                or running.get("generation_elapsed_sec") != 30 or running.get("progress_percent") != 40 \
+                or "generation_finished_at" in running or running.get("duration_sec") != 5:
+            comfy_poc.fail(f"生成中的耗时没有按开始时间往前走：{running}")
+        box["now"] = 1_700_000_427
+        video_tasks.mark_status(owner, draft["id"], "done")
+        done = video_tasks.get(owner, draft["id"])
+        if done.get("generation_timing") != "recorded" or done.get("generation_started_at") != 1_700_000_000 \
+                or done.get("generation_finished_at") != 1_700_000_427 or done.get("generation_elapsed_sec") != 427 \
+                or done.get("duration_sec") != 5 or done.get("progress_percent") is not None:
+            comfy_poc.fail(f"完成后的耗时应该是墙钟差，不是片长：{done}")
+        video_tasks.reset_for_tests()
+        video_tasks.set_clock_for_tests(lambda: box["now"])
+        reloaded = video_tasks.get(owner, draft["id"])
+        if reloaded.get("generation_elapsed_sec") != 427 or reloaded.get("generation_started_at") != 1_700_000_000:
+            comfy_poc.fail(f"重启后耗时丢了：{reloaded}")
+        stored = json.load(open(os.path.join(root, "video_tasks.json"), encoding="utf-8"))
+        saved_row = next(item for item in stored["tasks"] if item.get("id") == draft["id"])
+        if "generation_elapsed_sec" in saved_row or "generation_timing" in saved_row \
+                or saved_row.get("generation_finished_at") != 1_700_000_427:
+            comfy_poc.fail(f"任务文件应该只留开始和结束，不留派生耗时：{saved_row}")
+
+        again = video_tasks.enqueue(owner, draft["id"])
+        cleared = again["tasks"][0]
+        if cleared.get("status") != "queued" or cleared.get("generation_timing") != "none" \
+                or "generation_elapsed_sec" in cleared or "generation_started_at" in cleared:
+            comfy_poc.fail(f"重新排队后不该还带着上一次的耗时：{cleared}")
+        box["now"] = 1_800_000_000
+        video_tasks.mark_status(owner, draft["id"], "running", progress=1)
+        box["now"] = 1_800_000_009
+        video_tasks.mark_status(owner, draft["id"], "failed", error_code="request_invalid")
+        failed_run = video_tasks.get(owner, draft["id"])
+        if failed_run.get("generation_timing") != "recorded" or failed_run.get("generation_elapsed_sec") != 9 \
+                or failed_run.get("generation_started_at") != 1_800_000_000 \
+                or failed_run.get("failure_reason") != "request_invalid":
+            comfy_poc.fail(f"生成开始后失败仍要记下结束时间：{failed_run}")
+
+        early = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+        })
+        video_tasks.enqueue(owner, early["id"])
+        video_tasks.mark_status(owner, early["id"], "failed", error_code="pack_not_director")
+        early_view = video_tasks.get(owner, early["id"])
+        early_stored = json.load(open(os.path.join(root, "video_tasks.json"), encoding="utf-8"))
+        early_row = next(item for item in early_stored["tasks"] if item.get("id") == early["id"])
+        if early_view.get("generation_timing") != "unrecorded" or "generation_elapsed_sec" in early_view \
+                or "generation_started_at" in early_view or "generation_started_at" in early_row:
+            comfy_poc.fail(f"还没开始就失败不该补时间：{early_view} {early_row}")
+
+        old_done = "vt_" + "11" * 16
+        old_failed = "vt_" + "22" * 16
+        payload = {
+            "schema": "mas.video_task/1",
+            "tasks": early_stored["tasks"] + [
+                {
+                    "id": old_done, "owner": owner, "status": "done", "backend": "comfyui",
+                    "image_handles": ["ver_" + "ab" * 16], "segment_handle": "vs_" + "cd" * 16,
+                    "fps": 24, "duration_sec": 8,
+                },
+                {
+                    "id": old_failed, "owner": owner, "status": "failed", "backend": "tela_video",
+                    "image_handles": ["ver_" + "ab" * 16], "segment_handle": "vs_" + "cd" * 16,
+                    "fps": 24, "duration_sec": 8, "error_code": "tela_failed", "failure_reason": "tela_failed",
+                    "generation_started_at": True,
+                },
+            ],
+        }
+        with open(os.path.join(root, "video_tasks.json"), "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        video_tasks.reset_for_tests()
+        video_tasks.set_clock_for_tests(lambda: box["now"])
+        box["now"] = 1_900_000_000
+        old_view = video_tasks.get(owner, old_done)
+        old_fail = video_tasks.get(owner, old_failed)
+        if old_view.get("status") != "done" or old_view.get("duration_sec") != 8 \
+                or old_view.get("generation_timing") != "unrecorded" or "generation_elapsed_sec" in old_view \
+                or "generation_started_at" in old_view or "generation_finished_at" in old_view:
+            comfy_poc.fail(f"没有时间的旧任务应该仍能读，并标成未记录：{old_view}")
+        if old_fail.get("generation_timing") != "unrecorded" or old_fail.get("failure_reason") != "tela_failed" \
+                or "generation_started_at" in old_fail:
+            comfy_poc.fail(f"坏掉的时间不能当成已经记录：{old_fail}")
+        reread = json.load(open(os.path.join(root, "video_tasks.json"), encoding="utf-8"))
+        reread_done = next(item for item in reread["tasks"] if item.get("id") == old_done)
+        if "generation_started_at" in reread_done or "generation_finished_at" in reread_done:
+            comfy_poc.fail(f"读取旧任务时补写了时间：{reread_done}")
+        listed = video_tasks.list_tasks(owner)
+        if not any(item.get("id") == old_done and item.get("generation_timing") == "unrecorded" for item in listed["tasks"]):
+            comfy_poc.fail(f"任务列表没有把未记录交给面板：{listed}")
+
+        spec = video_tasks._normalize_tela({
+            "image_handles": ["ver_" + "ab" * 16],
+            "image_ratings": ["general"],
+            "segment_handle": "vs_" + "cd" * 16,
+            "segment_rating": "general",
+            "output_grant": "od_" + "ef" * 16,
+            "duration_sec": 8,
+            "fps": 24,
+            "size": "672x992",
+            "steps": 20,
+            "seed": 1,
+            "backend": "tela_video",
+            "status": "done",
+            "generation_started_at": 1000,
+            "generation_finished_at": 1427,
+            "generation_elapsed_sec": 427,
+            "generation_timing": "recorded",
+        }, task=True)
+        if "generation_started_at" in spec or spec.get("duration_sec") != 8:
+            comfy_poc.fail(f"更新 tela 任务不该收下调用方写来的耗时：{spec}")
+
+        out = os.path.join(root, "out")
+        os.makedirs(out)
+        box["now"] = 2_000_000_000
+        comfy_task = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "backend": "comfyui",
+        })
+        observed = {}
+
+        class _Comfy:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-timing"
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                if on_event:
+                    on_event({"type": "progress", "percent": 40})
+                observed["during"] = video_tasks.get(owner, comfy_task["id"])
+                box["now"] = 2_000_000_080
+                return {"outputs": {"9": {"videos": [{"filename": "made.mp4", "type": "output"}]}}}
+
+            def download(self, item, output_dir):
+                dest = os.path.join(output_dir, item["filename"])
+                with open(dest, "wb") as handle:
+                    handle.write(b"video-bytes")
+                return dest
+
+        video_run.set_base_override("http://127.0.0.1:9")
+        video_run.set_client_factory(lambda _base: _Comfy())
+        video_run.start({
+            "owner": owner,
+            "id": comfy_task["id"],
+            "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 640, "height": 480}],
+            "prompt": "fixture-line",
+            "duration": 5,
+            "frame_rate": 24,
+            "display_name": "clip",
+            "output_dir": out,
+            "seed": 7,
+            "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        comfy_done = video_tasks.get(owner, comfy_task["id"])
+        during = observed.get("during") or {}
+        if during.get("status") != "running" or during.get("generation_timing") != "running" \
+                or during.get("generation_started_at") != 2_000_000_000 or during.get("generation_elapsed_sec") != 0 \
+                or "generation_finished_at" in during or during.get("progress_percent") != 40:
+            comfy_poc.fail(f"Comfy 生成中没有从提交时开始记耗时：{during}")
+        if comfy_done.get("status") != "done" or comfy_done.get("backend") != "comfyui" \
+                or comfy_done.get("generation_timing") != "recorded" \
+                or comfy_done.get("generation_started_at") != 2_000_000_000 \
+                or comfy_done.get("generation_finished_at") != 2_000_000_080 \
+                or comfy_done.get("generation_elapsed_sec") != 80 or comfy_done.get("duration_sec") != 5 \
+                or out in json.dumps(comfy_done):
+            comfy_poc.fail(f"Comfy 完成后的耗时不对：{comfy_done}")
+
+        upload_task = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "backend": "comfyui",
+        })
+
+        class _UploadBoom:
+            def upload_image(self, path):
+                raise RuntimeError("upload failed")
+
+        video_run.set_client_factory(lambda _base: _UploadBoom())
+        video_run.start({
+            "owner": owner, "id": upload_task["id"], "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 640, "height": 480}],
+            "prompt": "fixture-line", "duration": 5, "frame_rate": 24,
+            "display_name": "clip", "output_dir": out, "seed": 8, "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        upload_view = video_tasks.get(owner, upload_task["id"])
+        if upload_view.get("status") != "failed" or upload_view.get("generation_timing") != "unrecorded" \
+                or "generation_elapsed_sec" in upload_view:
+            comfy_poc.fail(f"还没提交到 Comfy 就失败不该有耗时：{upload_view}")
+
+        broken_task = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "backend": "comfyui",
+        })
+        box["now"] = 2_100_000_000
+
+        class _Broken:
+            def upload_image(self, path):
+                return "ref-a.png"
+
+            def submit(self, prompt):
+                return "pid-broken"
+
+            def wait(self, prompt_id, timeout, on_event=None):
+                box["now"] = 2_100_000_050
+                raise comfy_client.ComfyFailure("ComfyUI 执行失败。", {"status_str": "error"}, prompt_id)
+
+        video_run.set_client_factory(lambda _base: _Broken())
+        video_run.start({
+            "owner": owner, "id": broken_task["id"], "graph": _scene_graph(),
+            "images": [{"bytes": b"png", "width": 640, "height": 480}],
+            "prompt": "fixture-line", "duration": 5, "frame_rate": 24,
+            "display_name": "clip", "output_dir": out, "seed": 9, "base": "http://127.0.0.1:9",
+        })
+        video_run.wait_background()
+        broken_view = video_tasks.get(owner, broken_task["id"])
+        if broken_view.get("status") != "failed" or broken_view.get("generation_timing") != "recorded" \
+                or broken_view.get("generation_elapsed_sec") != 50 \
+                or broken_view.get("generation_started_at") != 2_100_000_000:
+            comfy_poc.fail(f"Comfy 开始后失败没有记下耗时：{broken_view}")
+
+        tela_out = os.path.join(root, "tela-out.mp4")
+        tela_dir = os.path.join(root, "tela-tmp")
+        os.makedirs(tela_dir)
+        exe = os.path.join(root, "tela-ok")
+        with open(exe, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "open(out, 'wb').write(b'fake-mp4')\n"
+                "print('progress 40', flush=True)\n"
+            )
+        os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        fail_exe = os.path.join(root, "tela-fail")
+        with open(fail_exe, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        os.chmod(fail_exe, os.stat(fail_exe).st_mode | stat.S_IEXEC)
+        tela_task = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 8,
+        })
+        def tick():
+            box["now"] += 10
+            return box["now"]
+
+        video_tasks.set_clock_for_tests(tick)
+        box["now"] = 2_200_000_000
+        tela_run.start({
+            "owner": owner,
+            "id": tela_task["id"],
+            "argv": [exe, "-o", tela_out],
+            "env": os.environ.copy(),
+            "folder": tela_dir,
+            "output_path": tela_out,
+            "output_name": "made.mp4",
+        })
+        tela_run.wait_background()
+        tela_done = video_tasks.get(owner, tela_task["id"])
+        if tela_done.get("status") != "done" or tela_done.get("generation_timing") != "recorded" \
+                or tela_done.get("generation_started_at") != 2_200_000_010 \
+                or tela_done.get("generation_finished_at") != 2_200_000_020 \
+                or tela_done.get("generation_elapsed_sec") != 10 or tela_done.get("duration_sec") != 8 \
+                or not os.path.isfile(tela_out) or root in json.dumps(tela_done):
+            comfy_poc.fail(f"tela 完成后的耗时不对：{tela_done}")
+
+        tela_fail = video_tasks.create(owner, {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 8,
+        })
+        fail_dir = os.path.join(root, "tela-fail-tmp")
+        os.makedirs(fail_dir)
+        box["now"] = 2_300_000_000
+        tela_run.start({
+            "owner": owner,
+            "id": tela_fail["id"],
+            "argv": [fail_exe],
+            "env": os.environ.copy(),
+            "folder": fail_dir,
+            "output_path": os.path.join(root, "missing.mp4"),
+            "output_name": "missing.mp4",
+        })
+        tela_run.wait_background()
+        tela_failed = video_tasks.get(owner, tela_fail["id"])
+        if tela_failed.get("status") != "failed" or tela_failed.get("failure_reason") != "tela_failed" \
+                or tela_failed.get("generation_timing") != "recorded" \
+                or tela_failed.get("generation_started_at") != 2_300_000_010 \
+                or tela_failed.get("generation_finished_at") != 2_300_000_020 \
+                or tela_failed.get("generation_elapsed_sec") != 10:
+            comfy_poc.fail(f"tela 开始后失败没有记下耗时：{tela_failed}")
+    finally:
+        video_run.reset_for_tests()
+        tela_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("generation timing ok")
 
 
 def _check_issue_154() -> None:
