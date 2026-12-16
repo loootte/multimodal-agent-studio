@@ -61,7 +61,7 @@ _NAME = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 _FIELDS = {"schema", "name", "version", "description", "order", "parameters", "mutating", "confirm",
            "confirm_args", "entry", "config", "requires", "permissions", "parameter_sources", "mcp",
-           "ui", "content", "library", "protocol", "host_execution"}
+           "ui", "content", "library", "protocol", "host_execution", "tela_handoff"}
 # library 操作名，和面板路由用的是同一条：小写开头，后面最多 40 个 [a-z0-9_]。
 _OP_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 _LIBRARY_OPS_MAX = 40
@@ -265,6 +265,7 @@ def validate_manifest(data, *, builtin: bool = False) -> list[str]:
     problems.extend(_library_problems(data.get("library") if isinstance(data, dict) else None))
     problems.extend(_protocol_problems(data.get("protocol") if isinstance(data, dict) else None))
     problems.extend(_host_execution_problems(data.get("host_execution") if isinstance(data, dict) else None))
+    problems.extend(_tela_handoff_problems(data.get("tela_handoff") if isinstance(data, dict) else None))
     return problems
 
 
@@ -479,6 +480,8 @@ def _protocol_problems(protocol) -> list[str]:
     """检查清单里的 protocol。
 
     职责：提供方把能力写在 ``library.protocol_ops``。调用方把可调用的名字写在 ``protocol.calls``。
+    传给 tela 的名字写在 ``handoff_calls``，提供方写在 ``handoff_provider``。
+    ``calls_exist_in_host`` 只说明工具包编写时宿主是否已经有这些调用，false 仍然可以安装。
     传输只能是本机，``network`` 必须是 false。运行时不看这份清单，只看授权记录。
     参数：``protocol`` 是 tool.json 的 protocol；没有这个字段时为 None。
     返回值：问题列表。空列表表示合格或未声明。
@@ -488,9 +491,13 @@ def _protocol_problems(protocol) -> list[str]:
         return []
     if not isinstance(protocol, dict):
         return ["protocol 必须是对象。"]
-    extra = sorted(set(protocol) - {"role", "transport", "network", "provider", "calls", "resources"})
+    allowed = {
+        "role", "transport", "network", "provider", "calls", "resources",
+        "calls_exist_in_host", "handoff_provider", "handoff_calls", "handoff_calls_exist_in_host",
+    }
+    extra = sorted(set(protocol) - allowed)
     if extra:
-        return ["protocol 只能有 role、transport、network、provider、calls、resources。"]
+        return ["protocol 只能有 role、transport、network、provider、calls、resources、calls_exist_in_host、handoff_provider、handoff_calls、handoff_calls_exist_in_host。"]
     problems = []
     if protocol.get("role") not in ("provider", "consumer"):
         problems.append("protocol.role 只能是 provider 或 consumer。")
@@ -512,14 +519,24 @@ def _protocol_problems(protocol) -> list[str]:
         unknown = [item for item in names if item not in RESOURCE_KINDS]
         if unknown:
             problems.append("protocol.resources 有不能识别的资源。")
+    if "calls_exist_in_host" in protocol and not isinstance(protocol.get("calls_exist_in_host"), bool):
+        problems.append("protocol.calls_exist_in_host 必须是 true 或 false。")
+    if "handoff_calls_exist_in_host" in protocol and not isinstance(protocol.get("handoff_calls_exist_in_host"), bool):
+        problems.append("protocol.handoff_calls_exist_in_host 必须是 true 或 false。")
+    handoff_provider = protocol.get("handoff_provider")
+    if "handoff_provider" in protocol and (not isinstance(handoff_provider, str) or not _NAME.fullmatch(handoff_provider)):
+        problems.append("protocol.handoff_provider 必须是工具名。")
+    if "handoff_calls" in protocol:
+        _protocol_names(protocol.get("handoff_calls"), "handoff_calls", problems)
     return problems
 
 
 def _host_execution_problems(value) -> list[str]:
     """检查清单里的 host_execution。
 
-    职责：出视频由宿主排队。``submit_prompt`` 和 ``inject_verified`` 可以为 true，表示宿主可以提交 API 图。
-    ``cancel`` 仍必须是 false。沙箱不会因此获得 ``network`` 或 ``write_files``。
+    职责：ComfyUI 出视频由宿主排队。``submit_prompt`` 和 ``inject_verified`` 可以为 true，表示宿主可以提交 API 图。
+    tela 的执行声明使用 ``runner=tela_render``，不要求 Comfy 队列。两种形状都要求 ``cancel`` 为 false。
+    沙箱不会因此获得 ``network`` 或 ``write_files``。
     参数：``value`` 是 tool.json 的 host_execution；没有这个字段时为 None。
     返回值：问题列表。
     副作用：无。
@@ -528,6 +545,8 @@ def _host_execution_problems(value) -> list[str]:
         return []
     if not isinstance(value, dict):
         return ["host_execution 必须是对象。"]
+    if any(key in value for key in ("runner", "one_process_per_task", "sandbox_runs_tela")):
+        return _tela_execution_problems(value)
     allowed = {
         "queue", "queue_owner", "submit_prompt", "resolves_pixels", "output",
         "fixed_resolution", "inject_verified", "cancel",
@@ -555,12 +574,131 @@ def _host_execution_problems(value) -> list[str]:
     return problems
 
 
+def _tela_execution_problems(value: dict) -> list[str]:
+    """检查 tela 的 host_execution。
+
+    职责：只接受每次任务一个 ``tela render``、不常驻服务、量化固定为 Phase 1。
+    ``exists_in_host`` 为 false 表示工具包编写时宿主还没有这条接缝，仍然可以安装。
+    参数：``value`` 是声明了 runner 的 host_execution。
+    返回值：问题列表。
+    副作用：无。
+    """
+    from services.tools.video_host import TELA_QUANT
+
+    allowed = {
+        "runner", "one_process_per_task", "serve", "quant", "quant_parameter",
+        "sandbox_runs_tela", "output", "cancel", "implemented_in", "exists_in_host",
+    }
+    extra = sorted(set(value) - allowed)
+    if extra:
+        return ["host_execution 有不能识别的字段：" + "、".join(extra) + "。"]
+    problems = []
+    if value.get("runner") != "tela_render":
+        problems.append("host_execution.runner 只能是 tela_render。")
+    if value.get("one_process_per_task") is not True:
+        problems.append("host_execution.one_process_per_task 必须是 true。")
+    if value.get("serve") is not False:
+        problems.append("host_execution.serve 必须是 false。")
+    if value.get("quant") != TELA_QUANT:
+        problems.append("host_execution.quant 只能是 Phase 1 的 dit=asym_w4a8:int8。")
+    if value.get("quant_parameter") is not False:
+        problems.append("host_execution.quant_parameter 必须是 false。")
+    if value.get("sandbox_runs_tela") is not False:
+        problems.append("host_execution.sandbox_runs_tela 必须是 false。")
+    if value.get("output") != "granted_directory":
+        problems.append("host_execution.output 只能是 granted_directory。")
+    if value.get("cancel") is not False:
+        problems.append("host_execution.cancel 必须是 false。")
+    if "exists_in_host" in value and not isinstance(value.get("exists_in_host"), bool):
+        problems.append("host_execution.exists_in_host 必须是 true 或 false。")
+    implemented = value.get("implemented_in")
+    if "implemented_in" in value and (
+        not isinstance(implemented, str) or not implemented.strip() or len(implemented) > 80
+        or "/" in implemented or "\\" in implemented
+    ):
+        problems.append("host_execution.implemented_in 必须是不含路径的短名字。")
+    return problems
+
+
+def _tela_handoff_problems(value) -> list[str]:
+    """检查清单里的 tela_handoff。
+
+    职责：场景视频用它声明默认后端仍是 ComfyUI，以及交给 tela 的调用。不因此放行沙箱启动进程。
+    参数：``value`` 是 tool.json 的 tela_handoff；没有这个字段时为 None。
+    返回值：问题列表。空列表表示合格或未声明。
+    副作用：无。
+    """
+    from services.tools.protocol import RESOURCE_KINDS
+    from services.tools.video_host import TELA_QUANT
+
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        return ["tela_handoff 必须是对象。"]
+    allowed = {
+        "provider", "transport", "network", "default_backend", "backends", "calls",
+        "calls_exist_in_host", "resource_kinds", "graph_grant", "runner",
+        "one_process_per_task", "serve", "quant", "quant_parameter", "frame_rule",
+        "fps", "size_multiple", "sandbox_runs_tela", "implemented_in",
+    }
+    extra = sorted(set(value) - allowed)
+    if extra:
+        return ["tela_handoff 有不能识别的字段：" + "、".join(extra) + "。"]
+    problems = []
+    if value.get("provider") != "tela_video":
+        problems.append("tela_handoff.provider 只能是 tela_video。")
+    if value.get("transport") != "in_process":
+        problems.append("tela_handoff.transport 只能是 in_process。")
+    if value.get("network") is not False:
+        problems.append("tela_handoff.network 必须是 false。")
+    if value.get("default_backend") != "comfyui":
+        problems.append("tela_handoff.default_backend 只能是 comfyui。")
+    backends = value.get("backends")
+    if backends != ["comfyui", "tela_video"]:
+        problems.append("tela_handoff.backends 只能是 comfyui 和 tela_video。")
+    names = _protocol_names(value.get("calls"), "handoff_calls", problems)
+    known = {"create_tela_video_task", "get_tela_video_task", "get_tela_video_result"}
+    if names and not set(names) <= known:
+        problems.append("tela_handoff.calls 只能是 tela 的三个协议调用。")
+    if "calls_exist_in_host" in value and not isinstance(value.get("calls_exist_in_host"), bool):
+        problems.append("tela_handoff.calls_exist_in_host 必须是 true 或 false。")
+    kinds = value.get("resource_kinds")
+    if not isinstance(kinds, list) or not kinds or any(item not in RESOURCE_KINDS for item in kinds):
+        problems.append("tela_handoff.resource_kinds 有不能识别的资源。")
+    elif set(kinds) - {"tela_video_task", "tela_video_result"}:
+        problems.append("tela_handoff.resource_kinds 只能是 tela 的任务和结果。")
+    if value.get("graph_grant") is not False:
+        problems.append("tela_handoff.graph_grant 必须是 false。")
+    if value.get("runner") != "tela_render":
+        problems.append("tela_handoff.runner 只能是 tela_render。")
+    if value.get("one_process_per_task") is not True:
+        problems.append("tela_handoff.one_process_per_task 必须是 true。")
+    if value.get("serve") is not False:
+        problems.append("tela_handoff.serve 必须是 false。")
+    if value.get("quant") != TELA_QUANT:
+        problems.append("tela_handoff.quant 只能是 Phase 1 的 dit=asym_w4a8:int8。")
+    if value.get("quant_parameter") is not False:
+        problems.append("tela_handoff.quant_parameter 必须是 false。")
+    if value.get("frame_rule") != "17k+5":
+        problems.append("tela_handoff.frame_rule 只能是 17k+5。")
+    if value.get("fps") != 24:
+        problems.append("tela_handoff.fps 只能是 24。")
+    if value.get("size_multiple") != 32:
+        problems.append("tela_handoff.size_multiple 只能是 32。")
+    if value.get("sandbox_runs_tela") is not False:
+        problems.append("tela_handoff.sandbox_runs_tela 必须是 false。")
+    implemented = value.get("implemented_in")
+    if not isinstance(implemented, str) or not implemented.strip() or len(implemented) > 80 or "/" in implemented or "\\" in implemented:
+        problems.append("tela_handoff.implemented_in 必须是不含路径的短名字。")
+    return problems
+
+
 def protocol_declaration(data: dict) -> dict | None:
     """清单里声明的协议调用。
 
-    职责：安装审阅和写入授权时用 ``calls`` 和 ``resources``。提供方能力在 ``library.protocol_ops``，不在这里。
+    职责：安装审阅和写入授权时用 ``calls``、``resources`` 和 tela 交接名单。提供方能力在 ``library.protocol_ops``，不在这里。
     参数：``data`` 是 tool.json。
-    返回值：``{"calls", "resources"}``。没有 protocol 或不合格时为 None。
+    返回值：``{"calls", "resources"}``，有交接时再加 ``handoff_calls`` 和 ``handoff_provider``。没有 protocol 或不合格时为 None。
     副作用：无。
     """
     if not isinstance(data, dict) or "protocol" not in data:
@@ -568,10 +706,15 @@ def protocol_declaration(data: dict) -> dict | None:
     if _protocol_problems(data.get("protocol")):
         return None
     protocol = data.get("protocol") if isinstance(data.get("protocol"), dict) else {}
-    return {
+    declared = {
         "calls": list(protocol.get("calls") or []),
         "resources": list(protocol.get("resources") or []),
     }
+    if "handoff_calls" in protocol:
+        declared["handoff_calls"] = list(protocol.get("handoff_calls") or [])
+    if isinstance(protocol.get("handoff_provider"), str):
+        declared["handoff_provider"] = protocol["handoff_provider"]
+    return declared
 
 
 def authorized_protocol(pack: "Pack") -> dict:
@@ -580,7 +723,7 @@ def authorized_protocol(pack: "Pack") -> dict:
     职责：已安装工具只读授权记录里的 ``calls``。记录里没有就是空名单，不回读 tool.json。
     内置工具没有安装授权文件，名单来自仓库里的 tool.json。
     参数：``pack`` 是工具包。
-    返回值：``{"calls", "resources"}``。
+    返回值：``{"calls", "resources"}``。授权里有交接时再加 ``handoff_calls`` 和 ``handoff_provider``。
     副作用：可能读取授权文件。
     """
     from services.tools.protocol import RESOURCE_KINDS
@@ -594,7 +737,13 @@ def authorized_protocol(pack: "Pack") -> dict:
     if not isinstance(protocol, dict):
         return {"calls": [], "resources": []}
     resources = [name for name in _names_from_grant(protocol.get("resources")) if name in RESOURCE_KINDS]
-    return {"calls": _names_from_grant(protocol.get("calls")), "resources": resources}
+    found = {"calls": _names_from_grant(protocol.get("calls")), "resources": resources}
+    if "handoff_calls" in protocol:
+        found["handoff_calls"] = _names_from_grant(protocol.get("handoff_calls"))
+    provider = protocol.get("handoff_provider")
+    if isinstance(provider, str) and _NAME.fullmatch(provider):
+        found["handoff_provider"] = provider
+    return found
 
 
 def library_declaration(data: dict) -> dict | None:
@@ -1136,6 +1285,9 @@ def review(data: dict, code: bool = False, panel: list | None = None) -> dict:
         for name in protocol["calls"]:
             items.append({"permission": "protocol.call:" + name, "label": "协议调用 " + name, "risk": "medium",
                           "effect": "这个工具可以经宿主协议调用这项能力。不因此获得联网，也不能读另一个工具的库文件。"})
+        for name in protocol.get("handoff_calls") or []:
+            items.append({"permission": "protocol.handoff:" + name, "label": "协议交接 " + name, "risk": "medium",
+                          "effect": "这个工具可以经宿主把这项调用交给另一个工具。沙箱不直接调用对方，也不因此获得联网。"})
         for name in protocol["resources"]:
             items.append({"permission": "protocol.resource:" + name, "label": "协议资源 " + name, "risk": "medium",
                           "effect": "勾选这一类宿主资源后，面板响应可以带上对应内容。不再逐次确认，但每次仍记审计。没有勾选的种类仍只有句柄。"})
@@ -1298,6 +1450,7 @@ def inspect(source: str) -> dict:
         protocol_accept = []
         if protocol:
             protocol_accept = ["protocol.call:" + name for name in protocol["calls"]]
+            protocol_accept += ["protocol.handoff:" + name for name in protocol.get("handoff_calls") or []]
             protocol_accept += ["protocol.resource:" + name for name in protocol["resources"]]
         accept = sorted(permissions + ([ACCEPT_CODE] if code else []) + ([ACCEPT_ADULT] if level == "adult" else [])
                         + relaxed + library_accept + protocol_accept)
@@ -1377,12 +1530,16 @@ def install(source: str, accept_permissions) -> dict:
                 stored_library["protocol_ops"] = list(declared["protocol_ops"])
             record["library"] = stored_library
         protocol = protocol_declaration(staged_manifest) if isinstance(staged_manifest, dict) else None
-        if protocol and (protocol["calls"] or protocol["resources"]):
+        if protocol and (protocol["calls"] or protocol["resources"] or protocol.get("handoff_calls")):
             stored_protocol = {}
             if protocol["calls"]:
                 stored_protocol["calls"] = list(protocol["calls"])
             if protocol["resources"]:
                 stored_protocol["resources"] = list(protocol["resources"])
+            if protocol.get("handoff_calls"):
+                stored_protocol["handoff_calls"] = list(protocol["handoff_calls"])
+            if protocol.get("handoff_provider"):
+                stored_protocol["handoff_provider"] = protocol["handoff_provider"]
             record["protocol"] = stored_protocol
         tool_policy.audit(summary["name"])
         with open(os.path.join(staging, GRANTS), "w", encoding="utf-8") as handle:

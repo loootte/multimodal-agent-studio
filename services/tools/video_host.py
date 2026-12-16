@@ -61,7 +61,16 @@ VIDEO_ERRORS = (
     "library_unreadable",
     "protocol_not_implemented",
     "preview_unavailable",
+    "backend_invalid",
+    "size_invalid",
+    "steps_invalid",
+    "seed_invalid",
+    "tela_unavailable",
+    "tela_failed",
 )
+
+# 宿主启动 tela 时固定的 Phase 1 量化。请求不能改写。
+TELA_QUANT = "dit=asym_w4a8:int8"
 
 RATINGS = ("general", "adult")
 
