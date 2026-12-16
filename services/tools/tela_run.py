@@ -193,6 +193,10 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
         raise
     env = dict(os.environ)
     env["TELA_FFMPEG"] = places["ffmpeg"]
+    probe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+    probe = os.path.join(os.path.dirname(places["ffmpeg"]), probe_name)
+    if os.path.isfile(probe):
+        env["TELA_FFPROBE"] = probe
     env["TELA_OVERWRITE"] = "1"
     return {
         "owner": owner,
