@@ -64,6 +64,8 @@ _clock = time.time
 _EPOCH_MAX = 10**11
 _TIMING_STORED = ("generation_started_at", "generation_finished_at")
 _TIMING_EXTRA = ("generation_elapsed_sec", "generation_timing")
+_SAMPLING_KEYS = ("generation_step", "generation_steps")
+_STEP_CAP = 10000
 
 
 def _store_path() -> str | None:
@@ -184,6 +186,36 @@ def _epoch(value) -> int | None:
     return int(value)
 
 
+def _sampling_pair(step, steps) -> tuple[int, int] | None:
+    """收下正在采样的当前步和总步数。
+
+    职责：只接受正整数，当前步不超过总步数。布尔值不算。用来给面板显示 ``step N/M``。
+    参数：``step`` 是当前步；``steps`` 是总步数。
+    返回值：两个整数。不合格时为 None。
+    副作用：无。
+    """
+    if isinstance(step, bool) or isinstance(steps, bool):
+        return None
+    if not isinstance(step, int) or not isinstance(steps, int):
+        return None
+    if step < 1 or steps < 1 or step > steps or steps > _STEP_CAP:
+        return None
+    return step, steps
+
+
+def _clear_sampling(task: dict) -> None:
+    """去掉进度条和采样步数。
+
+    职责：任务不再处于生成中时，面板不该继续看到上一次的步数。
+    参数：``task`` 是内存里的任务。
+    返回值：无。
+    副作用：从这条记录上删掉进度和两个步数字段。
+    """
+    task.pop("progress_percent", None)
+    task.pop("generation_step", None)
+    task.pop("generation_steps", None)
+
+
 def _clear_generation_times(task: dict) -> None:
     """去掉这一次生成的开始和结束时间。
 
@@ -289,6 +321,10 @@ def _public(task: dict) -> dict:
         "error_code": task.get("error_code") if task.get("status") == "failed" else None,
         "display_name": _display_name(task),
     }
+    if task.get("status") == "running":
+        pair = _sampling_pair(task.get("generation_step"), task.get("generation_steps"))
+        if pair is not None:
+            view["generation_step"], view["generation_steps"] = pair
     backend = task.get("backend")
     if backend in (_COMFY, _TELA):
         view["backend"] = backend
@@ -670,15 +706,17 @@ def delete(owner: str, task_id) -> dict:
     return {"id": task_id, "deleted": True}
 
 
-def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progress=None) -> None:
+def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progress=None, step=None, steps=None) -> None:
     """后台改一条任务的状态。
 
     职责：接受 ``queued``、``running``、``done``、``failed``。失败不再退回草稿。
     第一次离开非运行状态、进入 ``running`` 时记下生成开始。之后的进度更新不改这个开始时间。
     进入 ``done`` 或 ``failed`` 时，若这次已经开始且还没有结束时间，记下结束。
     还没开始就失败，或回到排队，都不补时间。
+    生成中可以记下采样的当前步和总步数。离开生成中就去掉它们。
     参数：``owner`` 是调用方；``task_id`` 是任务；``status`` 是新状态；
-    ``error_code`` 只在失败时留下；``progress`` 是 0 到 100 的整数。
+    ``error_code`` 只在失败时留下；``progress`` 是 0 到 100 的整数；
+    ``step`` 和 ``steps`` 是 HUD 里的 ``step N/M``。
     返回值：无。
     副作用：写任务表。任务已经不在时什么都不做。
     """
@@ -695,10 +733,15 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             if previous != "running":
                 task["generation_started_at"] = _now()
                 task.pop("generation_finished_at", None)
+                task.pop("generation_step", None)
+                task.pop("generation_steps", None)
             if isinstance(progress, int) and not isinstance(progress, bool):
                 task["progress_percent"] = max(0, min(100, progress))
             elif not isinstance(task.get("progress_percent"), int):
                 task["progress_percent"] = 0
+            pair = _sampling_pair(step, steps)
+            if pair is not None:
+                task["generation_step"], task["generation_steps"] = pair
             task.pop("error_code", None)
         elif status == "failed":
             _stamp_generation_end(task)
@@ -707,13 +750,13 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             task["error_code"] = code
             if _FAILURE.fullmatch(code):
                 task["failure_reason"] = code
-            task.pop("progress_percent", None)
+            _clear_sampling(task)
         else:
             if status == "done":
                 _stamp_generation_end(task)
             else:
                 _clear_generation_times(task)
-            task.pop("progress_percent", None)
+            _clear_sampling(task)
             task.pop("error_code", None)
             task.pop("failure_reason", None)
         _save()
@@ -761,7 +804,7 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
                 raise VideoError("handle_invalid", "没有这个任务。")
             if task.get("status") in ("draft", "done", "failed"):
                 task["status"] = "queued"
-                task.pop("progress_percent", None)
+                _clear_sampling(task)
                 task.pop("error_code", None)
                 _clear_generation_times(task)
             changed.append(task)
@@ -1225,7 +1268,7 @@ def _normalize_tela(body: dict, *, task: bool) -> dict:
     if task:
         allowed |= {
             "backend", "status", "owner", "handoff", "progress_percent", "error_code",
-            "failure_reason", "output_name", *_TIMING_STORED, *_TIMING_EXTRA,
+            "failure_reason", "output_name", *_TIMING_STORED, *_TIMING_EXTRA, *_SAMPLING_KEYS,
         }
     if set(body) - allowed:
         raise VideoError("request_invalid", "任务含有无法识别的字段。")
