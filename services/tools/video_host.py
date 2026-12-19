@@ -67,6 +67,7 @@ VIDEO_ERRORS = (
     "seed_invalid",
     "tela_unavailable",
     "tela_failed",
+    "user_cancelled",
 )
 
 # 宿主启动 tela 时固定的 Phase 1 量化。请求不能改写。

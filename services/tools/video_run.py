@@ -26,6 +26,9 @@ _lock = threading.Lock()
 _threads: list[threading.Thread] = []
 _client_factory = None
 _base_override = None
+_active_client = None
+_active_prompt_id = None
+_active_task_id = None
 
 
 def set_client_factory(factory) -> None:
@@ -254,6 +257,24 @@ def run_now(snapshot: dict) -> None:
     _guarded(snapshot)
 
 
+def request_cancel(task_id: str) -> None:
+    """请求停下当前这条 Comfy 视频任务。
+
+    职责：尽力 ``POST /interrupt``，若还在排队再 ``POST /queue`` 删除。
+    打断请求失败也不抛出，调用方仍把任务标成已中止。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能向本机 Comfy 发中断。
+    """
+    with _lock:
+        client = _active_client
+        prompt_id = _active_prompt_id
+        active_id = _active_task_id
+    if active_id != task_id or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    _interrupt_prompt(client, prompt_id)
+
+
 def _guarded(snapshot: dict) -> None:
     """跑完或失败后改任务状态。
 
@@ -264,18 +285,29 @@ def _guarded(snapshot: dict) -> None:
     """
     from services.tools import video_tasks
 
+    cancelled = _cancel_requested(snapshot)
     try:
         from services.tools.comfy_queue import shared_queue
 
-        shared_queue.run("video", lambda: _execute(snapshot))
+        shared_queue.run("video", lambda: _execute(snapshot), cancel_event=snapshot.get("cancel_event"))
+        cancelled = cancelled or _cancel_requested(snapshot)
+        if cancelled:
+            raise VideoError("user_cancelled", "任务已被用户中止")
     except VideoError as exc:
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
-        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        code = "user_cancelled" if cancelled or exc.code == "user_cancelled" or _cancel_requested(snapshot) else exc.code
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=code)
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=code)
         return
     except Exception:
+        if cancelled or _cancel_requested(snapshot):
+            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="user_cancelled")
+            audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="user_cancelled")
+            return
         video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="request_invalid")
         audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="request_invalid")
         return
+    finally:
+        _clear_active(snapshot.get("id"))
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
     audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=True)
 
@@ -311,6 +343,10 @@ def _execute(snapshot: dict) -> None:
     prompt_id = client.submit(graph)
     from services.tools import video_tasks
 
+    _set_active(snapshot.get("id"), client, prompt_id)
+    if _cancel_requested(snapshot):
+        _interrupt_prompt(client, prompt_id)
+        raise VideoError("user_cancelled", "任务已被用户中止")
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
 
     def _on_event(event):
@@ -323,7 +359,9 @@ def _execute(snapshot: dict) -> None:
             snapshot["owner"], snapshot["id"], "running", progress=int(percent),
         )
 
-    entry = _wait_for_finish(client, prompt_id, _on_event)
+    entry = _wait_for_finish(client, prompt_id, _on_event, snapshot.get("cancel_event"))
+    if _cancel_requested(snapshot):
+        raise VideoError("user_cancelled", "任务已被用户中止")
     filename = _copy_history_product(client, entry, snapshot["output_dir"], snapshot["display_name"])
     video_tasks.note_output_name(snapshot["owner"], snapshot["id"], filename)
 
@@ -389,21 +427,32 @@ def _job_active(client, prompt_id: str) -> bool:
     return False
 
 
-def _wait_for_finish(client, prompt_id: str, on_event):
+def _wait_for_finish(client, prompt_id: str, on_event, cancel_event=None):
     """等到 Comfy 真正结束。
 
-    职责：每一段仍用现有的 ``wait``。段超时且任务还在排队或正在跑时再等一段，不标失败，也不取消。
-    执行错误和中断原样抛出。段超时且队列里已经没有这次任务时，也原样抛出。
-    参数：``client`` 有 ``wait``；``prompt_id`` 是这次提交；``on_event`` 继续转发进度。
+    职责：每一段仍用现有的 ``wait``。段超时且任务还在排队或正在跑时再等一段，不标失败。
+    取消事件一旦置位就中断这次等待。执行错误和中断原样抛出。
+    段超时且队列里已经没有这次任务时，也原样抛出。
+    参数：``client`` 有 ``wait``；``prompt_id`` 是这次提交；``on_event`` 继续转发进度；
+    ``cancel_event`` 是可选的取消事件。
     返回值：成功的 history 条目。
-    副作用：可能长时间占用调用方线程。不取消 Comfy。
+    副作用：可能长时间占用调用方线程。取消时尽力打断 Comfy。
     """
     while True:
+        if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+            _interrupt_prompt(client, prompt_id)
+            raise VideoError("user_cancelled", "任务已被用户中止")
         try:
-            return client.wait(prompt_id, _WAIT_SLICE, on_event=on_event)
+            entry = client.wait(prompt_id, _WAIT_SLICE, on_event=on_event)
         except Exception as exc:
+            if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+                raise VideoError("user_cancelled", "任务已被用户中止") from exc
             if not _wait_timeout(exc) or not _job_active(client, prompt_id):
                 raise
+            continue
+        if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        return entry
 
 
 _VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}
@@ -554,6 +603,82 @@ def _copy_product(client, product: dict, directory: str, display_name: str) -> N
     filename = _copy_history_product(client, {"outputs": {"0": {"videos": [product]}}}, directory, display_name)
     if not filename:
         raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+
+
+def _cancel_requested(snapshot: dict) -> bool:
+    """这次 Comfy 任务是不是已经被要求停下。
+
+    职责：只看快照里的 ``cancel_event``。
+    参数：``snapshot`` 是后台快照。
+    返回值：已取消为 True。
+    副作用：无。
+    """
+    event = snapshot.get("cancel_event") if isinstance(snapshot, dict) else None
+    return isinstance(event, threading.Event) and event.is_set()
+
+
+def _set_active(task_id, client, prompt_id) -> None:
+    """记下当前 Comfy 提示，供取消入口使用。
+
+    职责：只留客户端和 prompt id，不把它们交给面板。
+    参数：``task_id`` 是任务句柄；``client`` 是 Comfy 客户端；``prompt_id`` 是这次提交。
+    返回值：无。
+    副作用：替换进程内的当前提示引用。
+    """
+    global _active_client, _active_prompt_id, _active_task_id
+    with _lock:
+        _active_client = client
+        _active_prompt_id = prompt_id if isinstance(prompt_id, str) else None
+        _active_task_id = task_id if isinstance(task_id, str) else None
+
+
+def _clear_active(task_id) -> None:
+    """清掉当前 Comfy 提示引用。
+
+    职责：只清这一条任务留下的引用。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能清空进程内引用。
+    """
+    global _active_client, _active_prompt_id, _active_task_id
+    with _lock:
+        if _active_task_id == task_id or task_id is None:
+            _active_client = None
+            _active_prompt_id = None
+            _active_task_id = None
+
+
+def _interrupt_prompt(client, prompt_id: str) -> None:
+    """尽力打断本机 Comfy 上的这一次提示。
+
+    职责：先删排队，再 interrupt。客户端自己的 ``cancel`` 优先。任何失败都吞掉。
+    参数：``client`` 是 Comfy 客户端；``prompt_id`` 是这次提交。
+    返回值：无。
+    副作用：可能请求本机 Comfy。失败时不抛出。
+    """
+    if client is None or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    cancel = getattr(client, "cancel", None)
+    if callable(cancel):
+        try:
+            cancel(prompt_id, interrupt=True)
+            return
+        except TypeError:
+            try:
+                cancel(prompt_id)
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for path, payload in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+        poster = getattr(client, "_request_json", None)
+        base = getattr(client, "base", None)
+        if callable(poster) and isinstance(base, str) and base:
+            try:
+                poster(base + path, payload)
+            except Exception:
+                pass
 
 
 def _open_client(base: str):
