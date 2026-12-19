@@ -32,6 +32,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _STEP = re.compile(r"\bstep\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
 _STEP_MAX = 10000
 _lock = threading.Lock()
+_render_lock = threading.Lock()
 _threads: list[threading.Thread] = []
 _override: dict | None = None
 _progress_seen: list[tuple[str, int]] = []
@@ -67,10 +68,14 @@ def wait_background(timeout: float = 5) -> None:
     """等后台 ``tela render`` 结束。
 
     职责：检查用来观察成品是否落地。正式页面不等这条。
+    先等宿主串行调度把已经提交的视频任务跑完，再等本模块自己的后台线程。
     参数：``timeout`` 是每条线程最多等的秒数。
     返回值：无。
     副作用：阻塞到线程结束或超时。
     """
+    from services.tools import video_tasks
+
+    video_tasks.wait_for_idle(timeout)
     with _lock:
         pending = list(_threads)
         _threads.clear()
@@ -157,7 +162,7 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     副作用：读关键帧库和配置。失败时删掉已经写下的临时文件，并抛 ``VideoError``。
     """
     from services.tools import protocol
-    from services.tools.video_run import product_filename
+    from services.tools.video_run import allocate_output_path, product_filename
 
     if task.get("backend") != "tela_video":
         raise VideoError("backend_invalid", "这不是 tela 视频任务。")
@@ -173,7 +178,9 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     handles = task.get("image_handles")
     if not isinstance(handles, list) or not handles:
         raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
-    filename = product_filename(display_name, "clip.mp4")
+    preferred = product_filename(display_name, "clip.mp4")
+    stem, ext = os.path.splitext(preferred)
+    filename = allocate_output_path(directory, stem, ext)
     output_path = os.path.join(directory, filename)
     folder = tempfile.mkdtemp(prefix="mas-tela-")
     try:
@@ -204,7 +211,7 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     probe = os.path.join(os.path.dirname(places["ffmpeg"]), probe_name)
     if os.path.isfile(probe):
         env["TELA_FFPROBE"] = probe
-    env["TELA_OVERWRITE"] = "1"
+    env.pop("TELA_OVERWRITE", None)
     return {
         "owner": owner,
         "id": task["id"],
@@ -220,6 +227,7 @@ def start(snapshot: dict) -> None:
     """在后台跑这一次 ``tela render``。
 
     职责：调用方立刻返回。一个任务一个进程，不留下常驻服务。
+    宿主串行调度也可以直接调用 ``run_now``，不再另开线程。
     参数：``snapshot`` 是 ``prepare`` 的返回值。
     返回值：无。
     副作用：启动一条后台线程。
@@ -228,6 +236,17 @@ def start(snapshot: dict) -> None:
     with _lock:
         _threads.append(thread)
     thread.start()
+
+
+def run_now(snapshot: dict) -> None:
+    """在当前线程跑完这一次 ``tela render``。
+
+    职责：给宿主串行调度用。返回时任务已经是 ``done`` 或 ``failed``。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：可能启动一次 render，并改任务状态。
+    """
+    _guarded(snapshot)
 
 
 def _guarded(snapshot: dict) -> None:
@@ -268,39 +287,40 @@ def _execute(snapshot: dict) -> None:
     """
     from services.tools import video_tasks
 
-    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
-    _remember_progress(snapshot["id"], 0)
-    try:
-        process = subprocess.Popen(
-            snapshot["argv"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=snapshot["env"],
-            cwd=snapshot.get("folder") or None,
+    with _render_lock:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
+        _remember_progress(snapshot["id"], 0)
+        try:
+            process = subprocess.Popen(
+                snapshot["argv"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=snapshot["env"],
+                cwd=snapshot.get("folder") or None,
+            )
+        except OSError as exc:
+            raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
+        assert process.stderr is not None
+        reader = threading.Thread(
+            target=_read_stderr,
+            args=(process.stderr, snapshot["owner"], snapshot["id"]),
+            daemon=True,
         )
-    except OSError as exc:
-        raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
-    assert process.stderr is not None
-    reader = threading.Thread(
-        target=_read_stderr,
-        args=(process.stderr, snapshot["owner"], snapshot["id"]),
-        daemon=True,
-    )
-    reader.start()
-    try:
-        assert process.stdout is not None
-        for raw_line in process.stdout:
-            percent = _progress_line(raw_line)
-            if percent is None:
-                continue
-            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
-            _remember_progress(snapshot["id"], percent)
-    finally:
-        reader.join()
-    process.wait()
-    if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
-        raise VideoError("tela_failed", "tela 没有生成成品。")
+        reader.start()
+        try:
+            assert process.stdout is not None
+            for raw_line in process.stdout:
+                percent = _progress_line(raw_line)
+                if percent is None:
+                    continue
+                video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+                _remember_progress(snapshot["id"], percent)
+        finally:
+            reader.join()
+        process.wait()
+        if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
+            raise VideoError("tela_failed", "tela 没有生成成品。")
 
 
 def _read_stderr(pipe, owner: str, task_id: str) -> None:

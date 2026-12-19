@@ -70,10 +70,14 @@ def wait_background(timeout: float = 5) -> None:
     """等后台入队线程结束。
 
     职责：检查用来观察成品是否落地。正式页面不等这条。
+    先等宿主串行调度把已经提交的视频任务跑完，再等本模块自己的后台线程。
     参数：``timeout`` 是每条线程最多等的秒数。
     返回值：无。
     副作用：阻塞到线程结束或超时。
     """
+    from services.tools import video_tasks
+
+    video_tasks.wait_for_idle(timeout)
     with _lock:
         pending = list(_threads)
         _threads.clear()
@@ -116,6 +120,36 @@ def product_filename(display_name: str, source_name: str) -> str:
     if _EXT.fullmatch(ext or "") is None:
         raise VideoError("request_invalid", "成品没有可用的扩展名。")
     return stem + ext
+
+
+def allocate_output_path(directory: str, stem: str, ext: str) -> str:
+    """在授权目录里挑一个还不存在的成品文件名。
+
+    职责：``<stem><ext>`` 空着就用它。已被占用时依次试 ``<stem>_02<ext>``、``_03``，
+    两位补零，和现有 ``02d`` 风格一致。不覆盖、不删除已有文件。
+    参数：``directory`` 是授权目录；``stem`` 是不含扩展名的主干；``ext`` 是带点的扩展名。
+    返回值：目录里还不存在的文件名，不含路径。
+    副作用：只查看目录里的文件名。名字或目录不合格时抛 ``VideoError``。
+    """
+    if not isinstance(directory, str) or not directory:
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    if not isinstance(stem, str) or not stem or "/" in stem or "\\" in stem or stem in (".", "..") or ".." in stem:
+        raise VideoError("request_invalid", "成品文件名是空的。")
+    if not isinstance(ext, str) or _EXT.fullmatch(ext or "") is None:
+        raise VideoError("request_invalid", "成品没有可用的扩展名。")
+    real_dir = os.path.realpath(directory)
+    if not os.path.isdir(real_dir):
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    candidate = stem + ext
+    if not os.path.lexists(os.path.join(real_dir, candidate)):
+        return candidate
+    index = 2
+    while index < 10000:
+        candidate = f"{stem}_{index:02d}{ext}"
+        if not os.path.lexists(os.path.join(real_dir, candidate)):
+            return candidate
+        index += 1
+    raise VideoError("request_invalid", "授权目录里没有可用的成品文件名。")
 
 
 def comfy_base() -> str:
@@ -198,6 +232,7 @@ def start(snapshot: dict) -> None:
     """在后台跑这一份快照。
 
     职责：调用方立刻返回。共用队列会堵住后台线程，不会堵住面板请求。
+    宿主串行调度也可以直接调用 ``run_now``，不再另开线程。
     参数：``snapshot`` 是 ``prepare`` 的返回值。
     返回值：无。
     副作用：启动一条后台线程。
@@ -206,6 +241,17 @@ def start(snapshot: dict) -> None:
     with _lock:
         _threads.append(thread)
     thread.start()
+
+
+def run_now(snapshot: dict) -> None:
+    """在当前线程跑完这一份快照。
+
+    职责：给宿主串行调度用。返回时任务已经是 ``done`` 或 ``failed``。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：可能上传、提交 Comfy，并改任务状态。
+    """
+    _guarded(snapshot)
 
 
 def _guarded(snapshot: dict) -> None:
@@ -465,7 +511,9 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
         raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
     for product in products:
         try:
-            filename = product_filename(display_name, product.get("filename"))
+            preferred = product_filename(display_name, product.get("filename"))
+            stem, ext = os.path.splitext(preferred)
+            filename = allocate_output_path(directory, stem, ext)
         except VideoError:
             continue
         temporary = tempfile.mkdtemp(prefix="mas-video-")
@@ -475,9 +523,15 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
                 continue
             target = os.path.join(directory, filename)
             real_dir = os.path.realpath(directory)
-            real_target = os.path.realpath(target)
+            real_target = os.path.realpath(os.path.join(real_dir, filename))
             if os.path.dirname(real_target) != real_dir:
                 raise VideoError("output_dir_not_granted", "这个输出目录没有授权。")
+            if os.path.lexists(real_target):
+                filename = allocate_output_path(directory, stem, ext)
+                target = os.path.join(directory, filename)
+                real_target = os.path.realpath(os.path.join(real_dir, filename))
+                if os.path.dirname(real_target) != real_dir or os.path.lexists(real_target):
+                    raise VideoError("request_invalid", "授权目录里没有可用的成品文件名。")
             part = target + ".part"
             shutil.copyfile(saved, part)
             os.replace(part, target)
@@ -490,7 +544,8 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
 def _copy_product(client, product: dict, directory: str, display_name: str) -> None:
     """把下载到的成品换成授权目录里的文件名。
 
-    职责：同名覆盖。扩展名跟实际文件。不把 Comfy 的相对前缀当成输出目录。
+    职责：同名已存在时改用带序号的新文件名，不覆盖。扩展名跟实际文件。
+    不把 Comfy 的相对前缀当成输出目录。
     参数：``client`` 有 ``download``；``product`` 是 history 条目；``directory`` 是授权目录；
     ``display_name`` 是展示名。
     返回值：无。
