@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -346,14 +347,43 @@ def _execute(snapshot: dict) -> None:
             daemon=True,
         )
         reader.start()
+        stdout_lines: queue.Queue = queue.Queue()
+
+        def _pump_stdout():
+            try:
+                assert process.stdout is not None
+                for raw_line in process.stdout:
+                    stdout_lines.put(raw_line)
+            except Exception:
+                pass
+            finally:
+                stdout_lines.put(None)
+
+        threading.Thread(target=_pump_stdout, daemon=True).start()
         try:
-            assert process.stdout is not None
             while True:
                 if _cancel_requested(snapshot):
                     _stop_process(process)
                     raise VideoError("user_cancelled", "任务已被用户中止")
-                raw_line = process.stdout.readline()
-                if not raw_line:
+                try:
+                    raw_line = stdout_lines.get(timeout=0.2)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        break
+                    continue
+                if raw_line is None:
+                    break
+                percent = _progress_line(raw_line)
+                if percent is None:
+                    continue
+                video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+                _remember_progress(snapshot["id"], percent)
+            while True:
+                try:
+                    raw_line = stdout_lines.get_nowait()
+                except queue.Empty:
+                    break
+                if raw_line is None:
                     break
                 percent = _progress_line(raw_line)
                 if percent is None:

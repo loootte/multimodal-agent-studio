@@ -97,10 +97,11 @@ def _store_path() -> str | None:
 def _load() -> None:
     """读入任务记录。
 
-    职责：文件不在或坏了就从空表开始。
+    职责：文件不在或坏了就从空表开始。新进程里不可能还有正在跑的任务，
+    所以读到 ``running`` 就改成 ``failed``，避免重启后永远停在生成中。
     参数：无。
     返回值：无。
-    副作用：填内存表。
+    副作用：填内存表。有过期的 running 时写回任务文件。
     """
     global _loaded
     if _loaded:
@@ -116,9 +117,15 @@ def _load() -> None:
         return
     if not isinstance(data, dict) or data.get("schema") != _SCHEMA:
         return
+    stale = False
     for item in data.get("tasks") or []:
         if isinstance(item, dict) and isinstance(item.get("id"), str):
+            if item.get("status") == "running":
+                _reconcile_interrupted(item)
+                stale = True
             _tasks[item["id"]] = item
+    if stale:
+        _save()
 
 
 def _save() -> None:
@@ -236,6 +243,24 @@ def _clear_generation_times(task: dict) -> None:
     """
     for key in _TIMING_STORED:
         task.pop(key, None)
+
+
+def _reconcile_interrupted(task: dict) -> None:
+    """把重启前留下的 running 收成失败。
+
+    职责：新进程接不住上一次的渲染。标 ``host_restarted``，清掉进度，已有成品不动。
+    参数：``task`` 是刚读进来的任务。
+    返回值：无。
+    副作用：改这条内存记录。
+    """
+    task["status"] = "failed"
+    task["error_code"] = "host_restarted"
+    task["failure_reason"] = "host_restarted"
+    task.pop("queue_order", None)
+    task.pop("cancelled", None)
+    task.pop("error_message", None)
+    _stamp_generation_end(task)
+    _clear_sampling(task)
 
 
 def _stamp_generation_end(task: dict) -> None:
@@ -1016,6 +1041,12 @@ def cancel(owner: str, task_id) -> dict:
         raw = _load_owned(owner, task_key)
     if raw.get("status") != "running" and not current:
         raise VideoError("request_invalid", "任务未在执行中")
+    if raw.get("status") == "running" and not current:
+        mark_status(owner, task_key, "failed", error_code=_CANCEL_CODE)
+        view = _public(_load_owned(owner, task_key))
+        view["cancelled"] = True
+        view["error_message"] = _CANCEL_MESSAGE
+        return {"ok": True, "cancelled": True, "task": view}
     if isinstance(event, threading.Event):
         event.set()
     from services.tools import tela_run, video_run

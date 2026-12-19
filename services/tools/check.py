@@ -174,6 +174,7 @@ def self_check() -> None:
     _check_tela_host()
     _check_scene_video_queue_order()
     _check_scene_video_cancel()
+    _check_scene_video_cancel_recovery()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -2214,12 +2215,13 @@ def _check_library_protocol_fulfillment() -> None:
             comfy_poc.fail(f"排队中的记录应该能删，成品文件要留下：{queued_delete}")
         restored = json.load(open(task_path, encoding="utf-8"))
         restored["tasks"].append({
-            "id": resource_id, "owner": "sv_panel", "status": "running",
+            "id": resource_id, "owner": "sv_panel", "status": "queued",
             "image_handles": [version_id], "segment_handle": vs_id, "fps": 15,
         })
         with open(task_path, "w", encoding="utf-8") as handle:
             json.dump(restored, handle)
         video_tasks.reset_for_tests()
+        video_tasks.mark_status("sv_panel", resource_id, "running", progress=0)
         status, blocked_delete, raw = post({
             "op": "resource_request",
             "confirmed": True,
@@ -4388,6 +4390,138 @@ def _check_scene_video_cancel() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("scene video cancel ok")
+
+
+def _check_scene_video_cancel_recovery() -> None:
+    """重启后不能留下 running；孤儿 running 的 cancel 要立刻结束；面板宿主必须给 cancel 确认。"""
+    import shutil
+    import tempfile
+    import time
+
+    from services.tools import output_grant, protocol, sandbox, tela_run, video_tasks
+    from services.tools.video_host import VideoError
+
+    panels = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
+    if 'payload.op === "cancel"' not in panels or "posted.confirmed = true" not in panels \
+            or "确认中止这条视频任务" not in panels:
+        comfy_poc.fail("面板宿主没有给 video_task_pack cancel 走确认并带上 confirmed")
+    if 'payload.op === "dequeue"' in panels or 'payload.op === "reorder"' in panels:
+        comfy_poc.fail("dequeue 和 reorder 不该被宿主确认框拦住")
+
+    root = tempfile.mkdtemp(prefix="vt-recover-")
+    data = os.path.join(root, "data")
+    os.makedirs(data)
+    saved = sandbox.DATA_DIR
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_png = protocol.load_referable_png
+    saved_text = protocol.load_segment_text
+    sandbox.DATA_DIR = data
+    video_tasks.reset_for_tests()
+    tela_run.reset_for_tests()
+    try:
+        owner = "scene_video"
+        task_id = "vt_" + "ab" * 16
+        payload = {
+            "schema": "mas.video_task/1",
+            "tasks": [{
+                "id": task_id, "owner": owner, "status": "running", "backend": "comfyui",
+                "image_handles": ["ver_" + "cd" * 16], "segment_handle": "vs_" + "ef" * 16,
+                "fps": 24, "duration_sec": 5, "progress_percent": 40,
+                "generation_started_at": 1_700_000_000,
+            }],
+        }
+        with open(os.path.join(data, "video_tasks.json"), "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        video_tasks.reset_for_tests()
+        video_tasks.set_clock_for_tests(lambda: 1_700_000_030)
+        recovered = video_tasks.get(owner, task_id)
+        stored = json.load(open(os.path.join(data, "video_tasks.json"), encoding="utf-8"))
+        row = stored["tasks"][0]
+        if recovered.get("status") != "failed" or recovered.get("error_code") != "host_restarted" \
+                or recovered.get("progress_percent") is not None or recovered.get("generation_finished_at") != 1_700_000_030 \
+                or row.get("status") != "failed" or row.get("error_code") != "host_restarted":
+            comfy_poc.fail(f"重启后 running 没有收成 failed：{recovered} {row}")
+
+        orphan_id = "vt_" + "11" * 16
+        with video_tasks._lock:
+            video_tasks._load()
+            video_tasks._tasks[orphan_id] = {
+                "id": orphan_id, "owner": owner, "status": "running", "backend": "tela_video",
+                "image_handles": ["ver_" + "cd" * 16], "segment_handle": "vs_" + "ef" * 16,
+                "fps": 24, "duration_sec": 8, "progress_percent": 10,
+                "generation_started_at": 1_700_000_000,
+            }
+            video_tasks._save()
+        started = time.monotonic()
+        cancelled = video_tasks.cancel(owner, orphan_id)
+        elapsed = time.monotonic() - started
+        view = cancelled.get("task") or {}
+        if cancelled.get("cancelled") is not True or view.get("status") != "failed" \
+                or view.get("error_message") != "任务已被用户中止" or elapsed >= 1:
+            comfy_poc.fail(f"孤儿 running 的 cancel 没有立刻结束：elapsed={elapsed:.2f} {cancelled}")
+
+        installed = os.path.join(root, "packs")
+        os.environ["MAS_TOOLPACKS_DIR"] = installed
+        _install_issue_164_packs(root)
+        out_dir = os.path.join(root, "out")
+        os.makedirs(out_dir)
+        grant = output_grant.grants().grant_directory(out_dir)
+        for name in ("checkpoint", "text-encoder", "ffmpeg"):
+            with open(os.path.join(root, name), "wb") as handle:
+                handle.write(b"weight")
+        slow = _write_blocking_tela(root, "tela-kill")
+        tela_run.set_locations_for_tests({
+            "executable": slow,
+            "checkpoint": os.path.join(root, "checkpoint"),
+            "text_encoder": os.path.join(root, "text-encoder"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        ver = "ver_" + "ab" * 16
+        vs = "vs_" + "cd" * 16
+        protocol.load_referable_png = lambda handle: (b"png-bytes", 32, 32)
+        protocol.load_segment_text = lambda handle: "kill-copy"
+        body = _tela_body(ver, vs, grant, seed=51, adult=False)
+        created = protocol._fulfill_resource(owner, {
+            "kind": "video_task_pack", "op": "create", "target": "tela_video",
+            "handoff": _tela_handoff(body), "body": body,
+        }).get("task")
+        video_tasks.enqueue(owner, created["id"])
+        held = protocol._fulfill_resource(owner, {
+            "kind": "video_task_pack", "op": "cancel", "body": {"task_id": created["id"]},
+        }, confirm=None)
+        held_code = held.get("code") or (held.get("error") or {}).get("code")
+        if held_code != "confirm_required":
+            comfy_poc.fail(f"未确认的 cancel 路由没有拒绝：{held}")
+        video_tasks.execute(owner, created["id"])
+        deadline = time.time() + 3
+        while time.time() < deadline and video_tasks.get(owner, created["id"]).get("status") != "running":
+            time.sleep(0.05)
+        proc = tela_run._active_proc
+        if proc is None or video_tasks.get(owner, created["id"]).get("status") != "running":
+            comfy_poc.fail("外部结束 tela 之前任务没有进入 running")
+        proc.kill()
+        tela_run.wait_background(8)
+        killed = video_tasks.get(owner, created["id"])
+        if killed.get("status") != "failed":
+            comfy_poc.fail(f"外部结束 tela 后任务没有离开 running：{killed}")
+        confirmed = protocol._fulfill_resource(owner, {
+            "kind": "video_task_pack", "op": "cancel", "body": {"task_id": created["id"]},
+        }, confirm=True)
+        confirmed_message = confirmed.get("message") or (confirmed.get("error") or {}).get("message")
+        if "任务未在执行中" not in str(confirmed_message or ""):
+            comfy_poc.fail(f"已经失败的任务 cancel 没有干净返回：{confirmed}")
+    finally:
+        protocol.load_referable_png = saved_png
+        protocol.load_segment_text = saved_text
+        tela_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("scene video cancel recovery ok")
 
 
 def _write_blocking_tela(root: str, name: str) -> str:
