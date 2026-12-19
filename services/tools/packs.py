@@ -535,7 +535,7 @@ def _host_execution_problems(value) -> list[str]:
     """检查清单里的 host_execution。
 
     职责：ComfyUI 出视频由宿主排队。``submit_prompt`` 和 ``inject_verified`` 可以为 true，表示宿主可以提交 API 图。
-    tela 的执行声明使用 ``runner=tela_render``，不要求 Comfy 队列。两种形状都要求 ``cancel`` 为 false。
+    tela 的执行声明使用 ``runner=tela_render``，不要求 Comfy 队列。两种形状的 ``cancel`` 都必须是布尔值。
     沙箱不会因此获得 ``network`` 或 ``write_files``。
     参数：``value`` 是 tool.json 的 host_execution；没有这个字段时为 None。
     返回值：问题列表。
@@ -563,8 +563,8 @@ def _host_execution_problems(value) -> list[str]:
         problems.append("host_execution.submit_prompt 必须是 true 或 false。")
     if "inject_verified" in value and value.get("inject_verified") not in (True, False):
         problems.append("host_execution.inject_verified 必须是 true 或 false。")
-    if "cancel" in value and value.get("cancel") is not False:
-        problems.append("host_execution.cancel 必须是 false。")
+    if "cancel" in value and not isinstance(value.get("cancel"), bool):
+        problems.append("host_execution.cancel 必须是 true 或 false。")
     if "resolves_pixels" in value and not isinstance(value.get("resolves_pixels"), bool):
         problems.append("host_execution.resolves_pixels 必须是 true/false。")
     if "fixed_resolution" in value and value.get("fixed_resolution") != "768P":
@@ -607,8 +607,8 @@ def _tela_execution_problems(value: dict) -> list[str]:
         problems.append("host_execution.sandbox_runs_tela 必须是 false。")
     if value.get("output") != "granted_directory":
         problems.append("host_execution.output 只能是 granted_directory。")
-    if value.get("cancel") is not False:
-        problems.append("host_execution.cancel 必须是 false。")
+    if not isinstance(value.get("cancel"), bool):
+        problems.append("host_execution.cancel 必须是 true 或 false。")
     if "exists_in_host" in value and not isinstance(value.get("exists_in_host"), bool):
         problems.append("host_execution.exists_in_host 必须是 true 或 false。")
     implemented = value.get("implemented_in")

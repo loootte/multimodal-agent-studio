@@ -849,12 +849,31 @@ def _check_host_video() -> None:
         "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": False,
         "inject_verified": False, "cancel": False,
     })
-    cancelled = packs._host_execution_problems({
+    cancel_on = packs._host_execution_problems({
         "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True,
         "inject_verified": True, "cancel": True,
     })
-    if opened_flags or closed_flags or not any("cancel" in item for item in cancelled):
-        comfy_poc.fail(f"host_execution 开关不对：{opened_flags} {closed_flags} {cancelled}")
+    cancel_bad = packs._host_execution_problems({
+        "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True,
+        "inject_verified": True, "cancel": "yes",
+    })
+    tela_cancel_on = packs._host_execution_problems({
+        "runner": "tela_render", "one_process_per_task": True, "serve": False,
+        "quant": "dit=asym_w4a8:int8", "quant_parameter": False, "sandbox_runs_tela": False,
+        "output": "granted_directory", "cancel": True,
+    })
+    tela_cancel_bad = packs._host_execution_problems({
+        "runner": "tela_render", "one_process_per_task": True, "serve": False,
+        "quant": "dit=asym_w4a8:int8", "quant_parameter": False, "sandbox_runs_tela": False,
+        "output": "granted_directory", "cancel": 1,
+    })
+    if opened_flags or closed_flags or cancel_on or tela_cancel_on \
+            or not any("cancel" in item for item in cancel_bad) \
+            or not any("cancel" in item for item in tela_cancel_bad):
+        comfy_poc.fail(
+            f"host_execution 开关不对：{opened_flags} {closed_flags} {cancel_on} "
+            f"{cancel_bad} {tela_cancel_on} {tela_cancel_bad}"
+        )
     marker = director.MARKER
     good = {marker: True, "schema_version": 1, "model_mode": "REF2VA"}
     if not director.is_director_pack(good):
@@ -4546,10 +4565,19 @@ def _install_issue_164_packs(root: str) -> None:
     extra = dict(scene, surprise=True)
     if not packs.validate_manifest(extra):
         comfy_poc.fail("不认识的清单字段没有被拒绝")
-    for manifest in (scene, tela):
+    cancel_scene = json.loads(json.dumps(scene))
+    cancel_scene["host_execution"]["cancel"] = True
+    cancel_tela = json.loads(json.dumps(tela))
+    cancel_tela["host_execution"]["cancel"] = True
+    for manifest in (scene, tela, cancel_scene, cancel_tela):
         problems = packs.validate_manifest(manifest)
         if problems:
             comfy_poc.fail(f"{manifest['name']} 清单没有通过：{problems}")
+    bad_cancel = json.loads(json.dumps(scene))
+    bad_cancel["host_execution"]["cancel"] = "true"
+    if not any("cancel" in item for item in packs.validate_manifest(bad_cancel)):
+        comfy_poc.fail("非布尔的 host_execution.cancel 没有被拒绝")
+    for manifest in (scene, tela):
         folder = os.path.join(root, manifest["name"])
         os.makedirs(os.path.join(folder, "ui"))
         with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
@@ -4562,6 +4590,17 @@ def _install_issue_164_packs(root: str) -> None:
         if info["problems"]:
             comfy_poc.fail(f"{manifest['name']} 安装检查失败：{info['problems']}")
         packs.install(folder, info["accept"])
+    cancel_folder = os.path.join(root, "scene_video_cancel")
+    os.makedirs(os.path.join(cancel_folder, "ui"))
+    with open(os.path.join(cancel_folder, "tool.json"), "w", encoding="utf-8") as handle:
+        json.dump(cancel_scene, handle)
+    with open(os.path.join(cancel_folder, "tool.py"), "w", encoding="utf-8") as handle:
+        handle.write("def library(payload, ctx):\n    return {'local_resource': True}\n")
+    with open(os.path.join(cancel_folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+        handle.write("MASPanels.define(function(){});\n")
+    cancel_info = packs.inspect(cancel_folder)
+    if cancel_info["problems"]:
+        comfy_poc.fail(f"host_execution.cancel 为 true 的 scene_video 安装检查失败：{cancel_info['problems']}")
 
 
 def _tela_body(image: str, segment: str, grant: str, *, seed: int, adult: bool) -> dict:
