@@ -275,6 +275,14 @@
           }
           posted.confirmed = true;
         }
+        if (name === "resource_request" && payload.op === "cancel") {
+          if (!window.confirm("确认中止这条视频任务。正在生成的会被停下。")) {
+            const error = new Error("这次中止需要确认。");
+            error.code = "confirm_required";
+            throw error;
+          }
+          posted.confirmed = true;
+        }
         return call("POST", `${base}/library`, posted);
       },
       protocol(message) {

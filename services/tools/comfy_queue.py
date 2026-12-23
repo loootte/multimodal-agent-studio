@@ -61,11 +61,13 @@ class SharedComfyQueue:
             self._cond.notify_all()
         return job_id
 
-    def run_reserved(self, job_id: str, fn):
+    def run_reserved(self, job_id: str, fn, cancel_event=None):
         """在轮到这个编号时执行。
 
         职责：依赖还没结束，或前面有别的任务正在跑时，调用方等待。执行发生在调用方线程。
-        参数：``job_id`` 是 ``reserve`` 的返回值；``fn`` 是无参可调用对象。
+        取消事件置位时不再开始这一条，并把它从队列里拿掉。
+        参数：``job_id`` 是 ``reserve`` 的返回值；``fn`` 是无参可调用对象；
+        ``cancel_event`` 是可选的取消事件。
         返回值：``fn`` 的返回值。
         副作用：阻塞到任务结束。失败时原样抛出。
         """
@@ -76,12 +78,18 @@ class SharedComfyQueue:
             if job is None or job["done"] or job["running"]:
                 raise ValueError("这个队列编号不能执行。")
             while True:
+                if cancel_event is not None and getattr(cancel_event, "is_set", None) and cancel_event.is_set():
+                    job["done"] = True
+                    self._cond.notify_all()
+                    from services.tools.video_host import VideoError
+
+                    raise VideoError("user_cancelled", "任务已被用户中止")
                 nxt = self._next_ready()
                 if nxt == job_id and not self._busy:
                     self._busy = True
                     job["running"] = True
                     break
-                self._cond.wait()
+                self._cond.wait(0.2)
         try:
             _local.kind = job["kind"]
             return fn()
@@ -93,16 +101,17 @@ class SharedComfyQueue:
                 job["done"] = True
                 self._cond.notify_all()
 
-    def run(self, kind: str, fn, wait_for=()):
+    def run(self, kind: str, fn, wait_for=(), cancel_event=None):
         """占位并等到自己执行完。
 
         职责：宿主出图和出视频都走这里。同一条队列。
-        参数：``kind`` 是种类；``fn`` 是无参可调用对象；``wait_for`` 是要等的任务编号。
+        参数：``kind`` 是种类；``fn`` 是无参可调用对象；``wait_for`` 是要等的任务编号；
+        ``cancel_event`` 是可选的取消事件。
         返回值：``fn`` 的返回值。
         副作用：阻塞到任务结束。
         """
         job_id = self.reserve(kind, wait_for)
-        return self.run_reserved(job_id, fn)
+        return self.run_reserved(job_id, fn, cancel_event=cancel_event)
 
     def _deps_done(self, job: dict) -> bool:
         """这个任务等的出图是不是都结束了。

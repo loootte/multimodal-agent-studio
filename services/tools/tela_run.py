@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -32,9 +33,13 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _STEP = re.compile(r"\bstep\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
 _STEP_MAX = 10000
 _lock = threading.Lock()
+_render_lock = threading.Lock()
 _threads: list[threading.Thread] = []
 _override: dict | None = None
 _progress_seen: list[tuple[str, int]] = []
+_active_proc = None
+_active_task_id = None
+_CANCEL_GRACE = 1.0
 
 
 def set_locations_for_tests(locations) -> None:
@@ -67,10 +72,14 @@ def wait_background(timeout: float = 5) -> None:
     """等后台 ``tela render`` 结束。
 
     职责：检查用来观察成品是否落地。正式页面不等这条。
+    先等宿主串行调度把已经提交的视频任务跑完，再等本模块自己的后台线程。
     参数：``timeout`` 是每条线程最多等的秒数。
     返回值：无。
     副作用：阻塞到线程结束或超时。
     """
+    from services.tools import video_tasks
+
+    video_tasks.wait_for_idle(timeout)
     with _lock:
         pending = list(_threads)
         _threads.clear()
@@ -157,7 +166,7 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     副作用：读关键帧库和配置。失败时删掉已经写下的临时文件，并抛 ``VideoError``。
     """
     from services.tools import protocol
-    from services.tools.video_run import product_filename
+    from services.tools.video_run import allocate_output_path, product_filename
 
     if task.get("backend") != "tela_video":
         raise VideoError("backend_invalid", "这不是 tela 视频任务。")
@@ -173,7 +182,9 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     handles = task.get("image_handles")
     if not isinstance(handles, list) or not handles:
         raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
-    filename = product_filename(display_name, "clip.mp4")
+    preferred = product_filename(display_name, "clip.mp4")
+    stem, ext = os.path.splitext(preferred)
+    filename = allocate_output_path(directory, stem, ext)
     output_path = os.path.join(directory, filename)
     folder = tempfile.mkdtemp(prefix="mas-tela-")
     try:
@@ -204,7 +215,7 @@ def prepare(owner: str, task: dict, *, display_name: str) -> dict:
     probe = os.path.join(os.path.dirname(places["ffmpeg"]), probe_name)
     if os.path.isfile(probe):
         env["TELA_FFPROBE"] = probe
-    env["TELA_OVERWRITE"] = "1"
+    env.pop("TELA_OVERWRITE", None)
     return {
         "owner": owner,
         "id": task["id"],
@@ -220,6 +231,7 @@ def start(snapshot: dict) -> None:
     """在后台跑这一次 ``tela render``。
 
     职责：调用方立刻返回。一个任务一个进程，不留下常驻服务。
+    宿主串行调度也可以直接调用 ``run_now``，不再另开线程。
     参数：``snapshot`` 是 ``prepare`` 的返回值。
     返回值：无。
     副作用：启动一条后台线程。
@@ -228,6 +240,33 @@ def start(snapshot: dict) -> None:
     with _lock:
         _threads.append(thread)
     thread.start()
+
+
+def run_now(snapshot: dict) -> None:
+    """在当前线程跑完这一次 ``tela render``。
+
+    职责：给宿主串行调度用。返回时任务已经是 ``done`` 或 ``failed``。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：可能启动一次 render，并改任务状态。
+    """
+    _guarded(snapshot)
+
+
+def request_cancel(task_id: str) -> None:
+    """请求停下当前这条 tela 渲染。
+
+    职责：只打断句柄对得上的进程。进程已经不在时什么都不做。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能结束子进程。
+    """
+    with _lock:
+        process = _active_proc
+        active_id = _active_task_id
+    if process is None or active_id != task_id:
+        return
+    _stop_process(process)
 
 
 def _guarded(snapshot: dict) -> None:
@@ -240,18 +279,31 @@ def _guarded(snapshot: dict) -> None:
     """
     from services.tools import video_tasks
 
+    cancelled = _cancel_requested(snapshot)
     try:
         _execute(snapshot)
+        cancelled = cancelled or _cancel_requested(snapshot)
+        if cancelled:
+            raise VideoError("user_cancelled", "任务已被用户中止")
     except VideoError as exc:
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
-        audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        code = "user_cancelled" if cancelled or exc.code == "user_cancelled" else exc.code
+        if code == "user_cancelled":
+            _discard_partial_output(snapshot)
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=code)
+        audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code=code)
         return
     except Exception:
+        if cancelled or _cancel_requested(snapshot):
+            _discard_partial_output(snapshot)
+            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="user_cancelled")
+            audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code="user_cancelled")
+            return
         video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="tela_failed")
         audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=False, error_code="tela_failed")
         return
     finally:
         _remove_tree(snapshot.get("folder"))
+        _clear_active(snapshot.get("id"))
     video_tasks.note_output_name(snapshot["owner"], snapshot["id"], snapshot["output_name"])
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
     audit("tela.run", op="tela_render", caller=snapshot["owner"], ok=True)
@@ -268,39 +320,86 @@ def _execute(snapshot: dict) -> None:
     """
     from services.tools import video_tasks
 
-    video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
-    _remember_progress(snapshot["id"], 0)
-    try:
-        process = subprocess.Popen(
-            snapshot["argv"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=snapshot["env"],
-            cwd=snapshot.get("folder") or None,
+    with _render_lock:
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
+        _remember_progress(snapshot["id"], 0)
+        if _cancel_requested(snapshot):
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        try:
+            process = subprocess.Popen(
+                snapshot["argv"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=snapshot["env"],
+                cwd=snapshot.get("folder") or None,
+            )
+        except OSError as exc:
+            raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
+        _set_active(snapshot.get("id"), process)
+        if _cancel_requested(snapshot):
+            _stop_process(process)
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        assert process.stderr is not None
+        reader = threading.Thread(
+            target=_read_stderr,
+            args=(process.stderr, snapshot["owner"], snapshot["id"]),
+            daemon=True,
         )
-    except OSError as exc:
-        raise VideoError("tela_unavailable", "本机 tela 启动不了。") from exc
-    assert process.stderr is not None
-    reader = threading.Thread(
-        target=_read_stderr,
-        args=(process.stderr, snapshot["owner"], snapshot["id"]),
-        daemon=True,
-    )
-    reader.start()
-    try:
-        assert process.stdout is not None
-        for raw_line in process.stdout:
-            percent = _progress_line(raw_line)
-            if percent is None:
-                continue
-            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
-            _remember_progress(snapshot["id"], percent)
-    finally:
-        reader.join()
-    process.wait()
-    if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
-        raise VideoError("tela_failed", "tela 没有生成成品。")
+        reader.start()
+        stdout_lines: queue.Queue = queue.Queue()
+
+        def _pump_stdout():
+            try:
+                assert process.stdout is not None
+                for raw_line in process.stdout:
+                    stdout_lines.put(raw_line)
+            except Exception:
+                pass
+            finally:
+                stdout_lines.put(None)
+
+        threading.Thread(target=_pump_stdout, daemon=True).start()
+        try:
+            while True:
+                if _cancel_requested(snapshot):
+                    _stop_process(process)
+                    raise VideoError("user_cancelled", "任务已被用户中止")
+                try:
+                    raw_line = stdout_lines.get(timeout=0.2)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        break
+                    continue
+                if raw_line is None:
+                    break
+                percent = _progress_line(raw_line)
+                if percent is None:
+                    continue
+                video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+                _remember_progress(snapshot["id"], percent)
+            while True:
+                try:
+                    raw_line = stdout_lines.get_nowait()
+                except queue.Empty:
+                    break
+                if raw_line is None:
+                    break
+                percent = _progress_line(raw_line)
+                if percent is None:
+                    continue
+                video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=percent)
+                _remember_progress(snapshot["id"], percent)
+        finally:
+            reader.join(timeout=2)
+        if _cancel_requested(snapshot):
+            _stop_process(process)
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        process.wait()
+        if _cancel_requested(snapshot):
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        if process.returncode != 0 or not os.path.isfile(snapshot["output_path"]):
+            raise VideoError("tela_failed", "tela 没有生成成品。")
 
 
 def _read_stderr(pipe, owner: str, task_id: str) -> None:
@@ -464,6 +563,109 @@ def _file_locations() -> dict:
     if not isinstance(data, dict) or data.get("schema") not in (None, "mas.tela/1"):
         return {}
     return _take(data)
+
+
+def _cancel_requested(snapshot: dict) -> bool:
+    """这次渲染是不是已经被要求停下。
+
+    职责：只看快照里的 ``cancel_event``。
+    参数：``snapshot`` 是后台快照。
+    返回值：已取消为 True。
+    副作用：无。
+    """
+    event = snapshot.get("cancel_event") if isinstance(snapshot, dict) else None
+    return isinstance(event, threading.Event) and event.is_set()
+
+
+def _set_active(task_id, process) -> None:
+    """记下当前 tela 子进程。
+
+    职责：给取消入口找到要结束的进程。
+    参数：``task_id`` 是任务句柄；``process`` 是 ``Popen``。
+    返回值：无。
+    副作用：替换进程内的当前进程引用。
+    """
+    global _active_proc, _active_task_id
+    with _lock:
+        _active_proc = process
+        _active_task_id = task_id if isinstance(task_id, str) else None
+
+
+def _clear_active(task_id) -> None:
+    """清掉当前 tela 子进程引用。
+
+    职责：只清这一条任务留下的引用。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能清空进程内引用。
+    """
+    global _active_proc, _active_task_id
+    with _lock:
+        if _active_task_id == task_id or task_id is None:
+            _active_proc = None
+            _active_task_id = None
+
+
+def _stop_process(process) -> None:
+    """结束 tela 子进程，避免留下孤儿渲染。
+
+    职责：POSIX 先 ``terminate``，宽限后再 ``kill``。Windows 再补一次进程树结束。
+    参数：``process`` 是 ``Popen``。
+    返回值：无。
+    副作用：可能结束子进程及其子进程。
+    """
+    if process is None:
+        return
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except Exception:
+        pass
+    try:
+        process.wait(timeout=_CANCEL_GRACE)
+        return
+    except Exception:
+        pass
+    if os.name == "nt":
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except Exception:
+                pass
+    try:
+        process.kill()
+    except Exception:
+        pass
+    try:
+        process.wait(timeout=_CANCEL_GRACE)
+    except Exception:
+        pass
+
+
+def _discard_partial_output(snapshot: dict) -> None:
+    """删掉这次中止时刚写下的未完成成品。
+
+    职责：只删这一次分配到的目标文件。以前已经完成的同名成品不在这个路径上。
+    参数：``snapshot`` 是后台快照。
+    返回值：无。
+    副作用：可能删除授权目录里这一次的目标文件。
+    """
+    path = snapshot.get("output_path") if isinstance(snapshot, dict) else None
+    if not isinstance(path, str) or not path:
+        return
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def _remove_tree(folder) -> None:
