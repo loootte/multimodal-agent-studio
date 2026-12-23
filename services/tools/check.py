@@ -165,6 +165,7 @@ def self_check() -> None:
     _check_director_inject()
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
+    _check_issue_184()
     _check_referable_png_tuple()
     _check_video_tasks_survive_reload()
     _check_issue_154()
@@ -2274,6 +2275,306 @@ def _check_library_protocol_fulfillment() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("library protocol fulfillment ok")
+
+
+def _check_issue_184() -> None:
+    """列表缩略图只贴给已授权面板；沙箱视图不变；库缓存随文件失效；结果不带路径和像素。"""
+    import base64
+    import hashlib
+    import io
+    import shutil
+    import struct
+    import tempfile
+    import zlib
+
+    from services.tools import packs, protocol, sandbox
+
+    def tiny_png(width: int, height: int, seed: int = 0) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        rows = bytearray()
+        for y in range(height):
+            rows.append(0)
+            for x in range(width):
+                rows.extend(((x + seed) & 255, (y * 3 + seed) & 255, (x + y + seed) & 255))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+
+    root = tempfile.mkdtemp(prefix="mas-issue-184-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        protocol.clear_pixels()
+        provider_src = os.path.join(root, "provider")
+        caller_src = os.path.join(root, "caller")
+        bare_src = os.path.join(root, "bare")
+        os.makedirs(os.path.join(provider_src, "ui"))
+        os.makedirs(os.path.join(caller_src, "ui"))
+        os.makedirs(os.path.join(bare_src, "ui"))
+        ops = list(protocol.PROVIDER_OPS)
+        provider = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.1.0", "description": "提供方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": True, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "关键帧", "panel": {"script": "ui/panel.js", "title": "关键帧", "mount": "dialog"}},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"panel_ops": ["list_scenes"], "host_ops": ["commit_version"], "protocol_ops": ops},
+        }
+        caller = {
+            "schema": packs.SCHEMA, "name": "sv_panel", "version": "0.1.0", "description": "调用方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": False, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "场景视频", "panel": {"script": "ui/panel.js", "title": "场景视频", "mount": "dialog"}},
+            "protocol": {"role": "consumer", "transport": "in_process", "network": False,
+                         "provider": "keyframe_manager", "calls": ops,
+                         "resources": ["referable_image_preview", "scene_video_copy_text"]},
+            "library": {"panel_ops": ["protocol_request"], "host_ops": []},
+        }
+        bare = dict(caller)
+        bare["name"] = "sv_bare"
+        bare["protocol"] = {"role": "consumer", "transport": "in_process", "network": False,
+                            "provider": "keyframe_manager", "calls": ops}
+        for folder, manifest in ((provider_src, provider), (caller_src, caller), (bare_src, bare)):
+            with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+                handle.write("MASPanels.define(function(){});\n")
+        with open(os.path.join(provider_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'op': (payload or {}).get('op')}\n")
+        leak_probe = (
+            "SEEN = []\n"
+            "def library(payload, ctx):\n"
+            "    body = (payload or {}).get('body') or {}\n"
+            "    op = (payload or {}).get('op')\n"
+            "    dumped = __import__('json').dumps(payload, ensure_ascii=False)\n"
+            "    SEEN.append(dumped)\n"
+            "    if 'data:image' in dumped or 'PIXELDATA' in dumped or 'library.json' in dumped:\n"
+            "        return {'error': {'code': 'request_invalid', 'message': 'sandbox saw pixels'}}\n"
+            "    if op == 'protocol_request':\n"
+            "        return {'protocol': {'op': body.get('op'), 'body': body.get('body') or {}} }\n"
+            "    return {'op': op}\n"
+        )
+        with open(os.path.join(caller_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(leak_probe)
+        with open(os.path.join(bare_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(leak_probe)
+        for folder in (provider_src, caller_src, bare_src):
+            info = packs.inspect(folder)
+            if info["problems"]:
+                comfy_poc.fail(f"issue 184 夹具不合格：{info['problems']}")
+            packs.install(folder, info["accept"])
+        caller_pack = packs.find("sv_panel")
+        record = caller_pack.grant_record()
+        stored = dict(record.get("protocol") or {})
+        stored["resources"] = ["referable_image_preview", "scene_video_copy_text"]
+        record["protocol"] = stored
+        with open(os.path.join(caller_pack.folder, ".granted.json"), "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+
+        png = tiny_png(200, 120, 3)
+        digest = hashlib.sha256(png).hexdigest()
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import png_thumb
+        import server as web_server
+
+        made = png_thumb.thumbnail_png(png)
+        if made is None:
+            comfy_poc.fail("夹具全图应收成缩略图")
+        thumb, tw, th = made
+        tdigest = hashlib.sha256(thumb).hexdigest()
+        version_id = "ver_" + "ab" * 16
+        missing_id = "ver_" + "cd" * 16
+        scene_id = "sc_" + "ef" * 16
+        frame_id = "kf_" + "11" * 16
+        missing_frame = "kf_" + "22" * 16
+        vs_id = "vs_" + "33" * 16
+        copy_text = "COPY-SECRET-184"
+        data_dir = sandbox.pack_data_dir("keyframe_manager")
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        with open(os.path.join(data_dir, "blobs", digest + ".png"), "wb") as handle:
+            handle.write(png)
+        with open(os.path.join(data_dir, "blobs", tdigest + ".png"), "wb") as handle:
+            handle.write(thumb)
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA, "revision": 1, "scene_ids": [scene_id],
+            "scenes": {scene_id: {
+                "id": scene_id, "title": "咖啡店", "keyframe_ids": [frame_id, missing_frame],
+                "video_segments": [{"id": vs_id, "rating": "general", "text": copy_text}],
+            }},
+            "keyframes": {
+                frame_id: {"id": frame_id, "scene_id": scene_id, "picture_name": "门口",
+                           "version_ids": [version_id], "active_version_id": version_id},
+                missing_frame: {"id": missing_frame, "scene_id": scene_id, "picture_name": "窗边",
+                                "version_ids": [missing_id], "active_version_id": missing_id},
+            },
+            "versions": {
+                version_id: {
+                    "id": version_id, "keyframe_id": frame_id, "status": "generated",
+                    "prompt": "PROMPT-SECRET-184",
+                    "image": {
+                        "blob": f"blobs/{digest}.png", "sha256": digest, "width": 200, "height": 120,
+                        "thumb": {"blob": f"blobs/{tdigest}.png", "sha256": tdigest, "width": tw, "height": th},
+                    },
+                },
+                missing_id: {
+                    "id": missing_id, "keyframe_id": missing_frame, "status": "generated",
+                    "image": {"blob": f"blobs/{digest}.png", "sha256": digest, "width": 200, "height": 120},
+                },
+            },
+        }
+        library_path = os.path.join(data_dir, "library.json")
+        with open(library_path, "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+
+        class _Tools:
+            @staticmethod
+            def effective(_name):
+                return {}
+
+        class _App:
+            tools = _Tools()
+
+        class _Handler:
+            def __init__(self, payload: bytes):
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+                self.rfile = io.BytesIO(payload)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        def post(name: str, document: dict):
+            raw = json.dumps(document).encode("utf-8")
+            handler = _Handler(raw)
+            web_server._tool_library_route(handler, _App(), "POST", name)
+            text = handler.wfile.getvalue().decode("utf-8")
+            return handler.status, json.loads(text), text
+
+        status, listed, raw = post("sv_panel", {"op": "protocol_request", "body": {"op": "list_referable_images", "body": {}}})
+        rows = listed.get("images") if isinstance(listed, dict) else None
+        if status != 200 or not isinstance(rows, list) or len(rows) != 2:
+            comfy_poc.fail(f"已授权列表没有两行：{status} {raw[:300]}")
+        first = rows[0]
+        second = rows[1]
+        preview = first.get("data_url") if isinstance(first, dict) else None
+        if first.get("preview") != "thumb" or first.get("host_preview") is not True \
+                or not isinstance(preview, str) or not preview.startswith("data:image/png;base64,"):
+            comfy_poc.fail(f"已授权列表没有贴缩略图：{first}")
+        decoded = base64.b64decode(preview.split(",", 1)[1])
+        if decoded != thumb or len(decoded) > png_thumb.THUMB_MAX_BYTES:
+            comfy_poc.fail("列表缩略图不是库里的小图，或超过 32 KiB")
+        if second.get("preview") != "thumb" or not isinstance(second.get("data_url"), str):
+            comfy_poc.fail(f"缺小图时应由宿主现做缩略图：{second}")
+        generated = base64.b64decode(second["data_url"].split(",", 1)[1])
+        if generated != thumb or len(generated) > png_thumb.THUMB_MAX_BYTES:
+            comfy_poc.fail("现做的缩略图和库侧小图不一致")
+        if "blobs/" in raw or digest in raw or tdigest in raw or "PROMPT-SECRET-184" in raw \
+                or copy_text in raw or data_dir in raw or library_path in raw or "host_resolution" in raw:
+            comfy_poc.fail(f"列表预览泄漏了路径、blob 或文案：{raw[:400]}")
+        timing = protocol.last_timing()
+        dumped_timing = json.dumps(timing, ensure_ascii=False)
+        if not timing or "sandbox_ms" not in timing or "library_load_ms" not in timing \
+                or "blob_read_ms" not in timing or "base64_ms" not in timing or "response_bytes" not in timing \
+                or "library_loads" not in timing or "thumb_cache_hits" not in timing:
+            comfy_poc.fail(f"列表调用没有分段耗时：{timing}")
+        if copy_text in dumped_timing or data_dir in dumped_timing or "data:image" in dumped_timing \
+                or digest in dumped_timing:
+            comfy_poc.fail(f"耗时记录带了路径、像素或文案：{timing}")
+        sandbox_view = protocol.handle("sv_panel", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_referable_images", "arguments": {}},
+        })
+        sandbox_text = json.dumps(sandbox_view, ensure_ascii=False)
+        sandbox_rows = json.loads(sandbox_view["result"]["content"][0]["text"])["images"]
+        if any("data_url" in row or "preview" in row or "host_preview" in row for row in sandbox_rows) \
+                or "data:image" in sandbox_text or digest in sandbox_text or copy_text in sandbox_text:
+            comfy_poc.fail(f"沙箱列表看到了预览或路径：{sandbox_text[:400]}")
+        status, denied, raw = post("sv_bare", {"op": "protocol_request", "body": {"op": "list_referable_images", "body": {}}})
+        denied_rows = denied.get("images") if isinstance(denied, dict) else None
+        if status != 200 or not isinstance(denied_rows, list) \
+                or any(row.get("data_url") or row.get("preview") or row.get("host_preview") for row in denied_rows) \
+                or "data:image" in raw:
+            comfy_poc.fail(f"没有预览授权的列表不该贴缩略图：{status} {raw[:300]}")
+        status, image, raw = post("sv_panel", {
+            "op": "protocol_request", "body": {"op": "get_referable_image", "body": {"handle": version_id}},
+        })
+        full = image.get("data_url") if isinstance(image, dict) else None
+        if status != 200 or image.get("preview") != "full" or image.get("host_preview") is not True \
+                or not isinstance(full, str) or base64.b64decode(full.split(",", 1)[1]) != png:
+            comfy_poc.fail(f"取全图预览应保持原样：{status} {raw[:240]}")
+        protocol.clear_pixels()
+        loaded = protocol._load_library(packs.find("keyframe_manager"))
+        if loaded[1].get("revision") != 1:
+            comfy_poc.fail("第一次读库 revision 不对")
+        cached = protocol._load_library(packs.find("keyframe_manager"))
+        if cached[1] is not loaded[1]:
+            comfy_poc.fail("库文件没变时应命中解析缓存")
+        library["revision"] = 2
+        library["keyframes"][frame_id]["picture_name"] = "后门"
+        library["scenes"][scene_id]["title"] = "咖啡店改名"
+        with open(library_path, "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+        status, renamed, raw = post("sv_panel", {"op": "protocol_request", "body": {"op": "list_referable_images", "body": {}}})
+        names = [row.get("picture_name") for row in (renamed.get("images") or [])]
+        if status != 200 or "后门" not in names or "门口" in names:
+            comfy_poc.fail(f"库改过之后列表仍是旧缓存：{names}")
+        new_png = tiny_png(200, 120, 9)
+        new_digest = hashlib.sha256(new_png).hexdigest()
+        with open(os.path.join(data_dir, "blobs", new_digest + ".png"), "wb") as handle:
+            handle.write(new_png)
+        library["revision"] = 3
+        library["versions"][version_id]["image"] = {
+            "blob": f"blobs/{new_digest}.png", "sha256": new_digest, "width": 200, "height": 120,
+        }
+        with open(library_path, "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+        status, swapped, raw = post("sv_panel", {
+            "op": "protocol_request", "body": {"op": "get_referable_image", "body": {"handle": version_id}},
+        })
+        swapped_url = swapped.get("data_url") if isinstance(swapped, dict) else None
+        if status != 200 or not isinstance(swapped_url, str) \
+                or base64.b64decode(swapped_url.split(",", 1)[1]) != new_png:
+            comfy_poc.fail("同一句柄换图之后仍返回旧像素")
+        if protocol.host_pixels("keyframe_manager", version_id) != new_png:
+            comfy_poc.fail("宿主像素缓存没有换成新图")
+        status, copied, raw = post("sv_panel", {
+            "op": "protocol_request", "body": {"op": "get_scene_video_copy", "body": {"handle": vs_id}},
+        })
+        if status != 200 or copied.get("text") != copy_text:
+            comfy_poc.fail(f"已授权文案没有正文：{status} {raw[:200]}")
+        sandbox_copy = protocol.handle("sv_panel", {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "get_scene_video_copy", "arguments": {"handle": vs_id}},
+        })
+        if copy_text in json.dumps(sandbox_copy, ensure_ascii=False):
+            comfy_poc.fail("文案正文进了沙箱结果")
+    finally:
+        protocol.clear_pixels()
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("issue 184 host preview ok")
 
 
 def _check_director_inject() -> None:

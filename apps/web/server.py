@@ -1585,31 +1585,41 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
             "message": str(error.get("message") or "工具不可用。"),
         })
         return
-    result = chat_run._library_call(pack, app, op, raw_body, revision=revision)
-    envelope = isinstance(result, dict) and (
-        isinstance(result.get("protocol"), dict)
-        or isinstance(result.get("host_request"), dict)
-        or isinstance(result.get("resource"), dict)
-    )
-    if envelope:
-        from services.tools import protocol as host_protocol
+    from services.tools import protocol as host_protocol
 
-        result = _without_data_urls(result)
-        result = host_protocol.fulfill_library_result(
-            pack.name, result,
-            confirm=True if body.get("confirmed") is True else None,
-            host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
-            host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
+    host_protocol.begin_timing()
+    try:
+        result = chat_run._library_call(pack, app, op, raw_body, revision=revision)
+        envelope = isinstance(result, dict) and (
+            isinstance(result.get("protocol"), dict)
+            or isinstance(result.get("host_request"), dict)
+            or isinstance(result.get("resource"), dict)
         )
-        if isinstance(result, dict):
-            result = _without_data_urls(result, keep_host_preview=True)
-    elif isinstance(result, dict):
-        # 沙箱自带的 data_url 一律丢掉，再由宿主按标记贴预览。
-        result = _without_data_urls(result)
-    if _library_result_ok(result):
-        result = _attach_library_previews(pack.name, result)
-    status, view = _library_http_result(result)
-    _send_json(handler, status, view)
+        if envelope:
+            result = _without_data_urls(result)
+            result = host_protocol.fulfill_library_result(
+                pack.name, result,
+                confirm=True if body.get("confirmed") is True else None,
+                host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
+                host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
+            )
+            if isinstance(result, dict):
+                result = _without_data_urls(result, keep_host_preview=True)
+        elif isinstance(result, dict):
+            # 沙箱自带的 data_url 一律丢掉，再由宿主按标记贴预览。
+            result = _without_data_urls(result)
+        if _library_result_ok(result):
+            result = _attach_library_previews(pack.name, result)
+        status, view = _library_http_result(result)
+        try:
+            raw_view = json.dumps(view, ensure_ascii=False).encode("utf-8")
+            host_protocol.finish_timing(response_bytes=len(raw_view))
+        except Exception:
+            host_protocol.finish_timing()
+        _send_json(handler, status, view)
+    except Exception:
+        host_protocol.finish_timing()
+        raise
 
 
 def _library_assets(app) -> tuple[int, dict]:

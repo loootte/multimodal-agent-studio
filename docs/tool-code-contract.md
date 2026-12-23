@@ -127,8 +127,8 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 | 操作 | 调用方沙箱看见的结果 |
 | --- | --- |
-| `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。没有像素，没有 blob |
-| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。没有 `referable_image_preview` 授权时，面板只有句柄和元数据。有这项授权时，面板响应带宿主预览 `data_url`，不放宽 CSP，面板自己不拉取 |
+| `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。沙箱没有像素，没有 blob。调用方有 `referable_image_preview` 时，宿主在面板响应的每一行贴 `preview: "thumb"`、`host_preview: true` 和不超过 32 KiB 的缩略图 `data_url`。没有小图的行不贴预览，面板可以再调 `get_referable_image` |
+| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。没有 `referable_image_preview` 授权时，面板只有句柄和元数据。有这项授权时，面板响应仍带全图宿主预览 `data_url`（`preview: "full"`），不放宽 CSP，面板自己不拉取 |
 | `list_video_copy_scenes` | 按场景、再按段。每段有句柄、`rating`、`has_text`，以及宿主派生的展示标签 `label`。没有正文，没有六节标志 |
 | `get_scene_video_copy` | 没有 `scene_video_copy_text` 授权时只有句柄、分级和是否有字。有这项授权时，面板响应带这段 `text` |
 | `set_scene_video_copy` | 把一段或多段写回关键帧场景的 `video_segments`。要同时勾选这项调用和 `scene_video_copy_write`。空段和只有小节头的段丢掉。每场最多 32 段，每段最多 8000 字。分级只能是 `general` / `adult`。返回值不带正文 |
@@ -300,7 +300,7 @@ def preview(fields, ctx):
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
-| `POST /api/tools/<name>/library` | `{op, body}`。给有 `ui`、且授权记录里有库操作的工具；不因没有 `write_files` 而 404。往工具数据目录写仍要 `write_files`。没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，这条路由不存在。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
+| `POST /api/tools/<name>/library` | `{op, body}`。给有 `ui`、且授权记录里有库操作的工具；不因没有 `write_files` 而 404。往工具数据目录写仍要 `write_files`。没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，这条路由不存在。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。协议列表上的宿主缩略图同样算宿主预览。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
 | `POST /api/tools/<name>/protocol` | 本机 JSON-RPC（`tools/list`、`tools/call`）。白名单只读该工具授权记录的 `protocol.call`。不因此声明 `network`。像素不进响应 |
 | `POST /api/host/grants/directory`、`POST /api/host/grants/pack` | 宿主记下用户选定的目录或参考包文件，响应只有句柄，没有路径 |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |

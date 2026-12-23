@@ -13,10 +13,14 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import threading
+import time
 import uuid
 
 from services.tools import director, output_grant
@@ -117,7 +121,24 @@ _QUANT_KEYS = frozenset({"quant", "quantization", "quant_mode"})
 
 # 宿主已经读到的像素和文案。不进入交给沙箱的结果。
 _pixels: dict[tuple[str, str], bytes] = {}
+_pixel_meta: dict[tuple[str, str], tuple[str, int, int]] = {}
 _copies: dict[tuple[str, str], str] = {}
+# 解析后的 library.json。键是真实路径，值含 mtime、大小、revision 和库对象。
+_library_cache: dict[str, dict] = {}
+# 已校验的 blob 字节。键是 (数据目录, sha256)。
+_blob_cache: dict[tuple[str, str], dict] = {}
+# 缩略图 data URL。键是 blob sha256；宿主现做的小图用 ``gen:`` 加全图 sha256。
+_thumb_urls: dict[str, dict] = {}
+_cache_lock = threading.Lock()
+_timing_local = threading.local()
+_png_thumb_mod = None
+_THUMB_MAX_BYTES = 32 * 1024
+_TIMING_KEYS = (
+    "library_load_ms", "library_cache_hit", "library_loads", "library_cache_hits",
+    "blob_read_ms", "blob_hash_ms", "blob_bytes", "blob_cache_hits",
+    "thumb_ms", "thumb_cache_hits", "base64_ms", "sandbox_ms", "sandbox_calls",
+    "response_bytes", "preview_count",
+)
 
 _STRIP_KEYS = frozenset({
     "host_resolution", "blob", "sha256", "data_url", "pixels", "png", "png_base64",
@@ -127,15 +148,138 @@ _STRIP_KEYS = frozenset({
 })
 
 
+def begin_timing() -> None:
+    """开始记这一次面板库调用的分段耗时。
+
+    职责：只累计毫秒、字节数和是否命中缓存。不记路径、像素和文案。
+    参数：无。
+    返回值：无。
+    副作用：重置当前线程的计时。
+    """
+    _timing_local.data = {
+        "library_load_ms": 0.0,
+        "library_cache_hit": False,
+        "library_loads": 0,
+        "library_cache_hits": 0,
+        "blob_read_ms": 0.0,
+        "blob_hash_ms": 0.0,
+        "blob_bytes": 0,
+        "blob_cache_hits": 0,
+        "thumb_ms": 0.0,
+        "thumb_cache_hits": 0,
+        "base64_ms": 0.0,
+        "sandbox_ms": 0.0,
+        "sandbox_calls": 0,
+        "response_bytes": 0,
+        "preview_count": 0,
+    }
+
+
+def note_sandbox_ms(elapsed_ms: float, *, sandboxed: bool) -> None:
+    """记下一次 library() 的沙箱或内置调用耗时。
+
+    职责：把进程启动算进 ``sandbox_ms``。内置工具 ``sandbox_calls`` 仍加一，便于对照。
+    参数：``elapsed_ms`` 是这次调用的毫秒；``sandboxed`` 为真表示起了子进程。
+    返回值：无。
+    副作用：写入当前线程计时。
+    """
+    data = getattr(_timing_local, "data", None)
+    if not isinstance(data, dict):
+        return
+    data["sandbox_ms"] = float(data.get("sandbox_ms") or 0) + max(0.0, float(elapsed_ms))
+    data["sandbox_calls"] = int(data.get("sandbox_calls") or 0) + 1
+    data["sandboxed"] = bool(sandboxed)
+
+
+def finish_timing(*, response_bytes: int = 0) -> dict:
+    """结束这一次计时并留下可检查的副本。
+
+    职责：补上响应字节数。字段里没有路径、像素和文案。
+    参数：``response_bytes`` 是准备返回的 JSON 字节数。
+    返回值：计时 dict。没有开始过则为空 dict。
+    副作用：写入 ``_timing_local.last``。遥测已配置时记一条 ``protocol.library``。
+    """
+    data = getattr(_timing_local, "data", None)
+    if not isinstance(data, dict):
+        return {}
+    data["response_bytes"] = int(response_bytes or 0)
+    snapshot = {key: data.get(key) for key in _TIMING_KEYS}
+    if "sandboxed" in data:
+        snapshot["sandboxed"] = data.get("sandboxed") is True
+    _timing_local.last = snapshot
+    _timing_local.data = None
+    try:
+        from services import telemetry
+
+        telemetry.record(
+            "protocol.library",
+            trace_id=telemetry.current() or "host-library",
+            **{key: snapshot[key] for key in snapshot if snapshot[key] is not None},
+        )
+    except Exception:
+        pass
+    if os.environ.get("MAS_HOST_TIMING") == "1":
+        print("protocol.library " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")), file=__import__("sys").stderr)
+    return dict(snapshot)
+
+
+def last_timing() -> dict:
+    """最近一次结束的分段耗时。
+
+    职责：给检查和对照测量用。
+    参数：无。
+    返回值：计时 dict 的副本。
+    副作用：无。
+    """
+    last = getattr(_timing_local, "last", None)
+    return dict(last) if isinstance(last, dict) else {}
+
+
+def _note_add(key: str, amount: float) -> None:
+    data = getattr(_timing_local, "data", None)
+    if isinstance(data, dict) and key in data:
+        data[key] = (data.get(key) or 0) + amount
+
+
+def _note_set(key: str, value) -> None:
+    data = getattr(_timing_local, "data", None)
+    if isinstance(data, dict):
+        data[key] = value
+
+
 def host_pixels(provider: str, handle: str) -> bytes | None:
     """宿主侧已经解析的图。
 
-    职责：供以后注入参考图。不交给沙箱。
+    职责：供以后注入参考图。不交给沙箱。库或 blob 已变时丢掉旧字节。
     参数：``provider`` 是提供方工具名；``handle`` 是版本句柄。
-    返回值：PNG 字节。还没读时为 None。
-    副作用：无。
+    返回值：PNG 字节。还没读或已经过期时为 None。
+    副作用：过期时清掉这一条缓存。
     """
-    return _pixels.get((provider, handle))
+    key = (provider, handle)
+    raw = _pixels.get(key)
+    if not isinstance(raw, bytes):
+        return None
+    meta = _pixel_meta.get(key)
+    if not isinstance(meta, tuple) or len(meta) != 3:
+        return raw
+    digest, mtime_ns, size = meta
+    try:
+        from services.tools import sandbox
+
+        root = sandbox.pack_data_dir(provider)
+        if not root:
+            return raw
+        path = os.path.join(root, "blobs", digest + ".png")
+        stat = os.stat(path)
+        if stat.st_mtime_ns != mtime_ns or stat.st_size != size:
+            _pixels.pop(key, None)
+            _pixel_meta.pop(key, None)
+            return None
+    except OSError:
+        _pixels.pop(key, None)
+        _pixel_meta.pop(key, None)
+        return None
+    return raw
 
 
 def host_segment_text(provider: str, handle: str) -> str | None:
@@ -219,13 +363,18 @@ def whole_segment_prompt(text: str) -> str:
 def clear_pixels() -> None:
     """丢掉宿主暂存的像素和文案。
 
-    职责：检查之间清状态。
+    职责：检查之间清状态。库、blob 和缩略图缓存一并丢掉。
     参数：无。
     返回值：无。
     副作用：清空进程内缓存。
     """
     _pixels.clear()
+    _pixel_meta.clear()
     _copies.clear()
+    with _cache_lock:
+        _library_cache.clear()
+        _blob_cache.clear()
+        _thumb_urls.clear()
 
 
 def sandbox_result(op: str, result: dict) -> dict:
@@ -684,6 +833,8 @@ def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
     """
     if not isinstance(parsed, dict) or isinstance(parsed.get("error"), dict):
         return parsed
+    if op == "list_referable_images" and _has_resource(caller, "referable_image_preview"):
+        return _attach_list_thumbs(parsed)
     if op == "get_referable_image" and _has_resource(caller, "referable_image_preview"):
         provider = _provider(op, required=False)
         raw = host_pixels(provider.name, parsed.get("handle")) if provider is not None else None
@@ -691,7 +842,8 @@ def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
             viewed = dict(parsed)
             viewed["preview"] = "full"
             viewed["host_preview"] = True
-            viewed["data_url"] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            viewed["data_url"] = _png_data_url(raw)
+            _note_add("preview_count", 1)
             return viewed
     if op == "get_scene_video_copy" and _has_resource(caller, "scene_video_copy_text"):
         provider = _provider(op, required=False)
@@ -1091,6 +1243,7 @@ def _write_scene_segments(pack, arguments: dict) -> dict:
     if len(kept) > 32:
         raise VideoError("request_invalid", "每个场景最多 32 段。")
     root, library = _load_library(pack)
+    library = copy.deepcopy(library)
     scenes = library.get("scenes") if isinstance(library.get("scenes"), dict) else None
     if not isinstance(scenes, dict) or scene_id not in scenes or not isinstance(scenes[scene_id], dict):
         raise VideoError("handle_invalid", "找不到场景。")
@@ -1106,6 +1259,7 @@ def _write_scene_segments(pack, arguments: dict) -> dict:
         handle_io.flush()
         os.fsync(handle_io.fileno())
     os.replace(temporary, path)
+    _drop_library_cache(path)
     for item in kept:
         _copies[(pack.name, item["id"])] = item["text"]
     return {
@@ -1114,10 +1268,23 @@ def _write_scene_segments(pack, arguments: dict) -> dict:
     }
 
 
+def _drop_library_cache(path: str) -> None:
+    """丢掉一份库文件的解析缓存。
+
+    职责：写库之后立刻失效，避免下一次读到旧 revision。
+    参数：``path`` 是 ``library.json`` 路径。
+    返回值：无。
+    副作用：改进程内缓存。
+    """
+    key = os.path.realpath(path)
+    with _cache_lock:
+        _library_cache.pop(key, None)
+
+
 def _load_library(pack) -> tuple[str, dict]:
     """宿主读取提供方的 library.json。
 
-    职责：不调用提供方沙箱，也不把文件交给调用方。
+    职责：不调用提供方沙箱，也不把文件交给调用方。路径、mtime、大小和 revision 都没变时用缓存。
     参数：``pack`` 是提供方。
     返回值：数据目录和库对象。
     副作用：读文件。不写回。
@@ -1129,13 +1296,62 @@ def _load_library(pack) -> tuple[str, dict]:
         raise VideoError("library_unreadable", "提供方的库读不出来。")
     path = os.path.join(root, "library.json")
     try:
+        stat = os.stat(path)
+    except OSError as exc:
+        _drop_library_cache(path)
+        raise VideoError("library_unreadable", "提供方的库读不出来。") from exc
+    key = os.path.realpath(path)
+    with _cache_lock:
+        hit = _library_cache.get(key)
+        if (
+            isinstance(hit, dict)
+            and hit.get("mtime_ns") == stat.st_mtime_ns
+            and hit.get("size") == stat.st_size
+            and isinstance(hit.get("data"), dict)
+        ):
+            _note_set("library_cache_hit", True)
+            _note_add("library_cache_hits", 1)
+            return root, hit["data"]
+    started = time.perf_counter()
+    try:
         with open(path, encoding="utf-8") as handle_io:
             data = json.load(handle_io)
     except (OSError, ValueError) as exc:
+        _drop_library_cache(path)
         raise VideoError("library_unreadable", "提供方的库读不出来。") from exc
+    _note_add("library_load_ms", (time.perf_counter() - started) * 1000)
+    _note_add("library_loads", 1)
+    _note_set("library_cache_hit", False)
     if not isinstance(data, dict) or data.get("schema") != LIBRARY_SCHEMA:
+        _drop_library_cache(path)
         raise VideoError("library_unreadable", "提供方的库读不出来。")
+    revision = data.get("revision")
+    with _cache_lock:
+        previous = _library_cache.get(key)
+        _library_cache[key] = {
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "revision": revision,
+            "data": data,
+        }
+    if previous is not None:
+        _drop_provider_media(pack.name)
     return root, data
+
+
+def _drop_provider_media(provider: str) -> None:
+    """库变了之后丢掉这个提供方的像素和文案缓存。
+
+    职责：句柄还在但版本内容换了时，不能继续交出旧字节。
+    参数：``provider`` 是提供方工具名。
+    返回值：无。
+    副作用：改进程内缓存。
+    """
+    for key in [item for item in _pixels if item[0] == provider]:
+        _pixels.pop(key, None)
+        _pixel_meta.pop(key, None)
+    for key in [item for item in _copies if item[0] == provider]:
+        _copies.pop(key, None)
 
 
 def _picture_name(keyframe: dict, index: int) -> str:
@@ -1251,7 +1467,7 @@ def _provider_op(pack, name: str, arguments: dict) -> dict:
             digest = image.get("sha256")
             blob = image.get("blob")
             payload = _read_blob(root, blob, digest)
-            _pixels[(pack.name, handle_id)] = payload
+            _store_pixels(pack.name, handle_id, root, digest, payload)
             row["host_resolution"] = {"blob": blob, "sha256": digest}
             return row
         raise VideoError("handle_invalid", "这张图还不能引用。")
@@ -1409,12 +1625,38 @@ def _read_blob(root: str, blob, digest) -> bytes:
     if not path.startswith(blob_root + os.sep):
         raise VideoError("blob_unreadable", "关键帧图读不出来。")
     try:
+        stat = os.stat(path)
+    except OSError as exc:
+        raise VideoError("blob_unreadable", "关键帧图读不出来。") from exc
+    cache_key = (base, digest)
+    with _cache_lock:
+        hit = _blob_cache.get(cache_key)
+        if (
+            isinstance(hit, dict)
+            and hit.get("mtime_ns") == stat.st_mtime_ns
+            and hit.get("size") == stat.st_size
+            and isinstance(hit.get("payload"), bytes)
+        ):
+            _note_add("blob_cache_hits", 1)
+            return hit["payload"]
+    started = time.perf_counter()
+    try:
         with open(path, "rb") as handle_io:
             payload = handle_io.read()
     except OSError as exc:
         raise VideoError("blob_unreadable", "关键帧图读不出来。") from exc
-    if hashlib.sha256(payload).hexdigest() != digest:
+    _note_add("blob_read_ms", (time.perf_counter() - started) * 1000)
+    _note_add("blob_bytes", len(payload))
+    hashed = time.perf_counter()
+    matched = hashlib.sha256(payload).hexdigest() == digest
+    _note_add("blob_hash_ms", (time.perf_counter() - hashed) * 1000)
+    if not matched:
+        with _cache_lock:
+            _blob_cache.pop(cache_key, None)
+            _thumb_urls.pop(digest, None)
         raise VideoError("blob_unreadable", "关键帧图读不出来。")
+    with _cache_lock:
+        _blob_cache[cache_key] = {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "payload": payload}
     return payload
 
 
@@ -1616,3 +1858,195 @@ def _write_output(arguments: dict, grants_root: str | None) -> dict:
     store = output_grant.grants(grants_root)
     result = store.write_video(handle_id, confirm=True, ratings=ratings)
     return output_grant.sandbox_params(result)
+
+
+def _store_pixels(provider: str, handle: str, root: str, digest: str, payload: bytes) -> None:
+    """记下宿主刚读到的全图像素，并带上 blob 的 mtime 和大小。
+
+    职责：之后 ``host_pixels`` 能发现文件被换过。字节不进沙箱。
+    参数：提供方、句柄、数据目录、sha256 和 PNG 字节。
+    返回值：无。
+    副作用：写入进程内缓存。
+    """
+    key = (provider, handle)
+    _pixels[key] = payload
+    try:
+        stat = os.stat(os.path.join(root, "blobs", digest + ".png"))
+        _pixel_meta[key] = (digest, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        _pixel_meta.pop(key, None)
+
+
+def _png_data_url(raw: bytes) -> str:
+    """把 PNG 编成面板用的 data URL。
+
+    职责：只在宿主贴预览时调用。结果不进沙箱。
+    参数：``raw`` 是 PNG 字节。
+    返回值：``data:image/png;base64,...``。
+    副作用：累计 base64 耗时。
+    """
+    started = time.perf_counter()
+    url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    _note_add("base64_ms", (time.perf_counter() - started) * 1000)
+    return url
+
+
+def _png_thumb():
+    """加载 ``apps/web/png_thumb.py``。
+
+    职责：协议模块不把 apps/web 永久加进 sys.path。
+    参数：无。
+    返回值：png_thumb 模块。
+    副作用：第一次调用时读文件。
+    """
+    global _png_thumb_mod
+    if _png_thumb_mod is not None:
+        return _png_thumb_mod
+    path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "png_thumb.py"))
+    spec = importlib.util.spec_from_file_location("mas_png_thumb", path)
+    if spec is None or spec.loader is None:
+        raise VideoError("blob_unreadable", "关键帧图读不出来。")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _png_thumb_mod = module
+    return module
+
+
+def _thumb_limit() -> int:
+    try:
+        return int(_png_thumb().THUMB_MAX_BYTES)
+    except Exception:
+        return _THUMB_MAX_BYTES
+
+
+def _cached_data_url(cache_key: str, root: str, digest: str) -> str | None:
+    """按 sha256 取已经编好的缩略图 data URL。文件变了就丢掉。"""
+    try:
+        stat = os.stat(os.path.join(root, "blobs", digest + ".png"))
+    except OSError:
+        with _cache_lock:
+            _thumb_urls.pop(cache_key, None)
+        return None
+    with _cache_lock:
+        hit = _thumb_urls.get(cache_key)
+        if (
+            isinstance(hit, dict)
+            and hit.get("mtime_ns") == stat.st_mtime_ns
+            and hit.get("size") == stat.st_size
+            and isinstance(hit.get("url"), str)
+        ):
+            _note_add("thumb_cache_hits", 1)
+            return hit["url"]
+    return None
+
+
+def _remember_data_url(cache_key: str, root: str, digest: str, url: str) -> None:
+    try:
+        stat = os.stat(os.path.join(root, "blobs", digest + ".png"))
+    except OSError:
+        return
+    with _cache_lock:
+        _thumb_urls[cache_key] = {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "url": url}
+
+
+def _thumb_bytes_ok(raw: bytes) -> bool:
+    return isinstance(raw, bytes) and 0 < len(raw) <= _thumb_limit() and raw.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def _version_thumb_url(root: str, version: dict) -> str | None:
+    """取出一张激活版本的列表缩略图 data URL。
+
+    职责：优先读库里已有的 ``image.thumb``。没有或读失败时，用全图在宿主里收成小图并按全图 sha256 缓存。
+    不把小图写回 ``library.json``，也不改关键帧库格式。失败时返回 None，面板可以再调 ``get_referable_image``。
+    参数：``root`` 是提供方数据目录；``version`` 是版本对象。
+    返回值：data URL，或 None。
+    副作用：可能读 blob、做缩略图。不写库。
+    """
+    started = time.perf_counter()
+    image = version.get("image") if isinstance(version.get("image"), dict) else {}
+    thumb = image.get("thumb") if isinstance(image.get("thumb"), dict) else None
+    url = None
+    if isinstance(thumb, dict):
+        digest = thumb.get("sha256")
+        blob = thumb.get("blob")
+        if isinstance(digest, str) and isinstance(blob, str):
+            cached = _cached_data_url(digest, root, digest)
+            if cached:
+                url = cached
+            else:
+                try:
+                    raw = _read_blob(root, blob, digest)
+                except VideoError:
+                    raw = b""
+                if _thumb_bytes_ok(raw):
+                    url = _png_data_url(raw)
+                    _remember_data_url(digest, root, digest, url)
+    if url is None:
+        digest = image.get("sha256")
+        blob = image.get("blob")
+        if isinstance(digest, str) and isinstance(blob, str):
+            gen_key = "gen:" + digest
+            cached = _cached_data_url(gen_key, root, digest)
+            if cached:
+                url = cached
+            else:
+                try:
+                    full = _read_blob(root, blob, digest)
+                except VideoError:
+                    full = b""
+                made = None
+                if full:
+                    try:
+                        made = _png_thumb().thumbnail_png(full)
+                    except Exception:
+                        made = None
+                if isinstance(made, tuple) and made and _thumb_bytes_ok(made[0]):
+                    url = _png_data_url(made[0])
+                    _remember_data_url(gen_key, root, digest, url)
+    _note_add("thumb_ms", (time.perf_counter() - started) * 1000)
+    return url
+
+
+def _attach_list_thumbs(parsed: dict) -> dict:
+    """给已授权面板的参考图列表贴上缩略图。
+
+    职责：只在 ``referable_image_preview`` 之后调用。每行最多一张不超过 32 KiB 的小图。
+    没有小图的行保持原样，面板可以再按句柄取图。不把 blob、路径或全图像素写进行里。
+    参数：``parsed`` 是已经剥过的列表对象。
+    返回值：可能带 ``preview: thumb`` 的新对象。
+    副作用：读提供方库和缩略图 blob。
+    """
+    rows = parsed.get("images") if isinstance(parsed.get("images"), list) else None
+    if not rows:
+        return parsed
+    provider = _provider("list_referable_images", required=False)
+    if provider is None:
+        return parsed
+    try:
+        root, library = _load_library(provider)
+    except VideoError:
+        return parsed
+    by_handle = {}
+    for _scene, _frame, version, row in _iter_images(library, None):
+        handle_id = row.get("handle")
+        if isinstance(handle_id, str) and isinstance(version, dict):
+            by_handle[handle_id] = version
+    viewed_rows = []
+    attached = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        version = by_handle.get(item.get("handle"))
+        url = _version_thumb_url(root, version) if isinstance(version, dict) else None
+        if isinstance(url, str) and url.startswith("data:image/png;base64,"):
+            item["preview"] = "thumb"
+            item["host_preview"] = True
+            item["data_url"] = url
+            attached += 1
+        viewed_rows.append(item)
+    if attached:
+        _note_add("preview_count", attached)
+    viewed = dict(parsed)
+    viewed["images"] = viewed_rows
+    return viewed
