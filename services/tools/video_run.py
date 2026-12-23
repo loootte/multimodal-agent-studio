@@ -26,6 +26,9 @@ _lock = threading.Lock()
 _threads: list[threading.Thread] = []
 _client_factory = None
 _base_override = None
+_active_client = None
+_active_prompt_id = None
+_active_task_id = None
 
 
 def set_client_factory(factory) -> None:
@@ -70,10 +73,14 @@ def wait_background(timeout: float = 5) -> None:
     """等后台入队线程结束。
 
     职责：检查用来观察成品是否落地。正式页面不等这条。
+    先等宿主串行调度把已经提交的视频任务跑完，再等本模块自己的后台线程。
     参数：``timeout`` 是每条线程最多等的秒数。
     返回值：无。
     副作用：阻塞到线程结束或超时。
     """
+    from services.tools import video_tasks
+
+    video_tasks.wait_for_idle(timeout)
     with _lock:
         pending = list(_threads)
         _threads.clear()
@@ -116,6 +123,36 @@ def product_filename(display_name: str, source_name: str) -> str:
     if _EXT.fullmatch(ext or "") is None:
         raise VideoError("request_invalid", "成品没有可用的扩展名。")
     return stem + ext
+
+
+def allocate_output_path(directory: str, stem: str, ext: str) -> str:
+    """在授权目录里挑一个还不存在的成品文件名。
+
+    职责：``<stem><ext>`` 空着就用它。已被占用时依次试 ``<stem>_02<ext>``、``_03``，
+    两位补零，和现有 ``02d`` 风格一致。不覆盖、不删除已有文件。
+    参数：``directory`` 是授权目录；``stem`` 是不含扩展名的主干；``ext`` 是带点的扩展名。
+    返回值：目录里还不存在的文件名，不含路径。
+    副作用：只查看目录里的文件名。名字或目录不合格时抛 ``VideoError``。
+    """
+    if not isinstance(directory, str) or not directory:
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    if not isinstance(stem, str) or not stem or "/" in stem or "\\" in stem or stem in (".", "..") or ".." in stem:
+        raise VideoError("request_invalid", "成品文件名是空的。")
+    if not isinstance(ext, str) or _EXT.fullmatch(ext or "") is None:
+        raise VideoError("request_invalid", "成品没有可用的扩展名。")
+    real_dir = os.path.realpath(directory)
+    if not os.path.isdir(real_dir):
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    candidate = stem + ext
+    if not os.path.lexists(os.path.join(real_dir, candidate)):
+        return candidate
+    index = 2
+    while index < 10000:
+        candidate = f"{stem}_{index:02d}{ext}"
+        if not os.path.lexists(os.path.join(real_dir, candidate)):
+            return candidate
+        index += 1
+    raise VideoError("request_invalid", "授权目录里没有可用的成品文件名。")
 
 
 def comfy_base() -> str:
@@ -198,6 +235,7 @@ def start(snapshot: dict) -> None:
     """在后台跑这一份快照。
 
     职责：调用方立刻返回。共用队列会堵住后台线程，不会堵住面板请求。
+    宿主串行调度也可以直接调用 ``run_now``，不再另开线程。
     参数：``snapshot`` 是 ``prepare`` 的返回值。
     返回值：无。
     副作用：启动一条后台线程。
@@ -206,6 +244,35 @@ def start(snapshot: dict) -> None:
     with _lock:
         _threads.append(thread)
     thread.start()
+
+
+def run_now(snapshot: dict) -> None:
+    """在当前线程跑完这一份快照。
+
+    职责：给宿主串行调度用。返回时任务已经是 ``done`` 或 ``failed``。
+    参数：``snapshot`` 是 ``prepare`` 的返回值。
+    返回值：无。
+    副作用：可能上传、提交 Comfy，并改任务状态。
+    """
+    _guarded(snapshot)
+
+
+def request_cancel(task_id: str) -> None:
+    """请求停下当前这条 Comfy 视频任务。
+
+    职责：尽力 ``POST /interrupt``，若还在排队再 ``POST /queue`` 删除。
+    打断请求失败也不抛出，调用方仍把任务标成已中止。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能向本机 Comfy 发中断。
+    """
+    with _lock:
+        client = _active_client
+        prompt_id = _active_prompt_id
+        active_id = _active_task_id
+    if active_id != task_id or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    _interrupt_prompt(client, prompt_id)
 
 
 def _guarded(snapshot: dict) -> None:
@@ -218,18 +285,29 @@ def _guarded(snapshot: dict) -> None:
     """
     from services.tools import video_tasks
 
+    cancelled = _cancel_requested(snapshot)
     try:
         from services.tools.comfy_queue import shared_queue
 
-        shared_queue.run("video", lambda: _execute(snapshot))
+        shared_queue.run("video", lambda: _execute(snapshot), cancel_event=snapshot.get("cancel_event"))
+        cancelled = cancelled or _cancel_requested(snapshot)
+        if cancelled:
+            raise VideoError("user_cancelled", "任务已被用户中止")
     except VideoError as exc:
-        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=exc.code)
-        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=exc.code)
+        code = "user_cancelled" if cancelled or exc.code == "user_cancelled" or _cancel_requested(snapshot) else exc.code
+        video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code=code)
+        audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code=code)
         return
     except Exception:
+        if cancelled or _cancel_requested(snapshot):
+            video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="user_cancelled")
+            audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="user_cancelled")
+            return
         video_tasks.mark_status(snapshot["owner"], snapshot["id"], "failed", error_code="request_invalid")
         audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=False, error_code="request_invalid")
         return
+    finally:
+        _clear_active(snapshot.get("id"))
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "done")
     audit("video.run", op="execute_video_task", caller=snapshot["owner"], ok=True)
 
@@ -265,6 +343,10 @@ def _execute(snapshot: dict) -> None:
     prompt_id = client.submit(graph)
     from services.tools import video_tasks
 
+    _set_active(snapshot.get("id"), client, prompt_id)
+    if _cancel_requested(snapshot):
+        _interrupt_prompt(client, prompt_id)
+        raise VideoError("user_cancelled", "任务已被用户中止")
     video_tasks.mark_status(snapshot["owner"], snapshot["id"], "running", progress=0)
 
     def _on_event(event):
@@ -277,7 +359,9 @@ def _execute(snapshot: dict) -> None:
             snapshot["owner"], snapshot["id"], "running", progress=int(percent),
         )
 
-    entry = _wait_for_finish(client, prompt_id, _on_event)
+    entry = _wait_for_finish(client, prompt_id, _on_event, snapshot.get("cancel_event"))
+    if _cancel_requested(snapshot):
+        raise VideoError("user_cancelled", "任务已被用户中止")
     filename = _copy_history_product(client, entry, snapshot["output_dir"], snapshot["display_name"])
     video_tasks.note_output_name(snapshot["owner"], snapshot["id"], filename)
 
@@ -343,21 +427,32 @@ def _job_active(client, prompt_id: str) -> bool:
     return False
 
 
-def _wait_for_finish(client, prompt_id: str, on_event):
+def _wait_for_finish(client, prompt_id: str, on_event, cancel_event=None):
     """等到 Comfy 真正结束。
 
-    职责：每一段仍用现有的 ``wait``。段超时且任务还在排队或正在跑时再等一段，不标失败，也不取消。
-    执行错误和中断原样抛出。段超时且队列里已经没有这次任务时，也原样抛出。
-    参数：``client`` 有 ``wait``；``prompt_id`` 是这次提交；``on_event`` 继续转发进度。
+    职责：每一段仍用现有的 ``wait``。段超时且任务还在排队或正在跑时再等一段，不标失败。
+    取消事件一旦置位就中断这次等待。执行错误和中断原样抛出。
+    段超时且队列里已经没有这次任务时，也原样抛出。
+    参数：``client`` 有 ``wait``；``prompt_id`` 是这次提交；``on_event`` 继续转发进度；
+    ``cancel_event`` 是可选的取消事件。
     返回值：成功的 history 条目。
-    副作用：可能长时间占用调用方线程。不取消 Comfy。
+    副作用：可能长时间占用调用方线程。取消时尽力打断 Comfy。
     """
     while True:
+        if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+            _interrupt_prompt(client, prompt_id)
+            raise VideoError("user_cancelled", "任务已被用户中止")
         try:
-            return client.wait(prompt_id, _WAIT_SLICE, on_event=on_event)
+            entry = client.wait(prompt_id, _WAIT_SLICE, on_event=on_event)
         except Exception as exc:
+            if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+                raise VideoError("user_cancelled", "任务已被用户中止") from exc
             if not _wait_timeout(exc) or not _job_active(client, prompt_id):
                 raise
+            continue
+        if isinstance(cancel_event, threading.Event) and cancel_event.is_set():
+            raise VideoError("user_cancelled", "任务已被用户中止")
+        return entry
 
 
 _VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}
@@ -465,7 +560,9 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
         raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
     for product in products:
         try:
-            filename = product_filename(display_name, product.get("filename"))
+            preferred = product_filename(display_name, product.get("filename"))
+            stem, ext = os.path.splitext(preferred)
+            filename = allocate_output_path(directory, stem, ext)
         except VideoError:
             continue
         temporary = tempfile.mkdtemp(prefix="mas-video-")
@@ -475,9 +572,15 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
                 continue
             target = os.path.join(directory, filename)
             real_dir = os.path.realpath(directory)
-            real_target = os.path.realpath(target)
+            real_target = os.path.realpath(os.path.join(real_dir, filename))
             if os.path.dirname(real_target) != real_dir:
                 raise VideoError("output_dir_not_granted", "这个输出目录没有授权。")
+            if os.path.lexists(real_target):
+                filename = allocate_output_path(directory, stem, ext)
+                target = os.path.join(directory, filename)
+                real_target = os.path.realpath(os.path.join(real_dir, filename))
+                if os.path.dirname(real_target) != real_dir or os.path.lexists(real_target):
+                    raise VideoError("request_invalid", "授权目录里没有可用的成品文件名。")
             part = target + ".part"
             shutil.copyfile(saved, part)
             os.replace(part, target)
@@ -490,7 +593,8 @@ def _copy_history_product(client, entry: dict, directory: str, display_name: str
 def _copy_product(client, product: dict, directory: str, display_name: str) -> None:
     """把下载到的成品换成授权目录里的文件名。
 
-    职责：同名覆盖。扩展名跟实际文件。不把 Comfy 的相对前缀当成输出目录。
+    职责：同名已存在时改用带序号的新文件名，不覆盖。扩展名跟实际文件。
+    不把 Comfy 的相对前缀当成输出目录。
     参数：``client`` 有 ``download``；``product`` 是 history 条目；``directory`` 是授权目录；
     ``display_name`` 是展示名。
     返回值：无。
@@ -499,6 +603,82 @@ def _copy_product(client, product: dict, directory: str, display_name: str) -> N
     filename = _copy_history_product(client, {"outputs": {"0": {"videos": [product]}}}, directory, display_name)
     if not filename:
         raise VideoError("request_invalid", "history 没有列出成品文件，没有拷到授权目录。")
+
+
+def _cancel_requested(snapshot: dict) -> bool:
+    """这次 Comfy 任务是不是已经被要求停下。
+
+    职责：只看快照里的 ``cancel_event``。
+    参数：``snapshot`` 是后台快照。
+    返回值：已取消为 True。
+    副作用：无。
+    """
+    event = snapshot.get("cancel_event") if isinstance(snapshot, dict) else None
+    return isinstance(event, threading.Event) and event.is_set()
+
+
+def _set_active(task_id, client, prompt_id) -> None:
+    """记下当前 Comfy 提示，供取消入口使用。
+
+    职责：只留客户端和 prompt id，不把它们交给面板。
+    参数：``task_id`` 是任务句柄；``client`` 是 Comfy 客户端；``prompt_id`` 是这次提交。
+    返回值：无。
+    副作用：替换进程内的当前提示引用。
+    """
+    global _active_client, _active_prompt_id, _active_task_id
+    with _lock:
+        _active_client = client
+        _active_prompt_id = prompt_id if isinstance(prompt_id, str) else None
+        _active_task_id = task_id if isinstance(task_id, str) else None
+
+
+def _clear_active(task_id) -> None:
+    """清掉当前 Comfy 提示引用。
+
+    职责：只清这一条任务留下的引用。
+    参数：``task_id`` 是任务句柄。
+    返回值：无。
+    副作用：可能清空进程内引用。
+    """
+    global _active_client, _active_prompt_id, _active_task_id
+    with _lock:
+        if _active_task_id == task_id or task_id is None:
+            _active_client = None
+            _active_prompt_id = None
+            _active_task_id = None
+
+
+def _interrupt_prompt(client, prompt_id: str) -> None:
+    """尽力打断本机 Comfy 上的这一次提示。
+
+    职责：先删排队，再 interrupt。客户端自己的 ``cancel`` 优先。任何失败都吞掉。
+    参数：``client`` 是 Comfy 客户端；``prompt_id`` 是这次提交。
+    返回值：无。
+    副作用：可能请求本机 Comfy。失败时不抛出。
+    """
+    if client is None or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    cancel = getattr(client, "cancel", None)
+    if callable(cancel):
+        try:
+            cancel(prompt_id, interrupt=True)
+            return
+        except TypeError:
+            try:
+                cancel(prompt_id)
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for path, payload in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+        poster = getattr(client, "_request_json", None)
+        base = getattr(client, "base", None)
+        if callable(poster) and isinstance(base, str) and base:
+            try:
+                poster(base + path, payload)
+            except Exception:
+                pass
 
 
 def _open_client(base: str):

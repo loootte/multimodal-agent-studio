@@ -7706,6 +7706,8 @@ def _panel_static_clean(base: str) -> None:
         fail("工具面板在授权失败时没有关闭，或仍然去挂载被拒绝的面板")
     if "session.confirmed" not in host or "local_only" not in host:
         fail("面板宿主没有自己补分级确认、强制只能本机")
+    if 'payload.op === "cancel"' not in host or "确认中止这条视频任务" not in host:
+        fail("面板宿主没有给 video_task_pack cancel 弹出确认并带上 confirmed")
     # #101：launcher=chat 的面板不进侧栏；本地草稿接口只给内置、非 iframe 的面板，iframe 转发白名单里没有 draft
     frame_calls = re.search(r"FRAME_CALLS = new Set\(\[([^\]]*)\]\)", host)
     if 'tool.panel.launcher === "chat"' not in host or "openFor" not in host or not frame_calls \

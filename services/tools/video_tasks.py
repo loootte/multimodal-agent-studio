@@ -2,9 +2,11 @@
 
 职责：任务是普通宿主资源，不进关键帧库，也不进调用方沙箱的库文件。
 工具经本机协议创建、读取、更新、列出、删除和入队。
-入队核对通过后立刻标成 queued。ComfyUI 任务在确认执行后走原来的后台提交。
+入队核对通过后立刻标成 queued，并记下 ``queue_order``。ComfyUI 任务在确认执行后走原来的后台提交。
 ``backend`` 为 ``tela_video`` 的创建、更新和入队只保存任务和交接，不启动 tela。
-确认执行时，排队中的 tela 任务才各启动一次 ``tela render``。参考包不能入队。
+确认执行时，排队任务按 ``queue_order`` 进入同一条串行调度。同一时刻只跑一条，
+ComfyUI 和 tela 都等上一条 ``done`` 或 ``failed`` 之后才开始。确认后的 ``cancel``
+可以中止正在跑的任务，或把还在调度队列里等待的任务移回草稿。参考包不能入队。
 生成真正开始和结束时记下墙钟时间。公开视图再给出耗时秒数，不把片长当成耗时。
 参数：无。本模块没有进程入口。
 返回值：无。
@@ -61,6 +63,14 @@ _lock = threading.Lock()
 _tasks: dict[str, dict] = {}
 _loaded = False
 _clock = time.time
+_dispatch_cv = threading.Condition()
+_dispatch_jobs: list[dict] = []
+_dispatch_submitted: set[str] = set()
+_dispatch_busy = False
+_dispatch_thread: threading.Thread | None = None
+_dispatch_current: dict | None = None
+_CANCEL_MESSAGE = "任务已被用户中止"
+_CANCEL_CODE = "user_cancelled"
 _EPOCH_MAX = 10**11
 _TIMING_STORED = ("generation_started_at", "generation_finished_at")
 _TIMING_EXTRA = ("generation_elapsed_sec", "generation_timing")
@@ -87,10 +97,11 @@ def _store_path() -> str | None:
 def _load() -> None:
     """读入任务记录。
 
-    职责：文件不在或坏了就从空表开始。
+    职责：文件不在或坏了就从空表开始。新进程里不可能还有正在跑的任务，
+    所以读到 ``running`` 就改成 ``failed``，避免重启后永远停在生成中。
     参数：无。
     返回值：无。
-    副作用：填内存表。
+    副作用：填内存表。有过期的 running 时写回任务文件。
     """
     global _loaded
     if _loaded:
@@ -106,9 +117,15 @@ def _load() -> None:
         return
     if not isinstance(data, dict) or data.get("schema") != _SCHEMA:
         return
+    stale = False
     for item in data.get("tasks") or []:
         if isinstance(item, dict) and isinstance(item.get("id"), str):
+            if item.get("status") == "running":
+                _reconcile_interrupted(item)
+                stale = True
             _tasks[item["id"]] = item
+    if stale:
+        _save()
 
 
 def _save() -> None:
@@ -228,6 +245,24 @@ def _clear_generation_times(task: dict) -> None:
         task.pop(key, None)
 
 
+def _reconcile_interrupted(task: dict) -> None:
+    """把重启前留下的 running 收成失败。
+
+    职责：新进程接不住上一次的渲染。标 ``host_restarted``，清掉进度，已有成品不动。
+    参数：``task`` 是刚读进来的任务。
+    返回值：无。
+    副作用：改这条内存记录。
+    """
+    task["status"] = "failed"
+    task["error_code"] = "host_restarted"
+    task["failure_reason"] = "host_restarted"
+    task.pop("queue_order", None)
+    task.pop("cancelled", None)
+    task.pop("error_message", None)
+    _stamp_generation_end(task)
+    _clear_sampling(task)
+
+
 def _stamp_generation_end(task: dict) -> None:
     """在生成结束时记下时间。
 
@@ -320,6 +355,7 @@ def _public(task: dict) -> dict:
         "progress_percent": task.get("progress_percent") if task.get("status") == "running" else None,
         "error_code": task.get("error_code") if task.get("status") == "failed" else None,
         "display_name": _display_name(task),
+        "queue_order": _public_queue_order(task),
     }
     if task.get("status") == "running":
         pair = _sampling_pair(task.get("generation_step"), task.get("generation_steps"))
@@ -334,6 +370,9 @@ def _public(task: dict) -> dict:
         reason = task.get("failure_reason") or task.get("error_code")
         if isinstance(reason, str) and _FAILURE.fullmatch(reason):
             view["failure_reason"] = reason
+        if task.get("cancelled") is True or reason == _CANCEL_CODE or task.get("error_code") == _CANCEL_CODE:
+            view["cancelled"] = True
+            view["error_message"] = _CANCEL_MESSAGE
     if backend == _TELA:
         view.pop("graph_grant", None)
         view.pop("graph_display_name", None)
@@ -657,8 +696,9 @@ def _locate_copied(directory: str, task: dict) -> str | None:
     except OSError:
         return None
     matches = []
+    numbered = re.compile(r"^" + re.escape(stem) + r"(?:_\d{2,})?\.[A-Za-z0-9]{1,8}$")
     for name in names:
-        if not isinstance(name, str) or not name.startswith(stem + "."):
+        if not isinstance(name, str) or numbered.fullmatch(name) is None:
             continue
         path = _file_in_dir(real_dir, name)
         if path:
@@ -729,6 +769,10 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             return
         previous = task.get("status")
         task["status"] = status
+        if status != "queued":
+            task.pop("queue_order", None)
+        elif not _queue_order_value(task.get("queue_order")):
+            task["queue_order"] = _next_queue_order(task.get("owner"))
         if status == "running":
             if previous != "running":
                 task["generation_started_at"] = _now()
@@ -743,6 +787,8 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             if pair is not None:
                 task["generation_step"], task["generation_steps"] = pair
             task.pop("error_code", None)
+            task.pop("cancelled", None)
+            task.pop("error_message", None)
         elif status == "failed":
             _stamp_generation_end(task)
             code = error_code if isinstance(error_code, str) and error_code else "request_invalid"
@@ -750,6 +796,12 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             task["error_code"] = code
             if _FAILURE.fullmatch(code):
                 task["failure_reason"] = code
+            if code == _CANCEL_CODE:
+                task["cancelled"] = True
+                task["error_message"] = _CANCEL_MESSAGE
+            else:
+                task.pop("cancelled", None)
+                task.pop("error_message", None)
             _clear_sampling(task)
         else:
             if status == "done":
@@ -759,6 +811,8 @@ def mark_status(owner: str, task_id: str, status: str, *, error_code=None, progr
             _clear_sampling(task)
             task.pop("error_code", None)
             task.pop("failure_reason", None)
+            task.pop("cancelled", None)
+            task.pop("error_message", None)
         _save()
 
 
@@ -804,9 +858,15 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
                 raise VideoError("handle_invalid", "没有这个任务。")
             if task.get("status") in ("draft", "done", "failed"):
                 task["status"] = "queued"
+                task["queue_order"] = _next_queue_order(owner)
                 _clear_sampling(task)
                 task.pop("error_code", None)
+                task.pop("failure_reason", None)
+                task.pop("cancelled", None)
+                task.pop("error_message", None)
                 _clear_generation_times(task)
+            elif task.get("status") == "queued" and not _queue_order_value(task.get("queue_order")):
+                task["queue_order"] = _next_queue_order(owner)
             changed.append(task)
         _save()
         views = [_public(task) for task in changed]
@@ -816,18 +876,24 @@ def enqueue(owner: str, task_id, *, batch: bool = False) -> dict:
 def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
     """把已排队的任务提交到本机执行。
 
-    职责：单条必须已经是 ``queued``。批量提交这个调用方当前所有排队任务，不看选择子集。
-    ``comfyui`` 和没有后端的任务仍走 Comfy。``tela_video`` 每个任务启动一次 ``tela render``，不再要求 API 图。
+    职责：单条必须已经是 ``queued``。批量提交这个调用方当前所有排队任务，不看选择子集，
+    并按 ``queue_order`` 从小到大进入串行调度。``comfyui`` 和没有后端的任务仍走 Comfy。
+    ``tela_video`` 不再要求 API 图。同一时刻整台宿主只跑一条视频任务。
     参数：``owner`` 是调用方；``task_id`` 是单条句柄；``batch`` 为真时忽略句柄。
-    返回值：``{"ok", "queued", "tasks"}``。刚提交时状态仍可能是 ``queued``，轮到才变 ``running``。
-    副作用：核对通过后启动后台线程。核对失败的任务标成 ``failed``。
+    返回值：``{"ok", "queued", "tasks"}``。刚提交时状态仍是 ``queued``，轮到才变 ``running``。
+    副作用：核对通过后交给串行调度。核对失败的任务标成 ``failed``。
     """
     from services.tools import video_run
 
     if batch:
         with _lock:
             _load()
-            ids = [task["id"] for task in _tasks.values() if task.get("owner") == owner and task.get("status") == "queued"]
+            queued = [
+                task for task in _tasks.values()
+                if task.get("owner") == owner and task.get("status") == "queued"
+            ]
+            queued.sort(key=_queue_sort_key)
+            ids = [task["id"] for task in queued]
         if not ids:
             raise VideoError("request_invalid", "队列里没有任务。")
     else:
@@ -843,10 +909,11 @@ def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
         if raw.get("backend") == _TELA:
             view = _public(raw)
             try:
-                _launch_tela(owner, raw, display_name=view.get("display_name") or "")
+                _validate_tela(owner, raw)
             except VideoError as exc:
                 mark_status(owner, item, "failed", error_code=exc.code)
                 raise
+            _submit_dispatch(owner, item, backend=_TELA)
             started.append(view)
             continue
         if raw.get("pack_grant") and not raw.get("graph_grant"):
@@ -858,9 +925,155 @@ def execute(owner: str, task_id=None, *, batch: bool = False) -> dict:
             mark_status(owner, item, "failed", error_code=exc.code)
             raise
         view = _public(raw)
-        video_run.start(snapshot)
+        _submit_dispatch(owner, item, backend=_COMFY, snapshot=snapshot)
         started.append(view)
     return {"ok": True, "queued": True, "tasks": started}
+
+
+def dequeue(owner: str, task_id) -> dict:
+    """把一条排队任务移回草稿。
+
+    职责：只改 ``queued`` 任务。清掉 ``queue_order``，不删除记录，也不取消已经开始的生成。
+    参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
+    返回值：``{"ok", "queued", "tasks"}``，风格和 ``enqueue`` 相同。
+    副作用：写任务表。不是排队中时抛 ``VideoError(request_invalid)``。
+    """
+    raw = _load_owned(owner, task_id)
+    if raw.get("status") != "queued":
+        raise VideoError("request_invalid", "只有排队中的任务可以移出队列。")
+    with _lock:
+        _load()
+        task = _tasks.get(raw["id"])
+        if not task or task.get("owner") != owner:
+            raise VideoError("handle_invalid", "没有这个任务。")
+        if task.get("status") != "queued":
+            raise VideoError("request_invalid", "只有排队中的任务可以移出队列。")
+        task["status"] = "draft"
+        task.pop("queue_order", None)
+        _clear_sampling(task)
+        _save()
+        view = _public(task)
+    return {"ok": True, "queued": False, "tasks": [view]}
+
+
+def reorder(owner: str, task_ids) -> dict:
+    """重写这个调用方排队任务的顺序。
+
+    职责：按传入的 ``vt_`` 列表把 ``queue_order`` 写成 1、2、3。没点到的排队任务留在后面，
+    并保持原来的相对顺序。未知句柄、别人的任务和不是排队中的句柄忽略。
+    参数：``owner`` 是调用方；``task_ids`` 是句柄列表。
+    返回值：``{"ok", "tasks"}``。``tasks`` 是重排后的排队任务公开视图。
+    副作用：写任务表。列表不合格时抛 ``VideoError(request_invalid)``。
+    """
+    if not isinstance(task_ids, list):
+        raise VideoError("request_invalid", "重排队列要给任务列表。")
+    with _lock:
+        _load()
+        queued = [
+            task for task in _tasks.values()
+            if task.get("owner") == owner and task.get("status") == "queued"
+        ]
+        queued.sort(key=_queue_sort_key)
+        chosen = []
+        seen = set()
+        by_id = {task["id"]: task for task in queued}
+        for item in task_ids:
+            if not isinstance(item, str) or item in seen:
+                continue
+            task = by_id.get(item)
+            if task is None:
+                continue
+            chosen.append(task)
+            seen.add(item)
+        rest = [task for task in queued if task["id"] not in seen]
+        ordered = chosen + rest
+        for index, task in enumerate(ordered, start=1):
+            task["queue_order"] = index
+        _save()
+        views = [_public(task) for task in ordered]
+    return {"ok": True, "tasks": views}
+
+
+def cancel(owner: str, task_id) -> dict:
+    """中止一条正在执行或仍在调度队列里等待的任务。
+
+    职责：``running`` 的任务通知 Comfy 或 tela 停下，并标成 ``failed``。
+    还在调度队列里等待的 ``queued`` 任务移回 ``draft``，不会再跑。
+    草稿、已完成、失败，以及只入队还没提交执行的任务，返回 ``任务未在执行中``。
+    参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
+    返回值：``{"ok", "cancelled", "task"}``。
+    副作用：可能打断本机渲染。找不到任务时抛 ``VideoError(handle_invalid)``。
+    """
+    raw = _load_owned(owner, task_id)
+    task_key = raw["id"]
+    pending = False
+    current = False
+    event = None
+    with _dispatch_cv:
+        if isinstance(_dispatch_current, dict) and _dispatch_current.get("id") == task_key:
+            current = True
+            event = _dispatch_current.get("cancel_event")
+        kept = []
+        for job in _dispatch_jobs:
+            if job.get("id") == task_key and job.get("owner") == owner:
+                pending = True
+                event = job.get("cancel_event")
+                continue
+            kept.append(job)
+        if pending:
+            _dispatch_jobs[:] = kept
+            _dispatch_submitted.discard(task_key)
+            _dispatch_cv.notify_all()
+    if pending and not current and raw.get("status") == "queued":
+        with _lock:
+            _load()
+            task = _tasks.get(task_key)
+            if not task or task.get("owner") != owner:
+                raise VideoError("handle_invalid", "没有这个任务。")
+            if task.get("status") == "queued":
+                task["status"] = "draft"
+                task.pop("queue_order", None)
+                _clear_sampling(task)
+                _save()
+                view = _public(task)
+                view["cancelled"] = True
+                return {"ok": True, "cancelled": True, "task": view}
+        raw = _load_owned(owner, task_key)
+    if raw.get("status") != "running" and not current:
+        raise VideoError("request_invalid", "任务未在执行中")
+    if raw.get("status") == "running" and not current:
+        mark_status(owner, task_key, "failed", error_code=_CANCEL_CODE)
+        view = _public(_load_owned(owner, task_key))
+        view["cancelled"] = True
+        view["error_message"] = _CANCEL_MESSAGE
+        return {"ok": True, "cancelled": True, "task": view}
+    if isinstance(event, threading.Event):
+        event.set()
+    from services.tools import tela_run, video_run
+
+    tela_run.request_cancel(task_key)
+    video_run.request_cancel(task_key)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        latest = _load_owned(owner, task_key)
+        if latest.get("status") != "running" and latest.get("status") != "queued":
+            break
+        time.sleep(0.05)
+    latest = _load_owned(owner, task_key)
+    if latest.get("status") == "running":
+        mark_status(owner, task_key, "failed", error_code=_CANCEL_CODE)
+        latest = _load_owned(owner, task_key)
+    view = _public(latest)
+    if latest.get("status") == "failed" and (
+        latest.get("cancelled") is True or latest.get("error_code") == _CANCEL_CODE
+    ):
+        view["cancelled"] = True
+        view["error_message"] = _CANCEL_MESSAGE
+        return {"ok": True, "cancelled": True, "task": view}
+    if latest.get("status") in ("done", "failed"):
+        raise VideoError("request_invalid", "任务未在执行中")
+    view["cancelled"] = True
+    return {"ok": True, "cancelled": True, "task": view}
 
 
 def _prefs_path() -> str | None:
@@ -1055,10 +1268,11 @@ def launch_tela(owner: str, task_id: str, *, audit_call: bool = True) -> dict:
         raw = _load_owned(owner, task_id)
     view = _public(raw)
     try:
-        _launch_tela(owner, raw, display_name=view.get("display_name") or "", audit_call=audit_call)
+        _validate_tela(owner, raw)
     except VideoError as exc:
         mark_status(owner, task_id, "failed", error_code=exc.code)
         raise
+    _submit_dispatch(owner, task_id, backend=_TELA, audit_call=audit_call)
     return view
 
 
@@ -1166,13 +1380,33 @@ def _update_tela(owner: str, existing: dict, body: dict, handoff) -> dict:
         return _public(task)
 
 
-def _launch_tela(owner: str, raw: dict, *, display_name: str, audit_call: bool = True) -> None:
-    """核对之后启动一次 render。
+def _validate_tela(owner: str, raw: dict) -> None:
+    """提交前核对 tela 授权和本机路径。
 
-    职责：授权失败或规格失败时记协议审计。成功启动后也记一条。不在这里等待进程结束。
+    职责：不取像素，不写临时文件，也不分配成品文件名。真正准备留到串行调度轮到这一条。
+    参数：``owner`` 是调用方；``raw`` 是排队中的任务。
+    返回值：无。
+    副作用：可能读授权和 tela 配置。失败时抛 ``VideoError``。
+    """
+    from services.tools import tela_run
+    from services.tools.output_grant import grants
+    from services.tools.protocol import require_tela_grant
+
+    require_tela_grant(owner, "create_tela_video_task", "tela_video_task")
+    output = raw.get("output_grant")
+    if not isinstance(output, str) or not output:
+        raise VideoError("output_dir_not_granted", "输出目录还没有授权。")
+    grants().directory(output)
+    tela_run._existing(tela_run.locations())
+
+
+def _launch_tela(owner: str, raw: dict, *, display_name: str, audit_call: bool = True, cancel_event=None) -> None:
+    """核对之后在当前线程跑完一次 render。
+
+    职责：授权失败或规格失败时记协议审计。成功启动后也记一条。等到这次 render 结束。
     参数：``owner`` 是调用方；``raw`` 是排队中的任务；``display_name`` 是展示名；``audit_call`` 控制协议审计。
     返回值：无。
-    副作用：可能启动后台进程，并记审计。审计不带文案和路径。
+    副作用：可能启动一次 render，并记审计。审计不带文案和路径。
     """
     from services.tools import tela_run
     from services.tools.output_grant import audit
@@ -1194,7 +1428,12 @@ def _launch_tela(owner: str, raw: dict, *, display_name: str, audit_call: bool =
             "protocol.call", op="create_tela_video_task", caller=owner, provider=_TELA,
             ok=True, rating=rating,
         )
-    tela_run.start(snapshot)
+    if isinstance(cancel_event, threading.Event):
+        snapshot["cancel_event"] = cancel_event
+        if cancel_event.is_set():
+            tela_run._remove_tree(snapshot.get("folder"))
+            raise VideoError(_CANCEL_CODE, _CANCEL_MESSAGE)
+    tela_run.run_now(snapshot)
 
 
 def _agreed_spec(body: dict, handoff) -> dict:
@@ -1268,7 +1507,8 @@ def _normalize_tela(body: dict, *, task: bool) -> dict:
     if task:
         allowed |= {
             "backend", "status", "owner", "handoff", "progress_percent", "error_code",
-            "failure_reason", "output_name", *_TIMING_STORED, *_TIMING_EXTRA, *_SAMPLING_KEYS,
+            "failure_reason", "output_name", "queue_order", "cancelled", "error_message",
+            *_TIMING_STORED, *_TIMING_EXTRA, *_SAMPLING_KEYS,
         }
     if set(body) - allowed:
         raise VideoError("request_invalid", "任务含有无法识别的字段。")
@@ -1445,15 +1685,222 @@ def _tela_seed(value) -> int:
     return value
 
 
+def _queue_order_value(value) -> int | None:
+    """收下已经记下的排队序号。
+
+    职责：只接受正整数。布尔值不算。
+    参数：``value`` 是任务上的 ``queue_order``。
+    返回值：序号。不合格时为 None。
+    副作用：无。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _public_queue_order(task: dict) -> int | None:
+    """公开视图里的排队序号。
+
+    职责：只有还在排队的任务带序号。开始、结束或移出队列后为 None。
+    参数：``task`` 是内存里的任务。
+    返回值：序号或 None。
+    副作用：无。
+    """
+    if task.get("status") != "queued":
+        return None
+    return _queue_order_value(task.get("queue_order"))
+
+
+def _next_queue_order(owner) -> int:
+    """给这个调用方的队尾分配下一个序号。
+
+    职责：取当前排队任务里最大的 ``queue_order`` 再加一。调用方需已持有 ``_lock``。
+    参数：``owner`` 是调用方工具名。
+    返回值：新的序号，从 1 起。
+    副作用：无。
+    """
+    highest = 0
+    if not isinstance(owner, str):
+        return 1
+    for task in _tasks.values():
+        if task.get("owner") != owner or task.get("status") != "queued":
+            continue
+        order = _queue_order_value(task.get("queue_order"))
+        if order is not None and order > highest:
+            highest = order
+    return highest + 1
+
+
+def _queue_sort_key(task: dict) -> tuple:
+    """排队任务的执行顺序。
+
+    职责：有序号的按序号从小到大。没有序号的旧记录排在后面，并保持原来的相对位置。
+    参数：``task`` 是内存里的任务。
+    返回值：排序键。
+    副作用：无。
+    """
+    order = _queue_order_value(task.get("queue_order"))
+    if order is None:
+        return (1, 0, task.get("id") or "")
+    return (0, order, task.get("id") or "")
+
+
+def _submit_dispatch(owner: str, task_id: str, *, backend: str, snapshot=None, audit_call: bool = True) -> None:
+    """把一条已核对的排队任务交给串行调度。
+
+    职责：同一条任务不会重复入调度。调用方立刻返回，任务仍是 ``queued``。
+    参数：``owner`` 是调用方；``task_id`` 是句柄；``backend`` 是后端；
+    ``snapshot`` 是 Comfy 快照；``audit_call`` 控制 tela 协议审计。
+    返回值：无。
+    副作用：可能启动调度线程。
+    """
+    job = {
+        "owner": owner,
+        "id": task_id,
+        "backend": backend,
+        "snapshot": snapshot,
+        "audit_call": audit_call,
+        "cancel_event": threading.Event(),
+    }
+    with _dispatch_cv:
+        if task_id in _dispatch_submitted:
+            return
+        _dispatch_submitted.add(task_id)
+        _dispatch_jobs.append(job)
+        _ensure_dispatch_thread()
+        _dispatch_cv.notify_all()
+
+
+def _ensure_dispatch_thread() -> None:
+    """保证串行调度线程在跑。
+
+    职责：进程里只有一条视频调度线程。调用方需已持有 ``_dispatch_cv``。
+    参数：无。
+    返回值：无。
+    副作用：必要时启动守护线程。
+    """
+    global _dispatch_thread
+    if _dispatch_thread is not None and _dispatch_thread.is_alive():
+        return
+    thread = threading.Thread(target=_dispatch_loop, name="video-dispatch", daemon=True)
+    _dispatch_thread = thread
+    thread.start()
+
+
+def _dispatch_loop() -> None:
+    """按提交顺序一次跑一条视频任务。
+
+    职责：上一条到 ``done`` 或 ``failed`` 之后才取下一条。一条失败不挡住后面的任务。
+    参数：无。
+    返回值：无。
+    副作用：跑 Comfy 或 tela，并改任务状态。
+    """
+    global _dispatch_busy, _dispatch_current
+    while True:
+        with _dispatch_cv:
+            while not _dispatch_jobs:
+                _dispatch_cv.wait()
+            job = _dispatch_jobs.pop(0)
+            _dispatch_busy = True
+            _dispatch_current = job
+        try:
+            _run_dispatch_job(job)
+        except Exception:
+            try:
+                event = job.get("cancel_event")
+                code = _CANCEL_CODE if isinstance(event, threading.Event) and event.is_set() else "request_invalid"
+                mark_status(job.get("owner"), job.get("id"), "failed", error_code=code)
+            except Exception:
+                pass
+        finally:
+            with _dispatch_cv:
+                _dispatch_submitted.discard(job.get("id"))
+                _dispatch_current = None
+                _dispatch_busy = False
+                _dispatch_cv.notify_all()
+
+
+def _run_dispatch_job(job: dict) -> None:
+    """真正开始一条已经轮到的任务。
+
+    职责：任务已经不在排队就跳过。tela 在这时才准备临时文件和成品文件名。
+    参数：``job`` 是调度记录。
+    返回值：无。
+    副作用：可能跑生成。失败时把任务标成 ``failed``。
+    """
+    owner = job.get("owner")
+    task_id = job.get("id")
+    if not isinstance(owner, str) or not isinstance(task_id, str):
+        return
+    try:
+        raw = _load_owned(owner, task_id)
+    except VideoError:
+        return
+    if raw.get("status") != "queued":
+        return
+    event = job.get("cancel_event")
+    if isinstance(event, threading.Event) and event.is_set():
+        mark_status(owner, task_id, "failed", error_code=_CANCEL_CODE)
+        return
+    if job.get("backend") == _TELA or raw.get("backend") == _TELA:
+        view = _public(raw)
+        try:
+            _launch_tela(
+                owner, raw, display_name=view.get("display_name") or "",
+                audit_call=job.get("audit_call") is not False,
+                cancel_event=event if isinstance(event, threading.Event) else None,
+            )
+        except VideoError as exc:
+            code = _CANCEL_CODE if isinstance(event, threading.Event) and event.is_set() else exc.code
+            mark_status(owner, task_id, "failed", error_code=code)
+        return
+    snapshot = job.get("snapshot")
+    if not isinstance(snapshot, dict):
+        mark_status(owner, task_id, "failed", error_code="request_invalid")
+        return
+    snapshot = dict(snapshot)
+    if isinstance(event, threading.Event):
+        snapshot["cancel_event"] = event
+    from services.tools import video_run
+
+    video_run.run_now(snapshot)
+    if isinstance(event, threading.Event) and event.is_set():
+        latest = _load_owned(owner, task_id)
+        if latest.get("status") == "running":
+            mark_status(owner, task_id, "failed", error_code=_CANCEL_CODE)
+
+
+def wait_for_idle(timeout: float = 5) -> None:
+    """等串行调度把已经提交的视频任务跑完。
+
+    职责：检查用来观察成品是否落地。正式页面不等这条。
+    参数：``timeout`` 是最多等的秒数。
+    返回值：无。
+    副作用：阻塞到调度空闲或超时。
+    """
+    deadline = time.time() + max(0.0, float(timeout) if isinstance(timeout, (int, float)) else 5)
+    with _dispatch_cv:
+        while _dispatch_jobs or _dispatch_busy:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return
+            _dispatch_cv.wait(remaining)
+
+
 def reset_for_tests() -> None:
     """清空内存里的任务。
 
     职责：检查之间使用。不删别的工具的数据。
     参数：无。
     返回值：无。
-    副作用：清空进程内任务表，忘掉已加载标记，并把记时的钟恢复成 ``time.time``。
+    副作用：先等串行调度结束，再清空进程内任务表，忘掉已加载标记，并把记时的钟恢复成 ``time.time``。
     """
-    global _loaded, _clock
+    global _loaded, _clock, _dispatch_current
+    wait_for_idle()
+    with _dispatch_cv:
+        _dispatch_jobs.clear()
+        _dispatch_submitted.clear()
+        _dispatch_current = None
     with _lock:
         _tasks.clear()
         _loaded = False

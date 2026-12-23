@@ -409,8 +409,9 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     """履行一项宿主持有的资源。
 
     职责：``video_task_pack`` 的创建、读取、更新和列表写入任务表并回带 ``display_name`` 的 ``vt_`` 视图。
-    ``delete`` 必须已经由宿主确认。``backend`` 为 ``tela_video`` 时只保存交接，不启动 tela。
-    确认后的执行才按任务后端分发：Comfy 仍走原来的队列，tela 每个任务启动一次 render。
+    ``delete`` 和 ``cancel`` 必须已经由宿主确认。``dequeue`` 和 ``reorder`` 与 ``enqueue`` 一样不确认。
+    ``backend`` 为 ``tela_video`` 时只保存交接，不启动 tela。
+    确认后的执行才按 ``queue_order`` 进入串行调度：同一时刻只跑一条，Comfy 和 tela 都等上一条结束。
     参数：``caller`` 是调用方；``resource`` 是沙箱的 ``resource`` 信封；``confirm`` 为真表示宿主页面已确认。
     返回值：任务视图，或错误对象。没有路径和包正文。
     副作用：可能写任务文件。创建、更新和入队不启动 tela。每次都记审计。
@@ -422,7 +423,7 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     body = resource.get("body") if isinstance(resource.get("body"), dict) else {}
     if kind != "video_task_pack" or op_name not in (
         "create", "read", "update", "list", "delete", "enqueue", "enqueue_batch",
-        "execute", "execute_batch", "prefs", "preview",
+        "dequeue", "reorder", "cancel", "execute", "execute_batch", "prefs", "preview",
     ):
         return {"error": {"code": "request_invalid", "message": "未知的资源请求。"}}
     if not _has_resource(caller, "video_task_pack"):
@@ -434,6 +435,9 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
     if op_name in ("execute", "execute_batch") and confirm is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
         return {"error": {"code": "confirm_required", "message": "提交到本机 Comfy 需要确认。"}}
+    if op_name == "cancel" and confirm is not True:
+        output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code="confirm_required")
+        return {"error": {"code": "confirm_required", "message": "这次中止需要确认。"}}
     if op_name in ("execute", "execute_batch") and resource.get("submit_prompt") is not True:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
         return {"ok": False, "queued": False}
@@ -466,12 +470,21 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
                 caller, [item.get("id") if isinstance(item, dict) else item for item in tasks], batch=True,
             )
             result = {"ok": True, "queued": True, "tasks": queued["tasks"]}
+        elif op_name == "dequeue":
+            removed = video_tasks.dequeue(caller, body.get("task_id") or body.get("id"))
+            result = {"ok": True, "queued": False, "task": removed["tasks"][0]}
+        elif op_name == "reorder":
+            result = video_tasks.reorder(caller, body.get("task_ids"))
+        elif op_name == "cancel":
+            result = video_tasks.cancel(caller, body.get("task_id") or body.get("id"))
         elif op_name == "execute":
             started = video_tasks.execute(caller, body.get("id"), batch=False)
             result = {"ok": True, "queued": True, "task": started["tasks"][0] if started["tasks"] else None}
-        else:
+        elif op_name == "execute_batch":
             started = video_tasks.execute(caller, None, batch=True)
             result = {"ok": True, "queued": True, "tasks": started["tasks"]}
+        else:
+            raise VideoError("request_invalid", "未知的资源请求。")
     except VideoError as exc:
         output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=False, error_code=exc.code)
         if tela_store:
