@@ -395,18 +395,26 @@
     window.addEventListener("message", listener);
     frame.src = tool.panel.frame;
     body.append(frame);
+    let stopped = false;
+    let inflight = false;
     const timer = window.setInterval(() => {
-      if (!frame.contentWindow) return;
+      if (stopped || inflight || !frame.contentWindow) return;
+      inflight = true;
       call("GET", `/api/tools/${encodeURIComponent(tool.name)}/task-status`).then((data) => {
-        if (!frame.contentWindow) return;
-        const tasks = data && Array.isArray(data.tasks) ? data.tasks : [];
-        for (const task of tasks) {
-          if (!task || typeof task !== "object") continue;
-          frame.contentWindow.postMessage({ mas: "panel-event", event: "video_task", task }, "*");
+        if (stopped || !frame.contentWindow) return;
+        const tasks = [];
+        const rows = data && Array.isArray(data.tasks) ? data.tasks : [];
+        for (const task of rows) {
+          if (task && typeof task === "object") tasks.push(task);
         }
-      }).catch(() => {});
+        frame.contentWindow.postMessage({ type: "video_tasks", tasks }, "*");
+      }).catch(() => {}).finally(() => {
+        inflight = false;
+      });
     }, 1000);
     return () => {
+      stopped = true;
+      inflight = false;
       window.clearInterval(timer);
       window.removeEventListener("message", listener);
     };

@@ -166,6 +166,7 @@ def self_check() -> None:
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
     _check_issue_184()
+    _check_scene_video_task_poll()
     _check_referable_png_tuple()
     _check_video_tasks_survive_reload()
     _check_issue_154()
@@ -1751,9 +1752,9 @@ def _check_library_protocol_fulfillment() -> None:
                 or "确认删除这个草稿任务" not in panels_js or "提交到本机 Comfy" not in panels_js \
                 or 'if (name === "host_request") return chooseHostGrant' in panels_js \
                 or "HOST_PICK_KINDS" not in panels_js \
-                or 'mas: "panel-event"' not in panels_js or 'event: "video_task"' not in panels_js \
+                or 'type: "video_tasks"' not in panels_js or 'event: "video_task"' in panels_js \
                 or "video-task-status" in panels_js \
-                or 'data.event === "video_task"' not in frame_js or "mas-video-task-status" in frame_js:
+                or 'data.type === "video_tasks"' not in frame_js or "mas-video-task-status" in frame_js:
             comfy_poc.fail("宿主页面仍在用路径输入框，或没有系统选择，或删除没有宿主确认")
         host_choice.reset_for_tests()
         pack_before = open(pack_file, "rb").read()
@@ -2603,6 +2604,148 @@ def _check_issue_184() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("issue 184 host preview ok")
+
+
+def _check_scene_video_task_poll() -> None:
+    """任务状态轮询一次只送一批公开视图；list_tasks 不按任务数重复扫描工具包。"""
+    import shutil
+    import tempfile
+
+    from services.tools import packs, protocol, sandbox, video_tasks
+
+    static = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static")
+    panels_js = open(os.path.join(static, "panels.js"), encoding="utf-8").read()
+    frame_js = open(os.path.join(static, "panel_frame.js"), encoding="utf-8").read()
+    if 'type: "video_tasks"' not in panels_js or "tasks.push(task)" not in panels_js \
+            or 'event: "video_task"' in panels_js or "clearInterval(timer)" not in panels_js \
+            or "stopped = true" not in panels_js or "inflight" not in panels_js:
+        comfy_poc.fail("面板宿主没有改成每秒一条 video_tasks，或关闭时没有停掉轮询")
+    if panels_js.count('postMessage({ type: "video_tasks", tasks }') != 1:
+        comfy_poc.fail("task-status 轮询没有只发送一条批量消息")
+    if 'data.type === "video_tasks"' not in frame_js or "mas-video-tasks" not in frame_js \
+            or 'data.event === "video_task"' in frame_js:
+        comfy_poc.fail("面板桥没有接收批量 video_tasks")
+
+    root = tempfile.mkdtemp(prefix="mas-task-poll-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    saved_discover = packs.discover
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        video_tasks.reset_for_tests()
+        protocol.clear_pixels()
+        provider_src = os.path.join(root, "provider")
+        os.makedirs(provider_src)
+        ops = ["list_video_copy_scenes"]
+        manifest = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.1.0", "description": "文案提供方。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": True, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "关键帧", "panel": {"script": "ui/panel.js", "title": "关键帧", "mount": "dialog"}},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"panel_ops": ["list_scenes"], "host_ops": ["commit_version"], "protocol_ops": ops},
+        }
+        os.makedirs(os.path.join(provider_src, "ui"))
+        with open(os.path.join(provider_src, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(provider_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'op': (payload or {}).get('op')}\n")
+        with open(os.path.join(provider_src, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function(){});\n")
+        info = packs.inspect(provider_src)
+        if info["problems"]:
+            comfy_poc.fail(f"轮询夹具不合格：{info['problems']}")
+        packs.install(provider_src, info["accept"])
+        scene_id = "sc_" + "11" * 16
+        segment_id = "vs_" + "22" * 16
+        copy_text = "COPY-SECRET-POLL"
+        data_dir = sandbox.pack_data_dir("keyframe_manager")
+        os.makedirs(data_dir, exist_ok=True)
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA, "revision": 1, "scene_ids": [scene_id],
+            "scenes": {scene_id: {
+                "id": scene_id, "title": "咖啡店", "keyframe_ids": [],
+                "video_segments": [{"id": segment_id, "rating": "general", "text": copy_text}],
+            }},
+            "keyframes": {},
+            "versions": {},
+        }
+        with open(os.path.join(data_dir, "library.json"), "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+        image = "ver_" + "ab" * 16
+        for _index in range(8):
+            video_tasks.create("poll_tool", {
+                "image_handles": [image], "segment_handle": segment_id, "fps": 24, "duration_sec": 5,
+            })
+        calls = {"n": 0}
+
+        def counted():
+            calls["n"] += 1
+            return saved_discover()
+
+        packs.discover = counted
+        listed = video_tasks.list_tasks("poll_tool")
+        first = calls["n"]
+        rows = listed.get("tasks") if isinstance(listed, dict) else None
+        dumped = json.dumps(listed, ensure_ascii=False)
+        if not isinstance(rows, list) or len(rows) != 8:
+            comfy_poc.fail(f"列表任务数不对：{listed}")
+        if first != 1:
+            comfy_poc.fail(f"一次 list_tasks 扫描了 {first} 次工具包目录")
+        if any(row.get("display_name") != "<咖啡店 01> 5秒 24帧" for row in rows):
+            comfy_poc.fail(f"批量解析后的展示名不对：{[row.get('display_name') for row in rows]}")
+        if copy_text in dumped or data_dir in dumped or "library.json" in dumped:
+            comfy_poc.fail(f"任务列表泄漏了文案或路径：{dumped[:300]}")
+        for _index in range(8):
+            video_tasks.create("poll_tool", {
+                "image_handles": [image], "segment_handle": segment_id, "fps": 12,
+            })
+        calls["n"] = 0
+        again = video_tasks.list_tasks("poll_tool")
+        if calls["n"] != 1 or len(again.get("tasks") or []) != 16:
+            comfy_poc.fail(f"任务变多后仍按条扫描工具包：{calls['n']} {len(again.get('tasks') or [])}")
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server as web_server
+
+        class _Handler:
+            def __init__(self):
+                self.wfile = __import__("io").BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        handler = _Handler()
+        calls["n"] = 0
+        web_server._video_task_status_route(handler, "poll_tool")
+        status_body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        if handler.status != 200 or calls["n"] != 1 or len(status_body.get("tasks") or []) != 16:
+            comfy_poc.fail(f"task-status 没有按一次列表返回：{handler.status} {calls['n']}")
+        if copy_text in json.dumps(status_body, ensure_ascii=False):
+            comfy_poc.fail("task-status 带了文案正文")
+    finally:
+        packs.discover = saved_discover
+        video_tasks.reset_for_tests()
+        protocol.clear_pixels()
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("scene video task poll ok")
 
 
 def _check_director_inject() -> None:

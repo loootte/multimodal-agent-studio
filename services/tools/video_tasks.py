@@ -311,19 +311,23 @@ def _generation_view(task: dict) -> dict:
     return {"generation_timing": "none"}
 
 
-def _display_name(task: dict) -> str:
+def _display_name(task: dict, labels: dict | None = None) -> str:
     """在展示时派生任务名称。
 
     职责：前半段是文案段的 ``label``。后面接时长和帧率。没有时长就省略时长。
     解析不到标签时用「文案」，不用 ``vs_`` 句柄。不写入任务记录，也不写入 API 图。
-    参数：``task`` 是内存里的任务。
+    参数：``task`` 是内存里的任务；``labels`` 是这一次列表已经解析好的段标签。没有这份映射时再读一次库。
     返回值：展示名。
-    副作用：可能读取关键帧库来解析段标签。不改库。
+    副作用：没有现成映射时可能读取关键帧库。不改库。
     """
-    from services.tools.protocol import segment_display_label
+    handle = task.get("segment_handle")
+    if isinstance(labels, dict):
+        label = labels.get(handle) if isinstance(handle, str) else None
+    else:
+        from services.tools.protocol import segment_display_label
 
-    label = segment_display_label(task.get("segment_handle"))
-    if not isinstance(label, str) or not label or task.get("segment_handle") in label:
+        label = segment_display_label(handle)
+    if not isinstance(label, str) or not label or handle in label:
         label = "文案"
     fps = _plain_number(task.get("fps"))
     duration = task.get("duration_sec")
@@ -332,14 +336,14 @@ def _display_name(task: dict) -> str:
     return f"{label} {_plain_number(duration)}秒 {fps}帧"
 
 
-def _public(task: dict) -> dict:
+def _public(task: dict, labels: dict | None = None) -> dict:
     """交给调用方的任务视图。
 
     职责：只有句柄、意图、派生的 ``display_name`` 和生成耗时。没有路径、像素和文案正文。
     耗时来自开始和结束的墙钟时间，不是 ``duration_sec``。
-    参数：``task`` 是内存里的任务。
+    参数：``task`` 是内存里的任务；``labels`` 是这一次已经解析好的段标签。
     返回值：新的 dict。展示名和耗时不在这份返回值之外另存。
-    副作用：可能读取关键帧库。不改任务记录。
+    副作用：没有现成映射时可能读取关键帧库。不改任务记录。
     """
     view = {
         "id": task["id"],
@@ -354,7 +358,7 @@ def _public(task: dict) -> dict:
         "status": task["status"],
         "progress_percent": task.get("progress_percent") if task.get("status") == "running" else None,
         "error_code": task.get("error_code") if task.get("status") == "failed" else None,
-        "display_name": _display_name(task),
+        "display_name": _display_name(task, labels),
         "queue_order": _public_queue_order(task),
     }
     if task.get("status") == "running":
@@ -588,9 +592,12 @@ def list_tasks(owner: str) -> dict:
     返回值：``{"tasks": [...]}``。
     副作用：可能读任务文件。
     """
+    from services.tools.protocol import segment_display_labels
+
+    labels = segment_display_labels()
     with _lock:
         _load()
-        rows = [_public(task) for task in _tasks.values() if task.get("owner") == owner]
+        rows = [_public(task, labels) for task in _tasks.values() if task.get("owner") == owner]
     return {"tasks": rows}
 
 

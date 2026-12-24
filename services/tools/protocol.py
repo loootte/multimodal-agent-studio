@@ -530,6 +530,30 @@ def _fulfill_host_request(
     return {"graph_grant": grant, "display_name": name}
 
 
+def segment_display_labels() -> dict[str, str]:
+    """一次读出全部段句柄对应的展示标签。
+
+    职责：提供方和 ``library.json`` 只解析一次。标签规则与文案列表相同。不返回正文。
+    参数：无。
+    返回值：段句柄到 ``<{场景标题} {两位序号}>`` 的映射。没有提供方或库读不出时为空 dict。
+    副作用：可能读取提供方的库。不改库。
+    """
+    try:
+        pack = _provider("list_video_copy_scenes", required=False)
+        if pack is None:
+            return {}
+        _root, library = _load_library(pack)
+    except Exception:
+        return {}
+    labels = {}
+    for row in _segments(library, with_text=False):
+        handle = row.get("handle")
+        label = row.get("label")
+        if isinstance(handle, str) and handle and isinstance(label, str) and handle not in label:
+            labels[handle] = label
+    return labels
+
+
 def segment_display_label(handle) -> str | None:
     """按段句柄取出已经派生的展示标签。
 
@@ -540,18 +564,8 @@ def segment_display_label(handle) -> str | None:
     """
     if not isinstance(handle, str) or not handle:
         return None
-    try:
-        pack = _provider("list_video_copy_scenes", required=False)
-        if pack is None:
-            return None
-        _root, library = _load_library(pack)
-    except Exception:
-        return None
-    for row in _segments(library, with_text=False):
-        label = row.get("label")
-        if row.get("handle") == handle and isinstance(label, str) and handle not in label:
-            return label
-    return None
+    label = segment_display_labels().get(handle)
+    return label if isinstance(label, str) else None
 
 
 def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
