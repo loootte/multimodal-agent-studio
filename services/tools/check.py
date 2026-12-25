@@ -5437,7 +5437,7 @@ def _check_issue_189() -> None:
             ref_files=[],
             output_path=os.path.join(out, "clip.mp4"),
         )
-        if argv.count("--lora") != 1 or not argv[argv.index("--lora") + 1].endswith("hero.safetensors:0.75") \
+        if argv.count("--lora") != 1 or not argv[argv.index("--lora") + 1].endswith("hero.safetensors:0.75:branch") \
                 or "skip.safetensors" in " ".join(argv) or "D:\\tela" in " ".join(argv):
             comfy_poc.fail(f"tela LoRA 参数不对：{argv}")
         try:
@@ -5493,7 +5493,7 @@ def _check_issue_189() -> None:
             output_path=os.path.join(out, "clip.mp4"),
         )
         nested_flag = nested_argv[nested_argv.index("--lora") + 1]
-        if not nested_flag.endswith("foo.safetensors:0.8") or "minimaxh3" not in nested_flag.replace("\\", "/"):
+        if not nested_flag.endswith("foo.safetensors:0.8:branch") or "minimaxh3" not in nested_flag.replace("\\", "/"):
             comfy_poc.fail(f"带子目录的 LoRA 没有解析进 tela 参数：{nested_argv}")
         missing_root = os.path.join(root, "no-loras")
         missing_ckpt = os.path.join(missing_root, "diffusion_models", "DaSiWa", "model.safetensors")

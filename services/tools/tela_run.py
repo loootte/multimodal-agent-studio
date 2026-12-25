@@ -534,7 +534,8 @@ def lora_directory(places: dict | None = None) -> str | None:
 def _lora_flags(spec: dict, places: dict | None = None) -> list[str]:
     """把启用的 LoRA 收成 tela ``--lora`` 参数。
 
-    职责：每条解析到宿主 LoRA 目录内的文件，格式 ``路径:强度``。
+    职责：每条解析到宿主 LoRA 目录内的文件，格式 ``路径:强度:branch``。
+    宿主固定 Phase 1 的 W4A8 量化，预量化 4-bit 模型不能用默认的 ``:fold``。
     公开视图和审计不带这些路径。
     参数：``spec`` 是任务规格。
     返回值：``--lora`` 后面的字符串列表。
@@ -552,7 +553,7 @@ def _lora_flags(spec: dict, places: dict | None = None) -> list[str]:
     flags = []
     for item in enabled:
         path = resolve_lora_file(directory, item["name"])
-        flags.append(path + ":" + str(item["strength"]))
+        flags.append(f"{path}:{item['strength']}:branch")
     return flags
 
 
