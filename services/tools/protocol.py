@@ -606,6 +606,8 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
         return {"ok": False, "queued": False}
     handoff = resource.get("handoff") if isinstance(resource.get("handoff"), dict) else None
     tela_store = op_name in ("create", "update", "enqueue", "enqueue_batch") and _resource_targets_tela(body, handoff, resource)
+    preview_bytes = None
+    preview_handle = body.get("id") if op_name == "preview" else None
     try:
         _apply_task_fields(caller, body, handoff=handoff)
         if op_name == "create":
@@ -622,6 +624,8 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             result = video_tasks.read_prefs()
         elif op_name == "preview":
             result = video_tasks.task_preview(caller, body.get("id"))
+            if isinstance(result, dict) and isinstance(result.get("bytes"), int):
+                preview_bytes = result["bytes"]
         elif op_name == "enqueue":
             queued = video_tasks.enqueue(caller, body.get("id"), batch=False)
             result = {"ok": True, "queued": True, "task": queued["tasks"][0]}
@@ -665,7 +669,13 @@ def _fulfill_resource(caller: str, resource: dict, *, confirm=None) -> dict:
             "protocol.call", op="create_tela_video_task", caller=str(caller or ""), provider="tela_video",
             ok=True, rating=rating,
         )
-    output_grant.audit("resource.call", op=op_name, caller=str(caller or ""), ok=True)
+    audit_fields = {"op": op_name, "caller": str(caller or ""), "ok": True}
+    if op_name == "preview":
+        if isinstance(preview_handle, str) and preview_handle:
+            audit_fields["handle_kind"] = preview_handle[:80]
+        if isinstance(preview_bytes, int) and not isinstance(preview_bytes, bool):
+            audit_fields["bytes"] = preview_bytes
+    output_grant.audit("resource.call", **audit_fields)
     return result
 
 
@@ -1190,6 +1200,7 @@ def _apply_task_fields(caller: str, body, handoff=None) -> None:
         fields = {
             key: item[key] for key in (
                 "output_grant", "graph_grant", "image_handles", "segment_handle", "fps", "duration_sec",
+                "lora_stack", "model_name",
             ) if key in item
         }
         if not fields:

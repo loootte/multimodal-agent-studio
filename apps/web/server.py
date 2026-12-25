@@ -78,7 +78,9 @@ _HOST_DIRECT_OPS = frozenset({"assets"})
 _BLOB_NAME = re.compile(r"^blobs/[0-9a-f]{64}\.png$")
 _PNG_MAX = 8 * 1024 * 1024
 _PREVIEW_KINDS = frozenset({"full", "thumb", "video"})
-_VIDEO_PREVIEW_MAX = 6 * 1024 * 1024
+_VIDEO_PREVIEW_MAX = 256 * 1024 * 1024
+_TASK_PREVIEW = re.compile(r"^vt_[0-9a-f]{32}$")
+_RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _VIDEO_DATA_MIMES = frozenset({
     "video/mp4", "video/webm", "video/x-matroska", "video/quicktime", "video/x-msvideo",
 })
@@ -986,6 +988,9 @@ def _dispatch_inner(handler: BaseHTTPRequestHandler, app: App, method: str) -> N
             if len(parts) > 1 and parts[1] == "task-status" and parts[2:] == [] and method == "GET":
                 _video_task_status_route(handler, name)
                 return
+            if len(parts) == 3 and parts[1] == "task-preview" and method == "GET":
+                _video_task_preview_route(handler, name, urllib.parse.unquote(parts[2]))
+                return
             if len(parts) > 1 and parts[1] == "library" and parts[2:] == []:
                 _tool_library_route(handler, app, method, name)
                 return
@@ -1520,6 +1525,102 @@ def _tool_protocol_route(handler: BaseHTTPRequestHandler, method: str, name: str
     _send_json(handler, 200, result)
 
 
+def _video_task_preview_route(handler: BaseHTTPRequestHandler, name: str, task_id: str) -> None:
+    """GET /api/tools/<name>/task-preview/<task_id>。同源鉴权后按 Range 送成片。
+
+    职责：走桌面令牌、工具权限、owner、``done`` 和授权输出目录。单文件不超过 256 MiB。
+    审计只记句柄和字节数，不记路径。
+    参数：``handler`` 是 HTTP 请求；``name`` 是工具名；``task_id`` 是 ``vt_`` 句柄。
+    返回值：无。
+    副作用：读取授权目录里的一个文件，并记 ``resource.call``。
+    """
+    from services.tools import protocol, video_tasks
+    from services.tools.output_grant import audit
+    from services.tools.video_host import VideoError
+
+    if not isinstance(name, str) or not name or _TASK_PREVIEW.fullmatch(task_id or "") is None:
+        _send_json(handler, 404, {"code": "not_found", "message": "没有这个成片。"})
+        return
+    pack = _library_pack(name)
+    if pack is None or "ui" not in pack.effective():
+        audit("resource.call", op="preview", caller=name, ok=False, error_code="permission_denied")
+        _send_json(handler, 403, {"code": "permission_denied", "message": "这个工具不能预览成片。"})
+        return
+    if not protocol._has_resource(name, "video_task_pack"):
+        audit("resource.call", op="preview", caller=name, ok=False, error_code="protocol_not_granted")
+        _send_json(handler, 403, {"code": "protocol_not_granted", "message": "没有任务包授权。"})
+        return
+    try:
+        source = video_tasks.preview_source(name, task_id)
+    except VideoError as exc:
+        audit("resource.call", op="preview", caller=name, ok=False, error_code=exc.code, handle_kind=task_id)
+        status = 404 if exc.code in ("handle_invalid", "preview_unavailable") else 400
+        _send_json(handler, status, {"code": exc.code, "message": exc.message})
+        return
+    size = source["bytes"]
+    start, end, partial = _parse_range(handler.headers.get("Range"), size)
+    if start is None:
+        handler.send_response(416)
+        handler.send_header("Content-Range", f"bytes */{size}")
+        handler.send_header("Accept-Ranges", "bytes")
+        handler.send_header("Content-Length", "0")
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        audit("resource.call", op="preview", caller=name, ok=False, error_code="invalid_parameter",
+              handle_kind=task_id, bytes=size)
+        return
+    length = end - start + 1
+    handler.send_response(206 if partial else 200)
+    handler.send_header("Content-Type", source["media"])
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Length", str(length))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    if partial:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    handler.end_headers()
+    try:
+        with open(source["path"], "rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                remaining -= len(chunk)
+    except OSError:
+        audit("resource.call", op="preview", caller=name, ok=False, error_code="preview_unavailable",
+              handle_kind=task_id, bytes=size)
+        return
+    audit("resource.call", op="preview", caller=name, ok=True, handle_kind=task_id, bytes=length)
+
+
+def _parse_range(header, size: int) -> tuple[int | None, int | None, bool]:
+    """解析 ``Range: bytes=``。没有 Range 时返回整文件。"""
+    if not header:
+        return 0, size - 1, False
+    if not isinstance(header, str):
+        return None, None, False
+    matched = _RANGE.fullmatch(header.strip())
+    if matched is None or size <= 0:
+        return None, None, False
+    left, right = matched.group(1), matched.group(2)
+    if left == "" and right == "":
+        return None, None, False
+    if left == "":
+        suffix = int(right)
+        if suffix <= 0:
+            return None, None, False
+        start = max(0, size - suffix)
+        return start, size - 1, True
+    start = int(left)
+    end = int(right) if right != "" else size - 1
+    if start >= size or end < start:
+        return None, None, False
+    return start, min(end, size - 1), True
+
+
 def _video_task_status_route(handler: BaseHTTPRequestHandler, name: str) -> None:
     """把这个工具的任务状态交给宿主页面。
 
@@ -1644,7 +1745,7 @@ def _library_assets(app) -> tuple[int, dict]:
         models = comfy_client.listed_names(info, "CheckpointLoaderSimple", "ckpt_name")
     else:
         models = comfy_client.listed_names(info, "UNETLoader", "unet_name")
-    loras = comfy_client.listed_names(info, "LoraLoader", "lora_name")
+    loras = comfy_client.listed_loras(info)
     truncated = len(models) > 2000 or len(loras) > 2000
     return 200, {"slot": slot, "models": models[:2000], "loras": loras[:2000], "truncated": truncated}
 

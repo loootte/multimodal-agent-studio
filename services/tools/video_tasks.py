@@ -49,7 +49,7 @@ _COPY_KEYS = frozenset({
 })
 _TELA_FIELDS = (
     "image_handles", "image_ratings", "segment_handle", "segment_rating", "output_grant",
-    "frame_count", "duration_sec", "fps", "size", "steps", "seed", "rating",
+    "frame_count", "duration_sec", "fps", "size", "steps", "seed", "rating", "lora_stack",
 )
 _TELA_ONLY = (
     "image_ratings", "segment_rating", "frame_count", "size", "steps", "seed", "handoff", "rating",
@@ -360,6 +360,8 @@ def _public(task: dict, labels: dict | None = None) -> dict:
         "error_code": task.get("error_code") if task.get("status") == "failed" else None,
         "display_name": _display_name(task, labels),
         "queue_order": _public_queue_order(task),
+        "lora_stack": _public_lora_stack(task),
+        "model_name": _public_model_name(task),
     }
     if task.get("status") == "running":
         pair = _sampling_pair(task.get("generation_step"), task.get("generation_steps"))
@@ -387,6 +389,76 @@ def _public(task: dict, labels: dict | None = None) -> dict:
             view[key] = list(value) if isinstance(value, list) else value
     view.update(_generation_view(task))
     return view
+
+
+def _task_lora_stack(value) -> list[dict]:
+    """收下任务上的 LoRA stack。
+
+    职责：缺省为空列表。最多 10 条，只留文件名。
+    参数：``value`` 是请求里的 stack。
+    返回值：规范化列表。
+    副作用：不合格时抛 ``VideoError``。
+    """
+    from services.tools.lora_stack import normalize_lora_stack
+
+    return normalize_lora_stack(value)
+
+
+def _task_model_name(value) -> str | None:
+    """收下任务指定的底模文件名。
+
+    职责：只留不含路径的文件名。空值当作没指定。
+    参数：``value`` 是请求里的 ``model_name``。
+    返回值：文件名或 None。
+    副作用：带路径时抛 ``VideoError(path_forbidden)``。
+    """
+    from services.tools.lora_stack import safe_basename
+
+    if value in (None, ""):
+        return None
+    name = safe_basename(value)
+    if not name or (isinstance(value, str) and ("/" in value or "\\" in value)):
+        raise VideoError("path_forbidden", "底模只接受不含路径的文件名。")
+    return name
+
+
+def _public_lora_stack(task: dict) -> list[dict]:
+    from services.tools.lora_stack import public_lora_stack
+
+    return public_lora_stack(task.get("lora_stack"))
+
+
+def _public_model_name(task: dict) -> str | None:
+    """公开视图里的底模文件名。
+
+    职责：tela 取 ``MAS_TELA_CHECKPOINT`` 的文件名。Comfy 优先用任务指定值，
+    否则从绑定的 API 图提取 unet / checkpoint 文件名。不返回路径。
+    参数：``task`` 是内存里的任务。
+    返回值：文件名或 None。
+    副作用：可能读授权图或 tela 配置。
+    """
+    from services.tools.lora_stack import graph_model_name, safe_basename
+
+    stored = safe_basename(task.get("model_name"))
+    if stored:
+        return stored
+    if task.get("backend") == _TELA:
+        try:
+            from services.tools import tela_run
+
+            places = tela_run.locations()
+            return safe_basename(places.get("checkpoint"))
+        except Exception:
+            return None
+    handle = task.get("graph_grant")
+    if not isinstance(handle, str) or not handle:
+        return None
+    try:
+        from services.tools.output_grant import grants
+
+        return graph_model_name(grants().read_graph(handle))
+    except Exception:
+        return None
 
 
 def _grant_label(handle) -> str | None:
@@ -506,7 +578,11 @@ def create(owner: str, body: dict, *, handoff=None) -> dict:
         "output_grant": _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted"),
         "graph_grant": _grant(body.get("graph_grant"), _GRAPH, "pack_not_director"),
         "status": "draft",
+        "lora_stack": _task_lora_stack(body.get("lora_stack")),
     }
+    model_name = _task_model_name(body.get("model_name"))
+    if model_name:
+        task["model_name"] = model_name
     if body.get("backend") == _COMFY:
         task["backend"] = _COMFY
     with _lock:
@@ -576,6 +652,14 @@ def update(owner: str, body: dict, *, handoff=None) -> dict:
             task["output_grant"] = _grant(body.get("output_grant"), _GRANT, "output_dir_not_granted")
         if "graph_grant" in body:
             task["graph_grant"] = _grant(body.get("graph_grant"), _GRAPH, "pack_not_director")
+        if "lora_stack" in body:
+            task["lora_stack"] = _task_lora_stack(body.get("lora_stack"))
+        if "model_name" in body:
+            model_name = _task_model_name(body.get("model_name"))
+            if model_name:
+                task["model_name"] = model_name
+            else:
+                task.pop("model_name", None)
         if body.get("backend") == _COMFY:
             task["backend"] = _COMFY
             for key in _TELA_ONLY:
@@ -620,17 +704,15 @@ def note_output_name(owner: str, task_id: str, name: str) -> None:
         _save()
 
 
-def task_preview(owner: str, task_id) -> dict:
-    """给面板的成片预览。
+def preview_source(owner: str, task_id) -> dict:
+    """核对成片预览并返回宿主内部定位。
 
-    职责：只对 ``done`` 且文件已经在授权目录里的任务。返回 data URL，没有路径。
-    文件不在、还没完成、或太大时失败关闭。不读 Comfy 的输出目录。
+    职责：只对 ``done`` 且文件已经在授权目录里的任务。路径不离开宿主。
+    超过 256 MiB 才失败。不读 Comfy 的输出目录。
     参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
-    返回值：带 ``preview``、``host_preview``、``media``、``data_url`` 的对象。
-    副作用：读取授权目录里的一个文件。
+    返回值：``id``、``path``、``media``、``bytes``。
+    副作用：可能列出授权目录的第一层。
     """
-    import base64
-
     from services.tools.output_grant import grants
 
     raw = _load_owned(owner, task_id)
@@ -650,23 +732,31 @@ def task_preview(owner: str, task_id) -> dict:
     media = _VIDEO_MIME.get(ext)
     if not media:
         raise VideoError("preview_unavailable", "这组成片不是可以在面板里播放的视频。")
-    try:
-        with open(path, "rb") as handle:
-            payload = handle.read()
-    except OSError as exc:
-        raise VideoError("preview_unavailable", "授权目录里还没有这组成片。") from exc
-    if len(payload) > _PREVIEW_MAX:
-        raise VideoError("preview_unavailable", "这组成片太大，面板里放不下预览。")
+    return {"id": raw["id"], "path": path, "media": media, "bytes": size}
+
+
+def task_preview(owner: str, task_id) -> dict:
+    """给面板的成片预览。
+
+    职责：只对 ``done`` 且文件已经在授权目录里的任务。返回流式元数据，没有路径，
+    也不把整段视频编成 base64。文件不在、还没完成、或超过 256 MiB 时失败关闭。
+    参数：``owner`` 是调用方；``task_id`` 是 ``vt_`` 句柄。
+    返回值：带 ``preview``、``media``、``bytes``、``stream``、``stream_url`` 的对象。
+    副作用：可能列出授权目录的第一层。
+    """
+    source = preview_source(owner, task_id)
     return {
-        "id": raw["id"],
+        "id": source["id"],
         "preview": "video",
         "host_preview": True,
-        "media": media,
-        "data_url": "data:" + media + ";base64," + base64.b64encode(payload).decode("ascii"),
+        "media": source["media"],
+        "bytes": source["bytes"],
+        "stream": True,
+        "stream_url": "/api/tools/" + owner + "/task-preview/" + source["id"],
     }
 
 
-_PREVIEW_MAX = 6 * 1024 * 1024
+_PREVIEW_MAX = 256 * 1024 * 1024
 _VIDEO_MIME = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
@@ -1515,7 +1605,7 @@ def _normalize_tela(body: dict, *, task: bool) -> dict:
         allowed |= {
             "backend", "status", "owner", "handoff", "progress_percent", "error_code",
             "failure_reason", "output_name", "queue_order", "cancelled", "error_message",
-            *_TIMING_STORED, *_TIMING_EXTRA, *_SAMPLING_KEYS,
+            *_TIMING_STORED, *_TIMING_EXTRA, *_SAMPLING_KEYS, "lora_stack", "model_name",
         }
     if set(body) - allowed:
         raise VideoError("request_invalid", "任务含有无法识别的字段。")
@@ -1561,6 +1651,7 @@ def _normalize_tela(body: dict, *, task: bool) -> dict:
         "steps": _tela_steps(body.get("steps")),
         "seed": _tela_seed(body.get("seed")),
         "rating": rating,
+        "lora_stack": _task_lora_stack(body.get("lora_stack")),
     }
     if spec["output_grant"] is None:
         raise VideoError("output_dir_not_granted", "输出目录还没有按目录授权。")
@@ -1812,6 +1903,13 @@ def _dispatch_loop() -> None:
             _dispatch_current = job
         try:
             _run_dispatch_job(job)
+        except VideoError as exc:
+            try:
+                event = job.get("cancel_event")
+                code = _CANCEL_CODE if isinstance(event, threading.Event) and event.is_set() else exc.code
+                mark_status(job.get("owner"), job.get("id"), "failed", error_code=code)
+            except Exception:
+                pass
         except Exception:
             try:
                 event = job.get("cancel_event")

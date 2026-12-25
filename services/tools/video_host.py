@@ -70,6 +70,12 @@ VIDEO_ERRORS = (
     "user_cancelled",
 )
 
+# 视频任务也会抛出的 LoRA 失败码。VideoError 必须原样保留，不能收成 request_invalid。
+VIDEO_LORA_ERRORS = (
+    "lora_not_listed",
+    "lora_slot_missing",
+)
+
 # 宿主启动 tela 时固定的 Phase 1 量化。请求不能改写。
 TELA_QUANT = "dit=asym_w4a8:int8"
 
@@ -86,7 +92,7 @@ class VideoError(Exception):
     """
 
     def __init__(self, code: str, message: str):
-        if code not in VIDEO_ERRORS:
+        if code not in VIDEO_ERRORS and code not in VIDEO_LORA_ERRORS:
             code = "request_invalid"
         self.code = code
         self.message = message

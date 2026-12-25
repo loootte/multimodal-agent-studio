@@ -725,6 +725,8 @@ def self_check() -> None:
         _agent_cases()
         _tool_pack_guide_cases()
         _desktop_token_unit()
+        _object_info_cache_units()
+        _library_fail_reason_units()
         _live()
     finally:
         for name, value in saved.items():
@@ -2216,6 +2218,123 @@ class _ScriptAdapter:
             return
         for event in replies[index]:
             yield event
+
+
+def _object_info_hits_reset():
+    import tool_config
+
+    tool_config._ensure_poc()
+    import comfy_client
+
+    comfy_client.clear_object_info_cache()
+    return comfy_client
+
+
+def _object_info_cache_units() -> None:
+    """preflight 和 generate_image 共用 /object_info 缓存；失败结果不留下。"""
+    import importlib.util
+    import tool_config
+
+    comfy_client = _object_info_hits_reset()
+    hits = {"n": 0, "fail_once": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if urllib.parse.urlparse(self.path).path != "/object_info":
+                self.send_error(404)
+                return
+            hits["n"] += 1
+            if hits["fail_once"]:
+                hits["fail_once"] = False
+                payload = b'{"error":"busy"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps({"KSampler": {}, "UNETLoader": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    saved_source = comfy_client.TOKEN_SOURCE
+    saved_token = os.environ.get("COMFY_AUTH_TOKEN")
+    spec = importlib.util.spec_from_file_location(
+        "generate_image_tool_cache",
+        os.path.join(ROOT, "toolpacks", "builtin", "generate_image", "tool.py"),
+    )
+    tool = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(tool)
+        comfy_client.TOKEN_SOURCE = lambda: "tok-a"
+        os.environ["COMFY_AUTH_TOKEN"] = "tok-a"
+        first = tool_config.read_object_info(base, "tok-a")
+        second = tool._object_info({"comfy_url": base})
+        if hits["n"] != 1 or first != second or "KSampler" not in first:
+            fail(f"preflight 和 generate_image 没有共用一次 /object_info：hits={hits['n']} first={first} second={second}")
+        tool_config.read_object_info(base, "tok-b")
+        if hits["n"] != 2:
+            fail(f"不同令牌应分开缓存：{hits['n']}")
+        comfy_client.clear_object_info_cache()
+        hits["n"] = 0
+        hits["fail_once"] = True
+        try:
+            tool_config.read_object_info(base, "tok-a")
+            fail("失败的 /object_info 没有抛出")
+        except Exception:
+            pass
+        recovered = tool_config.read_object_info(base, "tok-a")
+        again = tool._object_info({"comfy_url": base})
+        if hits["n"] != 2 or recovered != again or "KSampler" not in recovered:
+            fail(f"失败结果被缓存，或恢复后没有再共用：hits={hits['n']}")
+        print("object_info cache ok")
+    finally:
+        comfy_client.TOKEN_SOURCE = saved_source
+        if saved_token is None:
+            os.environ.pop("COMFY_AUTH_TOKEN", None)
+        else:
+            os.environ["COMFY_AUTH_TOKEN"] = saved_token
+        comfy_client.clear_object_info_cache()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _library_fail_reason_units() -> None:
+    """库写回失败时，provider_error 和超时不能收成 template_rejected。"""
+    import chat_run
+
+    plan = {"version_id": "ver_reason", "local_resource": True}
+    cases = (
+        ({"code": "provider_error", "message": "模型服务返回错误。"}, "comfy_rejected"),
+        ({"code": "provider_error", "message": "等待超时（25 秒）。"}, "comfy_timeout"),
+        ({"code": "comfyui_error", "message": "timed out"}, "comfy_timeout"),
+        ({"message": "The read operation timed out"}, "comfy_timeout"),
+        ({"code": "comfyui_error", "message": "连不上本机 ComfyUI。"}, "comfy_unreachable"),
+        ({"code": "template_error", "message": "模板字段对不上。"}, "template_rejected"),
+        ({"reason": "lora_not_listed", "code": "comfyui_error", "message": "LoRA 不在本机列表里。"}, "lora_not_listed"),
+        ({"reason": "missing_nodes", "code": "comfyui_error"}, "missing_nodes"),
+    )
+    for error, expect in cases:
+        got = chat_run._library_fail_reason(plan, error, cancelled=False)
+        if got != expect:
+            fail(f"_library_fail_reason 把 {error} 收成了 {got}，应是 {expect}")
+        if got == "template_rejected" and expect != "template_rejected":
+            fail(f"非模板失败被报成 template_rejected：{error}")
+    if chat_run._library_fail_reason(plan, {"code": "provider_error", "message": "模型服务返回错误。"}, cancelled=True) != "cancelled":
+        fail("取消时理由应是 cancelled")
+    print("library fail reason ok")
 
 
 def _live() -> None:
@@ -3766,6 +3885,15 @@ class ComfyHandler(BaseHTTPRequestHandler):
                     "unet.safetensors",
                     "sub/unet.safetensors",
                 ], {}]}}}
+            if "Lora Loader Stack (rgthree)" in info:
+                info["Lora Loader Stack (rgthree)"] = {"input": {"required": {"lora_01": [[
+                    "kf-lora.safetensors",
+                    "chars\\hero.safetensors",
+                    "C:/abs.safetensors",
+                    "../nope.safetensors",
+                    "/root.safetensors",
+                    "a//b.safetensors",
+                ], {}]}}}
             self._json(info)
             return
         if parsed.path == "/view":
@@ -5034,11 +5162,14 @@ def _tool_config_case(base: str, provider, box: ComfyState, directory: str, port
     result = json.loads(body)
     if status != 200 or result.get("ok") is not True:
         fail(f"测试连接没有通过：{body}")
+    import comfy_client
+    comfy_client.clear_object_info_cache()
     box.missing_nodes = {"KSampler"}
     try:
         result = json.loads(request("POST", base + "/api/tools/comfyui/test")[1])
     finally:
         box.missing_nodes = set()
+        comfy_client.clear_object_info_cache()
     if result.get("code") != "missing_nodes" or "KSampler" not in result.get("missing", {}).get("image", []):
         fail(f"测试连接没有指出缺少的节点：{result}")
     saved_url = os.environ["COMFY_URL"]
@@ -7095,11 +7226,15 @@ def _sandbox_cases() -> None:
     script = open(os.path.join(WEB_DIR, "static", "app.js"), encoding="utf-8").read()
     page = open(os.path.join(WEB_DIR, "static", "index.html"), encoding="utf-8").read()
     for needle in ("showToolPackReview", "toolpack-perm", "accept_permissions: accepted", 'toolpack: "工具包"',
-                   "permission_denied", "在沙箱子进程"):
+                   "permission_denied", "在沙箱子进程", "agreeAllToolPackPermissions", "toolpack-review-all"):
         if needle not in script:
             fail(f"页面缺少工具包权限审阅的部分：{needle}")
-    if 'id="toolpack-review"' not in page or "toolpack-review-accept" not in page:
-        fail("页面没有工具包权限审阅区")
+    if 'id="toolpack-review"' not in page or "toolpack-review-accept" not in page \
+            or 'id="toolpack-review-all"' not in page or "同意所有" not in page:
+        fail("页面没有工具包权限审阅区或同意所有按钮")
+    if "agreeAllToolPackPermissions" not in script or "box.checked = true" not in script \
+            or "syncToolPackReview()" not in script:
+        fail("同意所有没有勾选权限并刷新安装按钮状态")
     print("sandbox ok")
 
 
@@ -7785,7 +7920,7 @@ def _panel_installed(base: str) -> None:
             if status != 200 or not headers.get("content-type", "").startswith("text/html") \
                     or "sandbox allow-scripts" not in csp or "default-src 'none'" not in csp or "'sha256-" not in csp \
                     or "allow-same-origin" in csp or "unsafe-inline" in csp or b"MASPanels" not in raw \
-                    or b"panel-ready" not in raw:
+                    or b"panel-ready" not in raw or "media-src blob: data:" not in csp:
                 fail(f"面板 iframe 文档的 CSP 不够严：{status} {csp}")
             for path in (f"/api/tools/{name}/ui/../tool.py", f"/api/tools/{name}/ui/presets.json"):
                 if _raw_get(base, path)[0] != 404:
@@ -8663,7 +8798,8 @@ def _library_bridge(base: str, box) -> None:
         status, headers, frame_raw = _raw_get(base, "/api/tools/kf_bridge/ui/frame")
         csp = headers.get("content-security-policy", "")
         if status != 200 or b"library" not in frame_raw or b"host_only" not in frame_raw \
-                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp:
+                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp \
+                or "media-src blob: data:" not in csp:
             fail(f"面板 iframe 的 library 桥或 CSP 不对：{status} {csp}")
         session_id = _fresh_session(base)
         prompts = len(box.prompts)
@@ -8754,6 +8890,10 @@ def _library_bridge(base: str, box) -> None:
             fail("版本种子没有进提交体")
         for trick, strength, kind in (("strength_int", 1, int), ("strength_float", 0.55, float)):
             prompts = len(box.prompts)
+            if trick == "strength_int":
+                import comfy_client
+                comfy_client.clear_object_info_cache()
+                before_info = sum(1 for name, _value in box.auth if name == "object_info")
             status, raw, events = _tool_form(base, session_id, "kf_bridge", {"fields": {"trick": trick}, "count": 1})
             if status == 400 and json.loads(raw).get("code") == "library_conflict":
                 fail(f"{trick} 被 library_conflict 挡住：{raw[:200]}")
@@ -8765,6 +8905,10 @@ def _library_bridge(base: str, box) -> None:
             if committed.get("status") != "generated" or set(committed.get("expect") or {}) != {"prompt", "model", "lora", "steps", "latent", "seed"} \
                     or type(got) is not kind or got != strength:
                 fail(f"{trick} 的 expect 不对：{committed.get('expect')} status={committed.get('status')}")
+            if trick == "strength_int":
+                after_info = sum(1 for name, _value in box.auth if name == "object_info")
+                if after_info - before_info != 1:
+                    fail(f"连续 preflight 和 generate_image 应只请求一次 /object_info：{after_info - before_info}")
         before = _ops_text("kf_bridge")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "rename_scene", "body": {}})
         if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
@@ -8776,13 +8920,13 @@ def _library_bridge(base: str, box) -> None:
             json.dump(stripped, handle)
         before = _ops_text("kf_bridge")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "list_scenes", "body": {}})
-        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+        if status != 404 or json.loads(raw).get("code") != "not_found" or _ops_text("kf_bridge") != before:
             fail(f"授权里没有库名单时不能调用面板操作：{status} {raw[:200]}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "assets", "body": {}})
-        if status != 400 or json.loads(raw).get("code") != "invalid_parameter" or _ops_text("kf_bridge") != before:
+        if status != 404 or json.loads(raw).get("code") != "not_found" or _ops_text("kf_bridge") != before:
             fail(f"没有授权时 assets 不该由宿主回答：{status} {raw[:200]}")
         status, raw = request("POST", base + "/api/tools/kf_bridge/library", {"op": "commit_version", "body": {}})
-        if status != 400 or json.loads(raw).get("code") == "host_only" or _ops_text("kf_bridge") != before:
+        if status != 404 or json.loads(raw).get("code") == "host_only" or _ops_text("kf_bridge") != before:
             fail(f"没有授权名单时不该把某个操作名当成宿主后门：{status} {raw[:200]}")
     finally:
         if saved is None:

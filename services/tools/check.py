@@ -177,6 +177,8 @@ def self_check() -> None:
     _check_scene_video_queue_order()
     _check_scene_video_cancel()
     _check_scene_video_cancel_recovery()
+    _check_issue_189()
+    _check_object_info_cache()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -418,6 +420,12 @@ def _check_keyframe_workflow() -> None:
                 "C:/no.safetensors",
                 "../nope.safetensors",
             ], {}]}}},
+            "Lora Loader Stack (rgthree)": {"input": {"required": {"lora_01": [[
+                "lora-a.safetensors",
+                "chars\\hero.safetensors",
+                "C:/no.safetensors",
+                "../nope.safetensors",
+            ], {}]}}},
         }
 
     comfy_client.ComfyClient.submit = submit
@@ -452,9 +460,9 @@ def _check_keyframe_workflow() -> None:
         if template_fill.read_back(sent, fields, "seed") != 196809915860554:
             comfy_poc.fail("大于 2**31-1 的版本种子没有写进提交体")
         if template_fill.read_back(sent, fields, "lora_strength_model") != 0.55:
-            comfy_poc.fail("strength_model 不是 0.55")
-        if sent["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
-            comfy_poc.fail("strength_clip 被改了")
+            comfy_poc.fail("strength_01 不是 0.55")
+        if sent["17"]["inputs"]["lora_01"] != "lora-a.safetensors" or sent["17"]["inputs"]["lora_02"] != "None":
+            comfy_poc.fail(f"单条 LoRA 没有写进 stack：{sent['17']['inputs']}")
         if template_fill.read_back(sent, fields, "unet_name") != "unet-a.safetensors":
             comfy_poc.fail("unet 没有按 /object_info 里的名字写入")
         off = dict(generation, lora={"mode": "off"}, model={"mode": "inherit"}, seed=3, steps=None)
@@ -463,12 +471,46 @@ def _check_keyframe_workflow() -> None:
         if len(captured) != 1:
             comfy_poc.fail("关闭 LoRA 没有提交")
         closed = captured[0]
-        if template_fill.read_back(closed, fields, "lora_strength_model") != 0:
-            comfy_poc.fail("lora.mode=off 没有把 strength_model 写成 0")
-        if template_fill.read_back(closed, fields, "lora_name") != template_fill.read_back(template, fields, "lora_name"):
-            comfy_poc.fail("lora.mode=off 改了 lora_name")
-        if closed["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
-            comfy_poc.fail("lora.mode=off 改了 strength_clip")
+        if closed["17"]["inputs"]["lora_01"] != "None" or closed["17"]["inputs"]["lora_02"] != "None":
+            comfy_poc.fail(f"lora.mode=off 没有关掉 stack 槽：{closed['17']['inputs']}")
+        inherit = dict(generation, lora={"mode": "inherit"}, model={"mode": "inherit"}, seed=3, steps=None)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": inherit})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != template["17"]["inputs"]["lora_01"]:
+            comfy_poc.fail("lora.mode=inherit 改了模板 LoRA")
+        stacked = dict(generation, lora={"mode": "inherit"}, lora_stack=[
+            {"name": "lora-a.safetensors", "strength": 0.4, "enabled": True},
+            {"name": "chars/hero.safetensors", "strength": 0.8, "enabled": True},
+            {"name": "lora-a.safetensors", "strength": 1, "enabled": False},
+        ])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": stacked})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "lora-a.safetensors" \
+                or captured[0]["17"]["inputs"]["strength_01"] != 0.4 \
+                or captured[0]["17"]["inputs"]["lora_02"] != "chars\\hero.safetensors" \
+                or captured[0]["17"]["inputs"]["lora_03"] != "None":
+            comfy_poc.fail(f"多条 lora_stack 没有写进 stack：{captured}")
+        ten = dict(generation, lora={"mode": "inherit"}, lora_stack=[
+            {"name": "lora-a.safetensors", "strength": 1, "enabled": True} for _ in range(10)
+        ])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": ten})
+        if len(captured) != 1:
+            comfy_poc.fail("10 条 lora_stack 没有提交")
+        filled = [
+            node["inputs"].get(f"lora_{index:02d}")
+            for node in captured[0].values()
+            if isinstance(node, dict) and node.get("class_type") == "Lora Loader Stack (rgthree)"
+            for index in range(1, 5)
+            if node["inputs"].get(f"lora_{index:02d}") not in (None, "None")
+        ]
+        if len(filled) != 10:
+            comfy_poc.fail(f"10 条 LoRA 没有全部写入：{filled}")
+        empty = dict(generation, lora={"mode": "inherit"}, lora_stack=[])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": empty})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "None":
+            comfy_poc.fail("0 条 lora_stack 没有关掉模板 LoRA")
         captured.clear()
         too_big = dict(generation, seed=2**53)
         blocked = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": too_big})
@@ -483,7 +525,7 @@ def _check_keyframe_workflow() -> None:
         for stored in ("chars/hero.safetensors", "chars\\hero.safetensors"):
             nested = dict(generation, lora={"mode": "set", "name": stored, "strength": 0.55})
             call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
-            if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars\\hero.safetensors":
+            if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "chars\\hero.safetensors":
                 comfy_poc.fail(f"列表是反斜杠时没有提交原始名：{stored} {captured}")
             captured.clear()
         slash_only = {
@@ -4004,11 +4046,12 @@ def _check_issue_154() -> None:
         preview = video_tasks.task_preview("preview_tool", task["id"])
         public = video_tasks.get("preview_tool", task["id"])
         text = json.dumps({"preview": preview, "public": public}, ensure_ascii=False)
-        if preview.get("preview") != "video" or preview.get("host_preview") is not True \
-                or not str(preview.get("data_url") or "").startswith("data:video/mp4;base64,") \
-                or preview.get("media") != "video/mp4" or "output_name" in public or "data_url" in public \
+        if preview.get("preview") != "video" or preview.get("stream") is not True \
+                or preview.get("media") != "video/mp4" or preview.get("bytes") != len(b"mp4-bytes") \
+                or preview.get("stream_url") != "/api/tools/preview_tool/task-preview/" + task["id"] \
+                or "data_url" in preview or "output_name" in public or "data_url" in public \
                 or out in text or "clip.mp4" in json.dumps(public):
-            comfy_poc.fail(f"成片预览带了路径或没有像素：{text[:400]}")
+            comfy_poc.fail(f"成片预览带了路径或没有流式元数据：{text[:400]}")
         saved_has = protocol._has_resource
         protocol._has_resource = lambda _caller, kind: kind == "video_task_pack"
         try:
@@ -4017,7 +4060,8 @@ def _check_issue_154() -> None:
             })
         finally:
             protocol._has_resource = saved_has
-        if fulfilled.get("data_url") != preview["data_url"] or "path" in fulfilled:
+        if fulfilled.get("stream_url") != preview["stream_url"] or fulfilled.get("stream") is not True \
+                or "path" in fulfilled or "data_url" in fulfilled:
             comfy_poc.fail(f"资源信封没有交回预览：{list(fulfilled)}")
         video_tasks.delete("preview_tool", task["id"])
         if not os.path.isfile(os.path.join(out, "clip.mp4")):
@@ -4238,8 +4282,8 @@ def _check_tela_host() -> None:
                 or out_dir in result_text or result_body.get("failure_reason"):
             comfy_poc.fail(f"读结果不应该带预览字节或路径：{result_body}")
         preview = video_tasks.task_preview("scene_video", task_id)
-        if not str(preview.get("data_url") or "").startswith("data:video/"):
-            comfy_poc.fail(f"成品进入授权目录后没有 data:video 预览：{preview}")
+        if preview.get("stream") is not True or not str(preview.get("stream_url") or "").startswith("/api/tools/scene_video/task-preview/"):
+            comfy_poc.fail(f"成品进入授权目录后没有流式预览：{preview}")
         if secret_text in json.dumps(output_grant.audit_log(), ensure_ascii=False) or out_dir in json.dumps(output_grant.audit_log()):
             comfy_poc.fail("审计里出现了文案或路径")
         bad = _tela_body(ver, vs, grant, seed=1, adult=False)
@@ -4470,7 +4514,7 @@ def _check_scene_video_queue_order() -> None:
         if sorted(noted) != products:
             comfy_poc.fail(f"tela 没有记下实际成品文件名：{noted} {products}")
         preview = video_tasks.task_preview(owner, tela_ids[1])
-        if not str(preview.get("data_url") or "").startswith("data:video/"):
+        if preview.get("stream") is not True or "data_url" in preview:
             comfy_poc.fail(f"预览没有找到带序号的成品：{preview}")
 
         fail_state = os.path.join(root, "fail-continue.json")
@@ -5270,6 +5314,430 @@ def _write_fake_tela(root: str, name: str, record_path: str, *, fail: bool) -> s
         handle.write(script)
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
     return path
+
+
+def _stack_graph(slots: int = 4, extra_nodes: int = 0) -> dict:
+    inputs = {"model": ["1", 0], "clip": ["2", 0]}
+    for index in range(1, slots + 1):
+        inputs[f"lora_{index:02d}"] = "None"
+        inputs[f"strength_{index:02d}"] = 1
+    graph = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "base-unet.safetensors"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "clip.safetensors"}},
+        "3": {"class_type": "Lora Loader Stack (rgthree)", "inputs": inputs},
+        "4": {"class_type": "MiniMaxH3Director", "inputs": {"model": ["3", 0], "clip": ["3", 1]}},
+        "5": {"class_type": "DaSiWa_SeedControl", "inputs": {"seed_value": 1}},
+    }
+    previous = "3"
+    next_id = 6
+    for _ in range(extra_nodes):
+        node_id = str(next_id)
+        extra = {"model": [previous, 0], "clip": [previous, 1]}
+        for index in range(1, slots + 1):
+            extra[f"lora_{index:02d}"] = "None"
+            extra[f"strength_{index:02d}"] = 1
+        graph[node_id] = {"class_type": "Lora Loader Stack (rgthree)", "inputs": extra}
+        graph["4"]["inputs"]["model"] = [node_id, 0]
+        graph["4"]["inputs"]["clip"] = [node_id, 1]
+        previous = node_id
+        next_id += 1
+    return graph
+
+
+def _check_issue_189() -> None:
+    """LoRA stack 注入、tela 参数、公开视图和大于 6 MiB 的流式预览。"""
+    import http.client
+    import shutil
+    import tempfile
+    import threading
+
+    from services.tools import lora_stack, output_grant, protocol, sandbox, tela_run, video_tasks
+    from services.tools.video_host import VideoError
+
+    try:
+        lora_stack.normalize_lora_stack([{"name": f"a{i}.safetensors", "strength": 1} for i in range(11)])
+        comfy_poc.fail("超过 10 条的 LoRA stack 没有被拒绝")
+    except VideoError:
+        pass
+    try:
+        lora_stack.normalize_lora_stack([{"name": "../escape.safetensors", "strength": 1}])
+        comfy_poc.fail("路径穿越的 LoRA 名没有被拒绝")
+    except VideoError:
+        pass
+    kept = lora_stack.normalize_lora_stack([
+        {"name": "chars\\hero.safetensors", "strength": 0.55},
+        {"name": "off.safetensors", "strength": 1, "enabled": False},
+    ])
+    if kept[0] != {"name": "chars/hero.safetensors", "strength": 0.55, "enabled": True} \
+            or kept[1]["enabled"] is not False:
+        comfy_poc.fail(f"LoRA stack 规范化不对：{kept}")
+
+    graph = _stack_graph()
+    injected = lora_stack.apply_lora_stack(graph, [
+        {"name": "one.safetensors", "strength": 0.8, "enabled": True},
+        {"name": "skip.safetensors", "strength": 1, "enabled": False},
+        {"name": "two.safetensors", "strength": 1.2, "enabled": True},
+        {"name": "three.safetensors", "strength": 1, "enabled": True},
+        {"name": "four.safetensors", "strength": 0.4, "enabled": True},
+        {"name": "five.safetensors", "strength": 0.6, "enabled": True},
+    ])
+    first = injected["3"]["inputs"]
+    if first.get("lora_01") != "one.safetensors" or first.get("strength_01") != 0.8 \
+            or first.get("lora_02") != "two.safetensors" or first.get("lora_04") != "four.safetensors":
+        comfy_poc.fail(f"第一条 stack 没有按启用顺序写入：{first}")
+    chained = [node for node in injected.values() if node.get("class_type") == lora_stack.STACK_CLASS]
+    if len(chained) < 2 or chained[-1]["inputs"].get("lora_01") != "five.safetensors":
+        comfy_poc.fail(f"槽位不够时没有安全串接：{injected}")
+    if injected["4"]["inputs"].get("model") == ["3", 0]:
+        comfy_poc.fail("串接后 Director 仍指向旧的 stack 节点")
+    if injected["5"]["inputs"].get("seed_value") != 1 or graph["3"]["inputs"]["lora_01"] != "None":
+        comfy_poc.fail("注入改了种子节点或原图")
+    ten = [{"name": f"n{i}.safetensors", "strength": 1, "enabled": True} for i in range(10)]
+    filled = lora_stack.apply_lora_stack(_stack_graph(), ten)
+    names = []
+    for node in filled.values():
+        if node.get("class_type") != lora_stack.STACK_CLASS:
+            continue
+        for index in range(1, 5):
+            value = node["inputs"].get(f"lora_{index:02d}")
+            if value and value != "None":
+                names.append(value)
+    if names != [item["name"] for item in ten]:
+        comfy_poc.fail(f"10 条 LoRA 没有全部写入：{names}")
+
+    root = tempfile.mkdtemp(prefix="issue-189-")
+    data = os.path.join(root, "data")
+    out = os.path.join(root, "out")
+    loras = os.path.join(root, "loras")
+    os.makedirs(data)
+    os.makedirs(out)
+    os.makedirs(loras)
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = data
+    video_tasks.reset_for_tests()
+    tela_run.reset_for_tests()
+    try:
+        with open(os.path.join(loras, "hero.safetensors"), "wb") as handle:
+            handle.write(b"lora")
+        os.environ["MAS_LORA_DIR"] = loras
+        argv = tela_run.build_argv(
+            {
+                "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                "lora_stack": [
+                    {"name": "hero.safetensors", "strength": 0.75, "enabled": True},
+                    {"name": "skip.safetensors", "strength": 1, "enabled": False},
+                ],
+            },
+            {
+                "executable": os.path.join(root, "tela"),
+                "checkpoint": os.path.join(root, "diffusion_models", "base.safetensors"),
+                "text_encoder": os.path.join(root, "text"),
+                "ffmpeg": os.path.join(root, "ffmpeg"),
+            },
+            prompt_file=os.path.join(root, "prompt.txt"),
+            ref_files=[],
+            output_path=os.path.join(out, "clip.mp4"),
+        )
+        if argv.count("--lora") != 1 or not argv[argv.index("--lora") + 1].endswith("hero.safetensors:0.75:branch") \
+                or "skip.safetensors" in " ".join(argv) or "D:\\tela" in " ".join(argv):
+            comfy_poc.fail(f"tela LoRA 参数不对：{argv}")
+        try:
+            tela_run.build_argv(
+                {
+                    "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                    "lora_stack": [{"name": "../hero.safetensors", "strength": 1, "enabled": True}],
+                },
+                {
+                    "executable": os.path.join(root, "tela"),
+                    "checkpoint": os.path.join(root, "base.safetensors"),
+                    "text_encoder": os.path.join(root, "text"),
+                    "ffmpeg": os.path.join(root, "ffmpeg"),
+                },
+                prompt_file=os.path.join(root, "prompt.txt"),
+                ref_files=[],
+                output_path=os.path.join(out, "clip.mp4"),
+            )
+            comfy_poc.fail("tela 接受了穿越 LoRA 目录的名字")
+        except VideoError:
+            pass
+        nested_root = os.path.join(root, "models")
+        nested_ckpt = os.path.join(nested_root, "diffusion_models", "DaSiWa", "model.safetensors")
+        nested_loras = os.path.join(nested_root, "loras", "minimaxh3")
+        os.makedirs(os.path.dirname(nested_ckpt))
+        os.makedirs(nested_loras)
+        with open(nested_ckpt, "wb") as handle:
+            handle.write(b"ckpt")
+        with open(os.path.join(nested_loras, "foo.safetensors"), "wb") as handle:
+            handle.write(b"lora")
+        os.environ.pop("MAS_LORA_DIR", None)
+        found = tela_run.lora_directory({
+            "checkpoint": nested_ckpt,
+            "executable": os.path.join(root, "tela"),
+            "text_encoder": os.path.join(root, "text"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        if found != os.path.realpath(os.path.join(nested_root, "loras")):
+            comfy_poc.fail(f"嵌套 checkpoint 没有向上找到 models/loras：{found}")
+        nested_argv = tela_run.build_argv(
+            {
+                "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                "lora_stack": [{"name": "minimaxh3/foo.safetensors", "strength": 0.8, "enabled": True}],
+            },
+            {
+                "executable": os.path.join(root, "tela"),
+                "checkpoint": nested_ckpt,
+                "text_encoder": os.path.join(root, "text"),
+                "ffmpeg": os.path.join(root, "ffmpeg"),
+            },
+            prompt_file=os.path.join(root, "prompt.txt"),
+            ref_files=[],
+            output_path=os.path.join(out, "clip.mp4"),
+        )
+        nested_flag = nested_argv[nested_argv.index("--lora") + 1]
+        if not nested_flag.endswith("foo.safetensors:0.8:branch") or "minimaxh3" not in nested_flag.replace("\\", "/"):
+            comfy_poc.fail(f"带子目录的 LoRA 没有解析进 tela 参数：{nested_argv}")
+        missing_root = os.path.join(root, "no-loras")
+        missing_ckpt = os.path.join(missing_root, "diffusion_models", "DaSiWa", "model.safetensors")
+        os.makedirs(os.path.dirname(missing_ckpt))
+        with open(missing_ckpt, "wb") as handle:
+            handle.write(b"ckpt")
+        try:
+            tela_run.build_argv(
+                {
+                    "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                    "lora_stack": [{"name": "minimaxh3/foo.safetensors", "strength": 1, "enabled": True}],
+                },
+                {
+                    "executable": os.path.join(root, "tela"),
+                    "checkpoint": missing_ckpt,
+                    "text_encoder": os.path.join(root, "text"),
+                    "ffmpeg": os.path.join(root, "ffmpeg"),
+                },
+                prompt_file=os.path.join(root, "prompt.txt"),
+                ref_files=[],
+                output_path=os.path.join(out, "clip.mp4"),
+            )
+            comfy_poc.fail("缺少 LoRA 目录时仍拼出了 tela 参数")
+        except VideoError as exc:
+            if exc.code != "lora_not_listed":
+                comfy_poc.fail(f"缺少 LoRA 目录时错误码被收成了 {exc.code}")
+        kept = VideoError("lora_not_listed", "宿主还没有配置 LoRA 目录。")
+        if kept.code != "lora_not_listed":
+            comfy_poc.fail(f"VideoError 吞掉了 lora_not_listed：{kept.code}")
+        os.environ["MAS_LORA_DIR"] = loras
+
+        graph_path = os.path.join(root, "graph.json")
+        with open(graph_path, "w", encoding="utf-8") as handle:
+            json.dump(_stack_graph(), handle)
+        store = output_grant.grants()
+        output_grant_id = store.grant_directory(out)
+        graph_grant = store.grant_api_graph(graph_path)
+        task = video_tasks.create("scene_video", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "output_grant": output_grant_id,
+            "graph_grant": graph_grant,
+            "lora_stack": [{"name": "hero.safetensors", "strength": 0.9, "enabled": True}],
+        })
+        public = video_tasks.get("scene_video", task["id"])
+        dumped = json.dumps(public, ensure_ascii=False)
+        if public.get("lora_stack") != [{"name": "hero.safetensors", "strength": 0.9, "enabled": True}] \
+                or public.get("model_name") != "base-unet.safetensors" \
+                or public.get("graph_display_name") != "graph.json" \
+                or "backend" in public and public.get("backend") not in (None, "comfyui") \
+                or root in dumped or loras in dumped or "\\" in (public.get("model_name") or ""):
+            comfy_poc.fail(f"公开视图没有安全的 model_name / lora_stack：{public}")
+
+        tela_run.set_locations_for_tests({
+            "executable": os.path.join(root, "tela"),
+            "checkpoint": os.path.join(root, "weights", "tela-base.safetensors"),
+            "text_encoder": os.path.join(root, "text"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        saved_grant = protocol.require_tela_grant
+        protocol.require_tela_grant = lambda *_args, **_kwargs: None
+        try:
+            tela_task = video_tasks.create("scene_video", {
+                "backend": "tela_video",
+                "image_handles": ["ver_" + "ab" * 16],
+                "image_ratings": ["general"],
+                "segment_handle": "vs_" + "cd" * 16,
+                "segment_rating": "general",
+                "output_grant": output_grant_id,
+                "duration_sec": 8,
+                "fps": 24,
+                "size": "672x992",
+                "steps": 20,
+                "seed": 3,
+                "lora_stack": [{"name": "hero.safetensors", "strength": 1, "enabled": True}],
+            })
+        finally:
+            protocol.require_tela_grant = saved_grant
+        tela_public = video_tasks.get("scene_video", tela_task["id"])
+        if tela_public.get("model_name") != "tela-base.safetensors" \
+                or tela_public.get("lora_stack") != [{"name": "hero.safetensors", "strength": 1, "enabled": True}] \
+                or tela_public.get("backend") != "tela_video" \
+                or root in json.dumps(tela_public):
+            comfy_poc.fail(f"tela 公开视图不对：{tela_public}")
+
+        video_tasks.mark_status("scene_video", task["id"], "done")
+        big = os.path.join(out, "clip.mp4")
+        payload = b"m" * (6 * 1024 * 1024 + 64)
+        with open(big, "wb") as handle:
+            handle.write(payload)
+        video_tasks.note_output_name("scene_video", task["id"], "clip.mp4")
+        preview = video_tasks.task_preview("scene_video", task["id"])
+        if preview.get("stream") is not True or preview.get("bytes") != len(payload) \
+                or preview.get("stream_url") != "/api/tools/scene_video/task-preview/" + task["id"] \
+                or "data_url" in preview or out in json.dumps(preview):
+            comfy_poc.fail(f"大于 6 MiB 的成片没有走流式预览：{preview}")
+        huge = os.path.join(out, "huge.mp4")
+        with open(huge, "wb") as handle:
+            handle.truncate(256 * 1024 * 1024 + 1)
+        video_tasks.note_output_name("scene_video", task["id"], "huge.mp4")
+        try:
+            video_tasks.task_preview("scene_video", task["id"])
+            comfy_poc.fail("超过 256 MiB 的成片仍给出了预览")
+        except VideoError as exc:
+            if exc.code != "preview_unavailable":
+                comfy_poc.fail(f"超限预览错误码不对：{exc.code}")
+        video_tasks.note_output_name("scene_video", task["id"], "clip.mp4")
+
+        web_dir = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web")
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server
+
+        class _Pack:
+            def effective(self):
+                return {"ui"}
+
+        from services import telemetry
+
+        saved_telemetry = telemetry.path()
+        app = server.App(data, timeout_sec=5)
+        httpd = server.make_httpd(app, port=0)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        saved_pack = server._library_pack
+        saved_has = protocol._has_resource
+        server._library_pack = lambda _name: _Pack()
+        protocol._has_resource = lambda _caller, kind: kind == "video_task_pack"
+        try:
+            port = httpd.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", f"/api/tools/scene_video/task-preview/{task['id']}")
+            response = conn.getresponse()
+            body = response.read()
+            if response.status != 200 or body != payload or response.getheader("Accept-Ranges") != "bytes":
+                comfy_poc.fail(f"整文件预览路由不对：{response.status} {len(body)}")
+            conn.close()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET", f"/api/tools/scene_video/task-preview/{task['id']}",
+                headers={"Range": "bytes=0-15"},
+            )
+            response = conn.getresponse()
+            ranged = response.read()
+            if response.status != 206 or ranged != payload[:16] \
+                    or response.getheader("Content-Range") != f"bytes 0-15/{len(payload)}":
+                comfy_poc.fail(f"Range 预览不对：{response.status} {response.getheader('Content-Range')} {len(ranged)}")
+            conn.close()
+        finally:
+            server._library_pack = saved_pack
+            protocol._has_resource = saved_has
+            httpd.shutdown()
+            httpd.server_close()
+            telemetry.configure(saved_telemetry)
+    finally:
+        os.environ.pop("MAS_LORA_DIR", None)
+        tela_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("issue 189 host ok")
+
+
+def _check_object_info_cache() -> None:
+    """同一地址和令牌的 /object_info 成功结果短时共用；失败不缓存。"""
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    hits = {"n": 0, "fail_once": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if urllib.parse.urlparse(self.path).path != "/object_info":
+                self.send_error(404)
+                return
+            hits["n"] += 1
+            if hits["fail_once"]:
+                hits["fail_once"] = False
+                payload = b'{"error":"busy"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps({"KSampler": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    comfy_client.clear_object_info_cache()
+    try:
+        first = comfy_client.ComfyClient(base, token="tok-a")
+        second = comfy_client.ComfyClient(base, token="tok-a")
+        try:
+            info_a = first.object_info()
+            info_b = second.object_info()
+        finally:
+            first.close()
+            second.close()
+        if hits["n"] != 1 or info_a != info_b or "KSampler" not in info_a:
+            comfy_poc.fail(f"/object_info 缓存没有命中：hits={hits['n']}")
+        other = comfy_client.ComfyClient(base, token="tok-b")
+        try:
+            other.object_info()
+        finally:
+            other.close()
+        if hits["n"] != 2:
+            comfy_poc.fail(f"不同令牌应分开请求 /object_info：{hits['n']}")
+        comfy_client.clear_object_info_cache()
+        hits["n"] = 0
+        hits["fail_once"] = True
+        failed = comfy_client.ComfyClient(base, token="tok-a")
+        try:
+            try:
+                failed.object_info()
+                comfy_poc.fail("失败的 /object_info 没有抛出")
+            except comfy_poc.ComfyFailure:
+                pass
+            recovered = failed.object_info()
+        finally:
+            failed.close()
+        if hits["n"] != 2 or "KSampler" not in recovered:
+            comfy_poc.fail(f"失败的 /object_info 被缓存了：hits={hits['n']}")
+    finally:
+        comfy_client.clear_object_info_cache()
+        httpd.shutdown()
+        httpd.server_close()
+    print("object_info cache ok")
 
 
 def main() -> None:

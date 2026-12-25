@@ -24,7 +24,7 @@ _lock = threading.Lock()
 _by_root: dict[str, "HostGrants"] = {}
 
 # 审计只留这些字段。不记路径、文案和像素。
-_AUDIT_FIELDS = ("kind", "op", "caller", "provider", "rating", "ok", "error_code", "handle_kind")
+_AUDIT_FIELDS = ("kind", "op", "caller", "provider", "rating", "ok", "error_code", "handle_kind", "bytes")
 _audit_log: list[dict] = []
 
 
@@ -44,6 +44,8 @@ def audit(kind: str, **fields) -> None:
         if isinstance(value, str) and value:
             entry[key] = value[:80]
         elif isinstance(value, bool):
+            entry[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             entry[key] = value
     _audit_log.append(entry)
     if len(_audit_log) > 200:

@@ -1,84 +1,118 @@
 {
   "1": {
-    "class_type": "UNETLoader",
     "inputs": {
       "unet_name": "DasiwaKrea2TurboRaw_cutedisasterV2Turbo_fp8.safetensors",
       "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
     }
   },
   "2": {
-    "class_type": "CLIPLoader",
     "inputs": {
-      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
-      "type": "krea2",
-      "device": "default"
-    }
-  },
-  "3": {
-    "class_type": "VAELoader",
-    "inputs": {
-      "vae_name": "qwen_image_vae.safetensors"
-    }
-  },
-  "4": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "text": "a red ceramic teapot on a wooden table, soft window light",
-      "clip": ["12", 1]
-    }
-  },
-  "6": {
-    "class_type": "EmptyLatentImage",
-    "inputs": {
-      "width": 1024,
-      "height": 1280,
-      "batch_size": 1
-    }
-  },
-  "7": {
-    "class_type": "KSampler",
-    "inputs": {
-      "seed": 196809915860554,
+      "seed": 143735980012145,
       "steps": 8,
       "cfg": 0.9,
       "sampler_name": "euler",
       "scheduler": "simple",
       "denoise": 1,
-      "model": ["12", 0],
-      "positive": ["4", 0],
-      "negative": ["11", 0],
-      "latent_image": ["6", 0]
+      "model": ["17", 0],
+      "positive": ["3", 0],
+      "negative": ["4", 0],
+      "latent_image": ["13", 0]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
     }
   },
-  "8": {
-    "class_type": "VAEDecode",
+  "3": {
     "inputs": {
-      "samples": ["7", 0],
-      "vae": ["3", 0]
+      "text": "a red ceramic teapot on a wooden table, soft window light",
+      "clip": ["17", 1]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "4": {
+    "inputs": {
+      "text": "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry, deformed, ugly, mutilated, out of frame, extra limbs, poorly drawn face, mutation, mutated hands, bad proportions, long body, disfigured, gross proportions, malformed limbs, overexposed, underexposed, monochrome, grayscale, cold skin tones, no warm accents, unbalanced colors",
+      "clip": ["17", 1]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "5": {
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
     }
   },
   "9": {
-    "class_type": "SaveImage",
     "inputs": {
-      "filename_prefix": "Krea2_turbo_int8",
-      "images": ["8", 0]
+      "samples": ["2", 0],
+      "vae": ["10", 0]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "10": {
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
     }
   },
   "11": {
-    "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "paizuri，pubic hair, sunny daylight, clean modern apartment, fingers only touching, mosaic, censored, extra limbs, futanari, mosaic，\nglans outside, glans visible, glans on nipple, shallow insertion, long shaft outside, empty hole, hole in right nipple, unused hole beside the shaft, silicone plug, dildo, toy, paizuri, between breasts, blowjob, oral, penis from chest, penis from pecs, futanari,glans outside, glans on lips, glans in front of mouth, shallow, tip only, not inserted",
-      "clip": ["12", 1]
+      "images": ["9", 0]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
     }
   },
-  "12": {
-    "class_type": "LoraLoader",
+  "13": {
     "inputs": {
-      "lora_name": "hina_krea2Turbo_lora_tqd_v4.0.safetensors",
-      "strength_model": 0.18,
-      "strength_clip": 1,
+      "width": 832,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "空Latent图像"
+    }
+  },
+  "17": {
+    "inputs": {
+      "lora_01": "krea2\\PornMaster_Flat_chest_&_Innie_pussy_krea2_V1.safetensors",
+      "strength_01": 0.77,
+      "lora_02": "genshin\\Anastasya_Feodorovna_Snezhnaya_Enhanced_krea2.safetensors",
+      "strength_02": 1,
+      "lora_03": "None",
+      "strength_03": 0.66,
+      "lora_04": "None",
+      "strength_04": 1,
       "model": ["1", 0],
-      "clip": ["2", 0]
+      "clip": ["5", 0]
+    },
+    "class_type": "Lora Loader Stack (rgthree)",
+    "_meta": {
+      "title": "Lora Loader Stack (rgthree)"
     }
   }
 }

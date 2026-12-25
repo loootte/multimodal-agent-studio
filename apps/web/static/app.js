@@ -2416,6 +2416,7 @@ document.querySelector("#tool-export").addEventListener("click", exportToolPack)
 document.querySelector("#tool-uninstall").addEventListener("click", uninstallToolPack);
 document.querySelector("#toolpack-install").addEventListener("click", installToolPack);
 document.querySelector("#toolpack-review-accept").addEventListener("click", acceptToolPack);
+document.querySelector("#toolpack-review-all").addEventListener("click", agreeAllToolPackPermissions);
 document.querySelector("#toolpack-review-cancel").addEventListener("click", closeToolPackReview);
 document.querySelector("#agent-install").addEventListener("click", installAgent);
 (() => {
@@ -2850,7 +2851,17 @@ function showToolPackReview(source, info) {
 
 function syncToolPackReview() {
   const boxes = [...document.querySelectorAll("#toolpack-review-perms .toolpack-perm")];
+  const agreeAll = document.querySelector("#toolpack-review-all");
+  agreeAll.hidden = boxes.length === 0;
+  agreeAll.disabled = boxes.length === 0 || boxes.every((box) => box.checked);
   document.querySelector("#toolpack-review-accept").disabled = !pendingToolPack || boxes.some((box) => !box.checked);
+}
+
+function agreeAllToolPackPermissions() {
+  const boxes = [...document.querySelectorAll("#toolpack-review-perms .toolpack-perm")];
+  if (!boxes.length) return;
+  for (const box of boxes) box.checked = true;
+  syncToolPackReview();
 }
 
 function closeToolPackReview() {

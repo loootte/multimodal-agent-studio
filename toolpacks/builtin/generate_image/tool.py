@@ -66,6 +66,7 @@ def _generation_error(tool: str, message: str, reason: str, code: str = "templat
 
 
 def _object_info(config: dict) -> dict:
+    # 和宿主 preflight 共用 comfy_client 的短时缓存，避免同一次出图连拉两遍 /object_info。
     client = comfy_client.ComfyClient(config["comfy_url"])
     try:
         return client.object_info()
@@ -91,14 +92,53 @@ def _apply_generation(tool: str, workflow: dict, fields: dict, generation: dict,
         flags["steps"] = 1
     model = generation["model"]
     lora = generation["lora"]
-    needs_info = model["mode"] == "set" or lora["mode"] == "set"
+    lora_stack = generation.get("lora_stack")
+    stack_on_workflow = any(
+        isinstance(node, dict) and node.get("class_type") == "Lora Loader Stack (rgthree)"
+        for node in workflow.values()
+    )
+    needs_info = model["mode"] == "set" or lora["mode"] == "set" or (
+        isinstance(lora_stack, list) and any(
+            isinstance(item, dict) and item.get("enabled") is not False for item in lora_stack
+        )
+    )
     info = None
     if needs_info:
         try:
             info = _object_info(config)
         except comfy_poc.ComfyFailure:
             return _generation_error(tool, "连不上本机 ComfyUI。", "comfy_unreachable", "comfyui_error")
-    if lora["mode"] == "off":
+    stack_request = None
+    if stack_on_workflow:
+        if isinstance(lora_stack, list):
+            stack_request = lora_stack
+        elif lora["mode"] == "off":
+            stack_request = []
+        elif lora["mode"] == "set":
+            stack_request = [{"name": lora.get("name"), "strength": lora.get("strength"), "enabled": True}]
+    if stack_request is not None:
+        from services.tools.lora_stack import apply_lora_stack
+        from services.tools.video_host import VideoError
+
+        try:
+            for item in stack_request:
+                if not isinstance(item, dict) or item.get("enabled") is False:
+                    continue
+                stored = item.get("name") if isinstance(item.get("name"), str) else ""
+                if not comfy_client.lora_workflow_name(info or {}, stored):
+                    return _generation_error(tool, "LoRA 不在本机列表里。", "lora_not_listed", "comfyui_error")
+            injected = apply_lora_stack(
+                workflow, stack_request,
+                workflow_name=lambda stored: comfy_client.lora_workflow_name(info or {}, stored),
+                allow_chain=True,
+            )
+        except VideoError as exc:
+            reason = "lora_slot_missing" if "槽" in exc.message else "template_rejected"
+            return _generation_error(tool, exc.message, reason, "template_error")
+        workflow.clear()
+        workflow.update(injected)
+        flags["lora"] = 1
+    elif lora["mode"] == "off":
         if "lora_strength_model" not in fields:
             return _generation_error(tool, "当前工作流没有 LoRA 槽。", "lora_slot_missing")
         comfy_poc.set_inputs(workflow, fields["lora_strength_model"], 0)
