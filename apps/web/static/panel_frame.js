@@ -14,6 +14,15 @@
   let mountFn = null;
   let started = false;
 
+  function attachFrameVideo(result, buffer) {
+    if (!(buffer instanceof ArrayBuffer) || !result || typeof result !== "object" || result.preview !== "video") {
+      return result;
+    }
+    const media = typeof result.media === "string" && result.media.startsWith("video/") ? result.media : "video/mp4";
+    const previewUrl = URL.createObjectURL(new Blob([buffer], { type: media }));
+    return { ...result, preview_url: previewUrl, data_url: previewUrl };
+  }
+
   function call(method, ...args) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
@@ -39,7 +48,7 @@
       const waiter = pending.get(data.id);
       pending.delete(data.id);
       if (data.ok) {
-        waiter.resolve(data.result);
+        waiter.resolve(attachFrameVideo(data.result, data.buffer));
       } else {
         const error = new Error((data.error && data.error.message) || "出错了。");
         error.code = data.error && data.error.code;

@@ -73,7 +73,7 @@ _LATENT_MAX = 2048
 _LATENT_MULTIPLE = 8
 _LATENT_PIXELS = 1_572_864
 _STRENGTH_MAX = 2
-_GENERATION_KEYS = {"version_id", "model", "lora", "steps", "latent", "seed"}
+_GENERATION_KEYS = {"version_id", "model", "lora", "lora_stack", "steps", "latent", "seed"}
 
 
 def _blank_extra(value: dict, key: str) -> bool:
@@ -105,7 +105,24 @@ def normalize_generation(value):
         model = {"mode": "set", "kind": kind, "name": name}
     else:
         return None, "model.mode 不合格。"
+    lora_stack = None
+    if "lora_stack" in value and value.get("lora_stack") is not None:
+        from services.tools.lora_stack import normalize_lora_stack
+        from services.tools.video_host import VideoError
+
+        try:
+            lora_stack = normalize_lora_stack(value.get("lora_stack"), missing_ok=False)
+        except VideoError as exc:
+            return None, exc.message
     lora = value.get("lora")
+    if lora is None and lora_stack is not None:
+        enabled = [item for item in lora_stack if item.get("enabled") is not False]
+        if not enabled:
+            lora = {"mode": "off"}
+        elif len(enabled) == 1:
+            lora = {"mode": "set", "name": enabled[0]["name"], "strength": enabled[0]["strength"]}
+        else:
+            lora = {"mode": "inherit"}
     if not isinstance(lora, dict) or set(lora) - {"mode", "name", "strength"}:
         return None, "lora 不合格。"
     lora_mode = lora.get("mode")
@@ -159,14 +176,17 @@ def normalize_generation(value):
         isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > GENERATION_SEED_MAX
     ):
         return None, "种子超出范围。"
-    return {
+    kept = {
         "version_id": version_id,
         "model": model,
         "lora": lora,
         "steps": steps,
         "latent": {"width": width, "height": height},
         "seed": seed,
-    }, None
+    }
+    if lora_stack is not None:
+        kept["lora_stack"] = lora_stack
+    return kept, None
 
 
 def unexpected(tool: str, arguments: dict) -> dict | None:

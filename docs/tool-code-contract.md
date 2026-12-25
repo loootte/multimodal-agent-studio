@@ -165,7 +165,9 @@ API 图按 `class_type` 写入，不写死节点号。`inputs.timeline_data` 与
 
 `list_referable_images` 和 `get_referable_image` 的每一行在原有句柄、`picture_name`、预览之外，增加 `scene_title`（字符串）和 `scripts`（`[{id, title}]`）。`id` 是 `sp_` 加 32 位小写 hex。宿主从关键帧库的 `scripts` 和有序的 `script_ids` 读取：每份剧本是 `{title, description, scene_ids}`。描述不进参考图列表。没有剧本时 `scripts` 是空数组。
 
-成片预览：面板经已有的 `resource_request` 发送 `{kind: "video_task_pack", op: "preview", body: {id}}`。沙箱应原样交回 `resource` 信封，`confirm` 为 false。宿主只在任务 `done` 且文件已在授权目录时返回 `{id, preview: "video", host_preview: true, media, data_url}`。`media` 是 `video/mp4`、`video/webm`、`video/x-matroska`、`video/quicktime` 或 `video/x-msvideo`。没有路径。未完成、文件不在或超过 6 MiB 时返回 `preview_unavailable`。删除任务仍不删除授权目录里的文件。面板不自己 `fetch`。
+成片预览：面板经已有的 `resource_request` 发送 `{kind: "video_task_pack", op: "preview", body: {id}}`。沙箱应原样交回 `resource` 信封，`confirm` 为 false。宿主只在任务 `done` 且文件已在授权目录时返回 `{id, preview: "video", media, bytes, stream: true, stream_url}`。`stream_url` 是同源的 `/api/tools/<tool_name>/task-preview/<task_id>`。`media` 是 `video/mp4`、`video/webm`、`video/x-matroska`、`video/quicktime` 或 `video/x-msvideo`。没有路径，也不再把整段视频编成 base64。未完成、文件不在或超过 256 MiB 时返回 `preview_unavailable`。宿主页面用同源请求拉取 `stream_url`，再把字节交给已授权面板；面板用 `blob:` 播放。这条 GET 支持 `Range` / `206`，并继续做工具权限、owner、`done` 和授权目录校验。删除任务仍不删除授权目录里的文件。面板不自己 `fetch`。
+
+任务公开视图另有 `lora_stack`（最多 10 条 `{name, strength, enabled}`，默认 `[]`）和 `model_name`（底模文件名，不含路径）。Comfy 任务可从绑定的 API 图提取 unet / checkpoint 文件名；tela 任务取 `MAS_TELA_CHECKPOINT` 的文件名。已有的 `graph_display_name` 和 `backend` 保持不变。`scene_video` 面板在 `assets` 进入授权 `panel_ops` 后，仍由宿主直接回答模型和 LoRA 名单。
 
 出图和这条出视频共用宿主的一条 Comfy 队列（`services/tools/comfy_queue.py`）。沙箱不能提交。批量视频可以等指定的出图任务结束后再占队列。现有内置 `generate_video` 的单图参数不变。
 

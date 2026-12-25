@@ -150,6 +150,8 @@ def build_argv(spec: dict, places: dict, *, prompt_file: str, ref_files: list[st
     ]
     for ref in ref_files:
         argv.extend(["--ref", ref])
+    for flag in _lora_flags(spec):
+        argv.extend(["--lora", flag])
     argv.extend(["-o", output_path])
     if "serve" in argv:
         raise VideoError("request_invalid", "tela 不常驻服务。")
@@ -492,6 +494,64 @@ def _remember_progress(task_id: str, percent: int) -> None:
             del _progress_seen[:-200]
 
 
+def lora_directory(places: dict | None = None) -> str | None:
+    """宿主配置的 LoRA 目录。
+
+    职责：优先 ``MAS_LORA_DIR``，其次 ``tela.json`` 的 ``lora_dir``，再次
+    checkpoint 所在模型根下的 ``loras``。不猜测 ``D:\\tela`` 一类安装目录。
+    参数：``places`` 是已经解析的 tela 路径，可省略。
+    返回值：真实目录。没有时为 None。
+    副作用：可能读配置文件。
+    """
+    env_value = os.environ.get("MAS_LORA_DIR")
+    if isinstance(env_value, str) and env_value.strip() and os.path.isdir(env_value.strip()):
+        return os.path.realpath(env_value.strip())
+    stored = _file_locations()
+    configured = stored.get("lora_dir") if isinstance(stored, dict) else None
+    if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()):
+        return os.path.realpath(configured.strip())
+    checkpoint = None
+    if isinstance(places, dict):
+        checkpoint = places.get("checkpoint")
+    if not isinstance(checkpoint, str) or not checkpoint:
+        try:
+            checkpoint = locations().get("checkpoint")
+        except VideoError:
+            checkpoint = None
+    if isinstance(checkpoint, str) and checkpoint:
+        parent = os.path.dirname(os.path.realpath(checkpoint))
+        root = os.path.dirname(parent) if os.path.basename(parent) == "diffusion_models" else parent
+        candidate = os.path.join(root, "loras")
+        if os.path.isdir(candidate):
+            return os.path.realpath(candidate)
+    return None
+
+
+def _lora_flags(spec: dict) -> list[str]:
+    """把启用的 LoRA 收成 tela ``--lora`` 参数。
+
+    职责：每条解析到宿主 LoRA 目录内的文件，格式 ``路径:强度``。
+    公开视图和审计不带这些路径。
+    参数：``spec`` 是任务规格。
+    返回值：``--lora`` 后面的字符串列表。
+    副作用：目录未配置或文件越界时抛 ``VideoError``。
+    """
+    from services.tools.lora_stack import enabled_entries, normalize_lora_stack, resolve_lora_file
+
+    stack = normalize_lora_stack(spec.get("lora_stack") if isinstance(spec, dict) else None)
+    enabled = enabled_entries(stack)
+    if not enabled:
+        return []
+    directory = lora_directory()
+    if not directory:
+        raise VideoError("lora_not_listed", "宿主还没有配置 LoRA 目录。")
+    flags = []
+    for item in enabled:
+        path = resolve_lora_file(directory, item["name"])
+        flags.append(path + ":" + str(item["strength"]))
+    return flags
+
+
 def _take(source: dict) -> dict:
     """从一份字典里抄出非空路径。
 
@@ -562,7 +622,11 @@ def _file_locations() -> dict:
         return {}
     if not isinstance(data, dict) or data.get("schema") not in (None, "mas.tela/1"):
         return {}
-    return _take(data)
+    found = _take(data)
+    lora_dir = data.get("lora_dir")
+    if isinstance(lora_dir, str) and lora_dir.strip():
+        found["lora_dir"] = lora_dir.strip()
+    return found
 
 
 def _cancel_requested(snapshot: dict) -> bool:

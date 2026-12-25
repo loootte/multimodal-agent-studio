@@ -7785,7 +7785,7 @@ def _panel_installed(base: str) -> None:
             if status != 200 or not headers.get("content-type", "").startswith("text/html") \
                     or "sandbox allow-scripts" not in csp or "default-src 'none'" not in csp or "'sha256-" not in csp \
                     or "allow-same-origin" in csp or "unsafe-inline" in csp or b"MASPanels" not in raw \
-                    or b"panel-ready" not in raw:
+                    or b"panel-ready" not in raw or "media-src blob: data:" not in csp:
                 fail(f"面板 iframe 文档的 CSP 不够严：{status} {csp}")
             for path in (f"/api/tools/{name}/ui/../tool.py", f"/api/tools/{name}/ui/presets.json"):
                 if _raw_get(base, path)[0] != 404:
@@ -8663,7 +8663,8 @@ def _library_bridge(base: str, box) -> None:
         status, headers, frame_raw = _raw_get(base, "/api/tools/kf_bridge/ui/frame")
         csp = headers.get("content-security-policy", "")
         if status != 200 or b"library" not in frame_raw or b"host_only" not in frame_raw \
-                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp:
+                or "sandbox allow-scripts" not in csp or "img-src data:" not in csp or "connect-src" in csp \
+                or "media-src blob: data:" not in csp:
             fail(f"面板 iframe 的 library 桥或 CSP 不对：{status} {csp}")
         session_id = _fresh_session(base)
         prompts = len(box.prompts)

@@ -228,6 +228,7 @@ def prepare(owner: str, task: dict, *, seed: int) -> dict:
         "output_dir": directory,
         "seed": seed,
         "base": base,
+        "lora_stack": list(task.get("lora_stack") or []),
     }
 
 
@@ -340,6 +341,21 @@ def _execute(snapshot: dict) -> None:
         height=first_h,
     )
     graph = apply_enqueue_seed(graph, snapshot["seed"])
+    stack = snapshot.get("lora_stack")
+    if isinstance(stack, list) and stack:
+        from services.tools.lora_stack import apply_lora_stack, enabled_entries
+
+        if enabled_entries(stack):
+            mapper = None
+            try:
+                info = client.object_info() if hasattr(client, "object_info") else None
+            except Exception:
+                info = None
+            if isinstance(info, dict):
+                import comfy_client
+
+                mapper = lambda stored, _info=info: comfy_client.lora_workflow_name(_info, stored)
+            graph = apply_lora_stack(graph, stack, workflow_name=mapper)
     prompt_id = client.submit(graph)
     from services.tools import video_tasks
 

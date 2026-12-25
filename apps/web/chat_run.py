@@ -2391,6 +2391,9 @@ def _version_matches(prompt: str, generation: dict, version: dict) -> bool:
     for key in _IMMUTABLE_FIELDS[1:]:
         if version.get(key) != generation.get(key):
             return False
+    if "lora_stack" in version or "lora_stack" in generation:
+        if version.get("lora_stack") != generation.get("lora_stack"):
+            return False
     return True
 
 

@@ -108,8 +108,11 @@ def assert_template_edit(template: dict, filled: dict, fields: dict) -> None:
         current_inputs = current.get("inputs") or {}
         if set(original_inputs) != set(current_inputs):
             raise TemplateError(f"拒绝提交非模板 JSON：节点 {node_id} 的输入集合被改了。")
+        stack_node = original.get("class_type") == "Lora Loader Stack (rgthree)"
         for key, value in original_inputs.items():
             if (str(node_id), key) in allowed:
+                continue
+            if stack_node and isinstance(key, str) and (key.startswith("lora_") or key.startswith("strength_")):
                 continue
             if current_inputs.get(key) != value:
                 raise TemplateError(f"拒绝提交非模板 JSON：节点 {node_id} 的输入 {key} 不在白名单里。")

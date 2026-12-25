@@ -115,6 +115,6 @@ def frame(pack, spec: dict, files: dict) -> tuple[bytes, dict]:
             f"<script>{bridge}</script><script>{script}</script></body></html>")
     csp = ("sandbox allow-scripts; default-src 'none'; "
            f"script-src {_hash(bridge)} {_hash(script)}; style-src {_hash(base)} {_hash(style)}; "
-           "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+           "img-src data:; media-src blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
     return html.encode("utf-8"), {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp,
                                   "Referrer-Policy": "no-referrer"}

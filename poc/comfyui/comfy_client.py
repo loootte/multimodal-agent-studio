@@ -838,6 +838,21 @@ class ComfyClient:
         return parsed
 
 
+def listed_loras(info: dict) -> list[str]:
+    """列出本机 LoRA 名。
+
+    职责：先看 ``LoraLoader.lora_name``。没有时再看
+    ``Lora Loader Stack (rgthree).lora_01``。规则与 ``listed_names`` 相同。
+    参数：``info`` 是 object_info。
+    返回值：规范化后的名字列表。
+    副作用：无。
+    """
+    names = listed_names(info, "LoraLoader", "lora_name")
+    if names:
+        return names
+    return listed_names(info, "Lora Loader Stack (rgthree)", "lora_01")
+
+
 def listed_names(info: dict, class_type: str, field: str) -> list[str]:
     """从 /object_info 取出某个输入的文件名列表。格式是 [名字列表, 选项]。
 
@@ -850,7 +865,9 @@ def listed_names(info: dict, class_type: str, field: str) -> list[str]:
     names = _combo_names(info, class_type, field)
     if not names:
         return []
-    if class_type == "LoraLoader" and field == "lora_name":
+    if (class_type == "LoraLoader" and field == "lora_name") or (
+        class_type == "Lora Loader Stack (rgthree)" and str(field).startswith("lora_")
+    ):
         return _lora_listed_names(names)
     return [item for item in names if isinstance(item, str) and item and "/" not in item and "\\" not in item]
 
@@ -895,16 +912,23 @@ def lora_workflow_name(info: dict, stored: str) -> str | None:
         return None
     exact = None
     folded = None
-    for item in _combo_names(info, "LoraLoader", "lora_name"):
-        if not isinstance(item, str) or not item:
-            continue
-        if item.replace("\\", "/") != canonical:
-            continue
-        if item == canonical and exact is None:
-            exact = item
-        if folded is None:
-            folded = item
-    return exact or folded
+    pools = [_combo_names(info, "LoraLoader", "lora_name")]
+    stack = info.get("Lora Loader Stack (rgthree)") if isinstance(info, dict) else None
+    if isinstance(stack, dict):
+        pools.append(_combo_names(info, "Lora Loader Stack (rgthree)", "lora_01"))
+    for pool in pools:
+        for item in pool:
+            if not isinstance(item, str) or not item:
+                continue
+            if item.replace("\\", "/") != canonical:
+                continue
+            if item == canonical and exact is None:
+                exact = item
+            if folded is None:
+                folded = item
+        if exact or folded:
+            return exact or folded
+    return None
 
 
 def _combo_names(info: dict, class_type: str, field: str) -> list:

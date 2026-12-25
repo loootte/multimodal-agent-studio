@@ -283,7 +283,10 @@
           }
           posted.confirmed = true;
         }
-        return call("POST", `${base}/library`, posted);
+        return call("POST", `${base}/library`, posted).then((result) => {
+          if (tool.panel && tool.panel.isolated) return result;
+          return attachHostVideoPreview(tool.name, result);
+        });
       },
       protocol(message) {
         const msg = message && typeof message === "object" ? message : {};
@@ -322,6 +325,41 @@
       close: () => dialog.close(),
       handle: Object.freeze({ is: (value) => HANDLE.test(String(value || "")) }),
     });
+  }
+
+  function videoStreamTarget(toolName, result) {
+    if (!result || typeof result !== "object" || result.preview !== "video" || result.stream !== true) return null;
+    const media = typeof result.media === "string" ? result.media : "";
+    const url = typeof result.stream_url === "string" ? result.stream_url : "";
+    const allowed = `/api/tools/${encodeURIComponent(toolName)}/task-preview/`;
+    if (!media.startsWith("video/") || !url.startsWith(allowed) || url.includes("..") || url.includes("\\")) return null;
+    return { media, url };
+  }
+
+  async function fetchVideoBuffer(toolName, result) {
+    const target = videoStreamTarget(toolName, result);
+    if (!target) return null;
+    const response = await fetch(target.url, { credentials: "same-origin" });
+    if (!response.ok) {
+      const error = new Error("成片预览读取失败。");
+      error.code = "preview_unavailable";
+      throw error;
+    }
+    return { media: target.media, buffer: await response.arrayBuffer() };
+  }
+
+  async function fetchPanelVideo(toolName, result) {
+    const fetched = await fetchVideoBuffer(toolName, result);
+    if (!fetched) return { result, buffer: null };
+    return { result, buffer: fetched.buffer };
+  }
+
+  async function attachHostVideoPreview(toolName, result) {
+    const fetched = await fetchVideoBuffer(toolName, result);
+    if (!fetched) return result;
+    const blob = new Blob([fetched.buffer], { type: fetched.media });
+    const previewUrl = URL.createObjectURL(blob);
+    return { ...result, preview_url: previewUrl, data_url: previewUrl };
   }
 
   function loadStyle(url) {
@@ -386,7 +424,19 @@
       } else if (data.mas === "panel-call" && FRAME_CALLS.has(data.method)) {
         const args = Array.isArray(data.args) ? data.args.slice(0, 2) : [];
         Promise.resolve().then(() => api[data.method](...args)).then(
-          (result) => frame.contentWindow && frame.contentWindow.postMessage({ mas: "panel-reply", id: data.id, ok: true, result }, "*"),
+          async (result) => {
+            if (!frame.contentWindow) return;
+            const packed = await fetchPanelVideo(tool.name, result);
+            if (packed.buffer) {
+              frame.contentWindow.postMessage(
+                { mas: "panel-reply", id: data.id, ok: true, result: packed.result, buffer: packed.buffer },
+                "*",
+                [packed.buffer],
+              );
+              return;
+            }
+            frame.contentWindow.postMessage({ mas: "panel-reply", id: data.id, ok: true, result: packed.result }, "*");
+          },
           (error) => frame.contentWindow && frame.contentWindow.postMessage(
             { mas: "panel-reply", id: data.id, ok: false, error: { code: error.code || "error", message: error.message || "出错了。" } }, "*"),
         );

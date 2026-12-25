@@ -177,6 +177,7 @@ def self_check() -> None:
     _check_scene_video_queue_order()
     _check_scene_video_cancel()
     _check_scene_video_cancel_recovery()
+    _check_issue_189()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -4004,11 +4005,12 @@ def _check_issue_154() -> None:
         preview = video_tasks.task_preview("preview_tool", task["id"])
         public = video_tasks.get("preview_tool", task["id"])
         text = json.dumps({"preview": preview, "public": public}, ensure_ascii=False)
-        if preview.get("preview") != "video" or preview.get("host_preview") is not True \
-                or not str(preview.get("data_url") or "").startswith("data:video/mp4;base64,") \
-                or preview.get("media") != "video/mp4" or "output_name" in public or "data_url" in public \
+        if preview.get("preview") != "video" or preview.get("stream") is not True \
+                or preview.get("media") != "video/mp4" or preview.get("bytes") != len(b"mp4-bytes") \
+                or preview.get("stream_url") != "/api/tools/preview_tool/task-preview/" + task["id"] \
+                or "data_url" in preview or "output_name" in public or "data_url" in public \
                 or out in text or "clip.mp4" in json.dumps(public):
-            comfy_poc.fail(f"成片预览带了路径或没有像素：{text[:400]}")
+            comfy_poc.fail(f"成片预览带了路径或没有流式元数据：{text[:400]}")
         saved_has = protocol._has_resource
         protocol._has_resource = lambda _caller, kind: kind == "video_task_pack"
         try:
@@ -4017,7 +4019,8 @@ def _check_issue_154() -> None:
             })
         finally:
             protocol._has_resource = saved_has
-        if fulfilled.get("data_url") != preview["data_url"] or "path" in fulfilled:
+        if fulfilled.get("stream_url") != preview["stream_url"] or fulfilled.get("stream") is not True \
+                or "path" in fulfilled or "data_url" in fulfilled:
             comfy_poc.fail(f"资源信封没有交回预览：{list(fulfilled)}")
         video_tasks.delete("preview_tool", task["id"])
         if not os.path.isfile(os.path.join(out, "clip.mp4")):
@@ -4238,8 +4241,8 @@ def _check_tela_host() -> None:
                 or out_dir in result_text or result_body.get("failure_reason"):
             comfy_poc.fail(f"读结果不应该带预览字节或路径：{result_body}")
         preview = video_tasks.task_preview("scene_video", task_id)
-        if not str(preview.get("data_url") or "").startswith("data:video/"):
-            comfy_poc.fail(f"成品进入授权目录后没有 data:video 预览：{preview}")
+        if preview.get("stream") is not True or not str(preview.get("stream_url") or "").startswith("/api/tools/scene_video/task-preview/"):
+            comfy_poc.fail(f"成品进入授权目录后没有流式预览：{preview}")
         if secret_text in json.dumps(output_grant.audit_log(), ensure_ascii=False) or out_dir in json.dumps(output_grant.audit_log()):
             comfy_poc.fail("审计里出现了文案或路径")
         bad = _tela_body(ver, vs, grant, seed=1, adult=False)
@@ -4470,7 +4473,7 @@ def _check_scene_video_queue_order() -> None:
         if sorted(noted) != products:
             comfy_poc.fail(f"tela 没有记下实际成品文件名：{noted} {products}")
         preview = video_tasks.task_preview(owner, tela_ids[1])
-        if not str(preview.get("data_url") or "").startswith("data:video/"):
+        if preview.get("stream") is not True or "data_url" in preview:
             comfy_poc.fail(f"预览没有找到带序号的成品：{preview}")
 
         fail_state = os.path.join(root, "fail-continue.json")
@@ -5270,6 +5273,281 @@ def _write_fake_tela(root: str, name: str, record_path: str, *, fail: bool) -> s
         handle.write(script)
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
     return path
+
+
+def _stack_graph(slots: int = 4, extra_nodes: int = 0) -> dict:
+    inputs = {"model": ["1", 0], "clip": ["2", 0]}
+    for index in range(1, slots + 1):
+        inputs[f"lora_{index:02d}"] = "None"
+        inputs[f"strength_{index:02d}"] = 1
+    graph = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "base-unet.safetensors"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "clip.safetensors"}},
+        "3": {"class_type": "Lora Loader Stack (rgthree)", "inputs": inputs},
+        "4": {"class_type": "MiniMaxH3Director", "inputs": {"model": ["3", 0], "clip": ["3", 1]}},
+        "5": {"class_type": "DaSiWa_SeedControl", "inputs": {"seed_value": 1}},
+    }
+    previous = "3"
+    next_id = 6
+    for _ in range(extra_nodes):
+        node_id = str(next_id)
+        extra = {"model": [previous, 0], "clip": [previous, 1]}
+        for index in range(1, slots + 1):
+            extra[f"lora_{index:02d}"] = "None"
+            extra[f"strength_{index:02d}"] = 1
+        graph[node_id] = {"class_type": "Lora Loader Stack (rgthree)", "inputs": extra}
+        graph["4"]["inputs"]["model"] = [node_id, 0]
+        graph["4"]["inputs"]["clip"] = [node_id, 1]
+        previous = node_id
+        next_id += 1
+    return graph
+
+
+def _check_issue_189() -> None:
+    """LoRA stack 注入、tela 参数、公开视图和大于 6 MiB 的流式预览。"""
+    import http.client
+    import shutil
+    import tempfile
+    import threading
+
+    from services.tools import lora_stack, output_grant, protocol, sandbox, tela_run, video_tasks
+    from services.tools.video_host import VideoError
+
+    try:
+        lora_stack.normalize_lora_stack([{"name": f"a{i}.safetensors", "strength": 1} for i in range(11)])
+        comfy_poc.fail("超过 10 条的 LoRA stack 没有被拒绝")
+    except VideoError:
+        pass
+    try:
+        lora_stack.normalize_lora_stack([{"name": "../escape.safetensors", "strength": 1}])
+        comfy_poc.fail("路径穿越的 LoRA 名没有被拒绝")
+    except VideoError:
+        pass
+    kept = lora_stack.normalize_lora_stack([
+        {"name": "chars\\hero.safetensors", "strength": 0.55},
+        {"name": "off.safetensors", "strength": 1, "enabled": False},
+    ])
+    if kept[0] != {"name": "chars/hero.safetensors", "strength": 0.55, "enabled": True} \
+            or kept[1]["enabled"] is not False:
+        comfy_poc.fail(f"LoRA stack 规范化不对：{kept}")
+
+    graph = _stack_graph()
+    injected = lora_stack.apply_lora_stack(graph, [
+        {"name": "one.safetensors", "strength": 0.8, "enabled": True},
+        {"name": "skip.safetensors", "strength": 1, "enabled": False},
+        {"name": "two.safetensors", "strength": 1.2, "enabled": True},
+        {"name": "three.safetensors", "strength": 1, "enabled": True},
+        {"name": "four.safetensors", "strength": 0.4, "enabled": True},
+        {"name": "five.safetensors", "strength": 0.6, "enabled": True},
+    ])
+    first = injected["3"]["inputs"]
+    if first.get("lora_01") != "one.safetensors" or first.get("strength_01") != 0.8 \
+            or first.get("lora_02") != "two.safetensors" or first.get("lora_04") != "four.safetensors":
+        comfy_poc.fail(f"第一条 stack 没有按启用顺序写入：{first}")
+    chained = [node for node in injected.values() if node.get("class_type") == lora_stack.STACK_CLASS]
+    if len(chained) < 2 or chained[-1]["inputs"].get("lora_01") != "five.safetensors":
+        comfy_poc.fail(f"槽位不够时没有安全串接：{injected}")
+    if injected["4"]["inputs"].get("model") == ["3", 0]:
+        comfy_poc.fail("串接后 Director 仍指向旧的 stack 节点")
+    if injected["5"]["inputs"].get("seed_value") != 1 or graph["3"]["inputs"]["lora_01"] != "None":
+        comfy_poc.fail("注入改了种子节点或原图")
+    ten = [{"name": f"n{i}.safetensors", "strength": 1, "enabled": True} for i in range(10)]
+    filled = lora_stack.apply_lora_stack(_stack_graph(), ten)
+    names = []
+    for node in filled.values():
+        if node.get("class_type") != lora_stack.STACK_CLASS:
+            continue
+        for index in range(1, 5):
+            value = node["inputs"].get(f"lora_{index:02d}")
+            if value and value != "None":
+                names.append(value)
+    if names != [item["name"] for item in ten]:
+        comfy_poc.fail(f"10 条 LoRA 没有全部写入：{names}")
+
+    root = tempfile.mkdtemp(prefix="issue-189-")
+    data = os.path.join(root, "data")
+    out = os.path.join(root, "out")
+    loras = os.path.join(root, "loras")
+    os.makedirs(data)
+    os.makedirs(out)
+    os.makedirs(loras)
+    saved = sandbox.DATA_DIR
+    sandbox.DATA_DIR = data
+    video_tasks.reset_for_tests()
+    tela_run.reset_for_tests()
+    try:
+        with open(os.path.join(loras, "hero.safetensors"), "wb") as handle:
+            handle.write(b"lora")
+        os.environ["MAS_LORA_DIR"] = loras
+        argv = tela_run.build_argv(
+            {
+                "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                "lora_stack": [
+                    {"name": "hero.safetensors", "strength": 0.75, "enabled": True},
+                    {"name": "skip.safetensors", "strength": 1, "enabled": False},
+                ],
+            },
+            {
+                "executable": os.path.join(root, "tela"),
+                "checkpoint": os.path.join(root, "diffusion_models", "base.safetensors"),
+                "text_encoder": os.path.join(root, "text"),
+                "ffmpeg": os.path.join(root, "ffmpeg"),
+            },
+            prompt_file=os.path.join(root, "prompt.txt"),
+            ref_files=[],
+            output_path=os.path.join(out, "clip.mp4"),
+        )
+        if argv.count("--lora") != 1 or not argv[argv.index("--lora") + 1].endswith("hero.safetensors:0.75") \
+                or "skip.safetensors" in " ".join(argv) or "D:\\tela" in " ".join(argv):
+            comfy_poc.fail(f"tela LoRA 参数不对：{argv}")
+        try:
+            tela_run.build_argv(
+                {
+                    "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                    "lora_stack": [{"name": "../hero.safetensors", "strength": 1, "enabled": True}],
+                },
+                {
+                    "executable": os.path.join(root, "tela"),
+                    "checkpoint": os.path.join(root, "base.safetensors"),
+                    "text_encoder": os.path.join(root, "text"),
+                    "ffmpeg": os.path.join(root, "ffmpeg"),
+                },
+                prompt_file=os.path.join(root, "prompt.txt"),
+                ref_files=[],
+                output_path=os.path.join(out, "clip.mp4"),
+            )
+            comfy_poc.fail("tela 接受了穿越 LoRA 目录的名字")
+        except VideoError:
+            pass
+
+        graph_path = os.path.join(root, "graph.json")
+        with open(graph_path, "w", encoding="utf-8") as handle:
+            json.dump(_stack_graph(), handle)
+        store = output_grant.grants()
+        output_grant_id = store.grant_directory(out)
+        graph_grant = store.grant_api_graph(graph_path)
+        task = video_tasks.create("scene_video", {
+            "image_handles": ["ver_" + "ab" * 16],
+            "segment_handle": "vs_" + "cd" * 16,
+            "fps": 24,
+            "duration_sec": 5,
+            "output_grant": output_grant_id,
+            "graph_grant": graph_grant,
+            "lora_stack": [{"name": "hero.safetensors", "strength": 0.9, "enabled": True}],
+        })
+        public = video_tasks.get("scene_video", task["id"])
+        dumped = json.dumps(public, ensure_ascii=False)
+        if public.get("lora_stack") != [{"name": "hero.safetensors", "strength": 0.9, "enabled": True}] \
+                or public.get("model_name") != "base-unet.safetensors" \
+                or public.get("graph_display_name") != "graph.json" \
+                or "backend" in public and public.get("backend") not in (None, "comfyui") \
+                or root in dumped or loras in dumped or "\\" in (public.get("model_name") or ""):
+            comfy_poc.fail(f"公开视图没有安全的 model_name / lora_stack：{public}")
+
+        tela_run.set_locations_for_tests({
+            "executable": os.path.join(root, "tela"),
+            "checkpoint": os.path.join(root, "weights", "tela-base.safetensors"),
+            "text_encoder": os.path.join(root, "text"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        saved_grant = protocol.require_tela_grant
+        protocol.require_tela_grant = lambda *_args, **_kwargs: None
+        try:
+            tela_task = video_tasks.create("scene_video", {
+                "backend": "tela_video",
+                "image_handles": ["ver_" + "ab" * 16],
+                "image_ratings": ["general"],
+                "segment_handle": "vs_" + "cd" * 16,
+                "segment_rating": "general",
+                "output_grant": output_grant_id,
+                "duration_sec": 8,
+                "fps": 24,
+                "size": "672x992",
+                "steps": 20,
+                "seed": 3,
+                "lora_stack": [{"name": "hero.safetensors", "strength": 1, "enabled": True}],
+            })
+        finally:
+            protocol.require_tela_grant = saved_grant
+        tela_public = video_tasks.get("scene_video", tela_task["id"])
+        if tela_public.get("model_name") != "tela-base.safetensors" \
+                or tela_public.get("lora_stack") != [{"name": "hero.safetensors", "strength": 1, "enabled": True}] \
+                or tela_public.get("backend") != "tela_video" \
+                or root in json.dumps(tela_public):
+            comfy_poc.fail(f"tela 公开视图不对：{tela_public}")
+
+        video_tasks.mark_status("scene_video", task["id"], "done")
+        big = os.path.join(out, "clip.mp4")
+        payload = b"m" * (6 * 1024 * 1024 + 64)
+        with open(big, "wb") as handle:
+            handle.write(payload)
+        video_tasks.note_output_name("scene_video", task["id"], "clip.mp4")
+        preview = video_tasks.task_preview("scene_video", task["id"])
+        if preview.get("stream") is not True or preview.get("bytes") != len(payload) \
+                or preview.get("stream_url") != "/api/tools/scene_video/task-preview/" + task["id"] \
+                or "data_url" in preview or out in json.dumps(preview):
+            comfy_poc.fail(f"大于 6 MiB 的成片没有走流式预览：{preview}")
+        huge = os.path.join(out, "huge.mp4")
+        with open(huge, "wb") as handle:
+            handle.truncate(256 * 1024 * 1024 + 1)
+        video_tasks.note_output_name("scene_video", task["id"], "huge.mp4")
+        try:
+            video_tasks.task_preview("scene_video", task["id"])
+            comfy_poc.fail("超过 256 MiB 的成片仍给出了预览")
+        except VideoError as exc:
+            if exc.code != "preview_unavailable":
+                comfy_poc.fail(f"超限预览错误码不对：{exc.code}")
+        video_tasks.note_output_name("scene_video", task["id"], "clip.mp4")
+
+        web_dir = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web")
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server
+
+        class _Pack:
+            def effective(self):
+                return {"ui"}
+
+        app = server.App(data, timeout_sec=5)
+        httpd = server.make_httpd(app, port=0)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        saved_pack = server._library_pack
+        saved_has = protocol._has_resource
+        server._library_pack = lambda _name: _Pack()
+        protocol._has_resource = lambda _caller, kind: kind == "video_task_pack"
+        try:
+            port = httpd.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", f"/api/tools/scene_video/task-preview/{task['id']}")
+            response = conn.getresponse()
+            body = response.read()
+            if response.status != 200 or body != payload or response.getheader("Accept-Ranges") != "bytes":
+                comfy_poc.fail(f"整文件预览路由不对：{response.status} {len(body)}")
+            conn.close()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET", f"/api/tools/scene_video/task-preview/{task['id']}",
+                headers={"Range": "bytes=0-15"},
+            )
+            response = conn.getresponse()
+            ranged = response.read()
+            if response.status != 206 or ranged != payload[:16] \
+                    or response.getheader("Content-Range") != f"bytes 0-15/{len(payload)}":
+                comfy_poc.fail(f"Range 预览不对：{response.status} {response.getheader('Content-Range')} {len(ranged)}")
+            conn.close()
+        finally:
+            server._library_pack = saved_pack
+            protocol._has_resource = saved_has
+            httpd.shutdown()
+            httpd.server_close()
+    finally:
+        os.environ.pop("MAS_LORA_DIR", None)
+        tela_run.reset_for_tests()
+        video_tasks.reset_for_tests()
+        sandbox.DATA_DIR = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("issue 189 host ok")
 
 
 def main() -> None:
