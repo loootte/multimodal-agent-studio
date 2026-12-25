@@ -178,6 +178,7 @@ def self_check() -> None:
     _check_scene_video_cancel()
     _check_scene_video_cancel_recovery()
     _check_issue_189()
+    _check_object_info_cache()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -5657,6 +5658,86 @@ def _check_issue_189() -> None:
         sandbox.DATA_DIR = saved
         shutil.rmtree(root, ignore_errors=True)
     print("issue 189 host ok")
+
+
+def _check_object_info_cache() -> None:
+    """同一地址和令牌的 /object_info 成功结果短时共用；失败不缓存。"""
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    hits = {"n": 0, "fail_once": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if urllib.parse.urlparse(self.path).path != "/object_info":
+                self.send_error(404)
+                return
+            hits["n"] += 1
+            if hits["fail_once"]:
+                hits["fail_once"] = False
+                payload = b'{"error":"busy"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps({"KSampler": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    comfy_client.clear_object_info_cache()
+    try:
+        first = comfy_client.ComfyClient(base, token="tok-a")
+        second = comfy_client.ComfyClient(base, token="tok-a")
+        try:
+            info_a = first.object_info()
+            info_b = second.object_info()
+        finally:
+            first.close()
+            second.close()
+        if hits["n"] != 1 or info_a != info_b or "KSampler" not in info_a:
+            comfy_poc.fail(f"/object_info 缓存没有命中：hits={hits['n']}")
+        other = comfy_client.ComfyClient(base, token="tok-b")
+        try:
+            other.object_info()
+        finally:
+            other.close()
+        if hits["n"] != 2:
+            comfy_poc.fail(f"不同令牌应分开请求 /object_info：{hits['n']}")
+        comfy_client.clear_object_info_cache()
+        hits["n"] = 0
+        hits["fail_once"] = True
+        failed = comfy_client.ComfyClient(base, token="tok-a")
+        try:
+            try:
+                failed.object_info()
+                comfy_poc.fail("失败的 /object_info 没有抛出")
+            except comfy_poc.ComfyFailure:
+                pass
+            recovered = failed.object_info()
+        finally:
+            failed.close()
+        if hits["n"] != 2 or "KSampler" not in recovered:
+            comfy_poc.fail(f"失败的 /object_info 被缓存了：hits={hits['n']}")
+    finally:
+        comfy_client.clear_object_info_cache()
+        httpd.shutdown()
+        httpd.server_close()
+    print("object_info cache ok")
 
 
 def main() -> None:

@@ -2424,17 +2424,24 @@ def _library_fail_reason(plan, error: dict | None, *, cancelled: bool) -> str | 
         return reason
     message = str(error.get("message") or "")
     code = str(error.get("code") or "")
-    if "等待超时" in message:
+    lowered = message.lower()
+    if (
+        "等待超时" in message
+        or "超时" in message
+        or "timed out" in lowered
+        or "timeout" in lowered
+        or code in ("timeout", "comfy_timeout")
+    ):
         return "comfy_timeout"
     if "工作流不存在" in message:
         return "workflow_missing"
     if code == "template_error":
         return "template_rejected"
-    if "连不上" in message:
+    if "连不上" in message or "unreachable" in lowered or code in ("unreachable", "comfy_unreachable"):
         return "comfy_unreachable"
-    if code == "comfyui_error":
+    if code in ("comfyui_error", "provider_error", "internal_error", "comfy_rejected"):
         return "comfy_rejected"
-    return "template_rejected"
+    return "comfy_rejected"
 
 
 def _library_preflight(app, plan) -> dict | None:
@@ -2530,7 +2537,7 @@ def _commit_local_resource(app, session_id: str, run, plan: dict, last, status: 
                 body["image"] = copied
                 body["resolved_seed"] = resolved
     if body["status"] != "generated" and body["reason"] not in _RUN_REASONS:
-        body["reason"] = "template_rejected"
+        body["reason"] = "comfy_rejected"
     _commit_library(pack, app, commit_op, body)
 
 

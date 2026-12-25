@@ -533,7 +533,10 @@ def _get_json(url: str, token: str, timeout: float = 4.0):
 
 
 def read_object_info(base: str, token: str = "") -> dict:
-    """读 ComfyUI /object_info。assets 和测试连接共用这一份客户端，不另写 HTTP。"""
+    """读 ComfyUI /object_info。assets、测试连接和出图前检查共用这一份客户端，不另写 HTTP。
+
+    成功结果由 ``comfy_client`` 按地址和令牌短时缓存。
+    """
     _ensure_poc()
     import comfy_client
 

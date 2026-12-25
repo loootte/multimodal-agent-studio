@@ -66,6 +66,7 @@ def _generation_error(tool: str, message: str, reason: str, code: str = "templat
 
 
 def _object_info(config: dict) -> dict:
+    # 和宿主 preflight 共用 comfy_client 的短时缓存，避免同一次出图连拉两遍 /object_info。
     client = comfy_client.ComfyClient(config["comfy_url"])
     try:
         return client.object_info()

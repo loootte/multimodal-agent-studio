@@ -70,6 +70,23 @@ def _note(kind: str, **fields) -> None:
 
 DEFAULT_BASE = "http://127.0.0.1:8188"
 
+# /object_info 在本机可能有数 MB，冷读要留足时间。成功结果按 (地址, 令牌) 短时共用。
+OBJECT_INFO_TTL_SEC = 60.0
+OBJECT_INFO_TIMEOUT_SEC = 45
+_object_info_guard = threading.Lock()
+_object_info_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_object_info_waiters: dict[tuple[str, str], threading.Event] = {}
+
+
+def clear_object_info_cache() -> None:
+    """丢掉内存里的 /object_info。测试在假 ComfyUI 改节点列表后调用。失败结果本来就不进缓存。"""
+    with _object_info_guard:
+        _object_info_cache.clear()
+
+
+def _object_info_key(base: str, token: str | None) -> tuple[str, str]:
+    return (str(base or "").rstrip("/"), str(token or ""))
+
 
 class JobLanes:
     """图片和视频分开排队。视频同时只跑一个，提交视频不会取消正在跑的图片。"""
@@ -445,11 +462,35 @@ class ComfyClient:
         self._ws_dead_reported = False
 
     def object_info(self) -> dict:
-        """GET /object_info。和提交用同一个客户端，不另写一套 HTTP。"""
-        result = self._request_json(self.base + "/object_info", None, timeout=15)
-        if not isinstance(result, dict):
-            raise ComfyFailure("ComfyUI 的节点列表不是对象。")
-        return result
+        """GET /object_info。和提交用同一个客户端，不另写一套 HTTP。
+
+        同一 (地址, 令牌) 在 TTL 内共用成功结果。失败不缓存。并发冷读只打一次网。
+        """
+        key = _object_info_key(self.base, self.token)
+        while True:
+            with _object_info_guard:
+                cached = _object_info_cache.get(key)
+                if cached is not None and (time.monotonic() - cached[0]) < OBJECT_INFO_TTL_SEC:
+                    return cached[1]
+                waiter = _object_info_waiters.get(key)
+                if waiter is None:
+                    waiter = threading.Event()
+                    _object_info_waiters[key] = waiter
+                    break
+            waiter.wait()
+        try:
+            result = self._request_json(self.base + "/object_info", None, timeout=OBJECT_INFO_TIMEOUT_SEC)
+            if not isinstance(result, dict):
+                raise ComfyFailure("ComfyUI 的节点列表不是对象。")
+            with _object_info_guard:
+                _object_info_cache[key] = (time.monotonic(), result)
+            return result
+        finally:
+            with _object_info_guard:
+                current = _object_info_waiters.get(key)
+                if current is waiter:
+                    _object_info_waiters.pop(key, None)
+            waiter.set()
 
     def submit(self, prompt: dict) -> str:
         """提交工作流并立刻返回 prompt_id。不在这里等待采样结束。"""
