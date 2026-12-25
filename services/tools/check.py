@@ -419,6 +419,12 @@ def _check_keyframe_workflow() -> None:
                 "C:/no.safetensors",
                 "../nope.safetensors",
             ], {}]}}},
+            "Lora Loader Stack (rgthree)": {"input": {"required": {"lora_01": [[
+                "lora-a.safetensors",
+                "chars\\hero.safetensors",
+                "C:/no.safetensors",
+                "../nope.safetensors",
+            ], {}]}}},
         }
 
     comfy_client.ComfyClient.submit = submit
@@ -453,9 +459,9 @@ def _check_keyframe_workflow() -> None:
         if template_fill.read_back(sent, fields, "seed") != 196809915860554:
             comfy_poc.fail("大于 2**31-1 的版本种子没有写进提交体")
         if template_fill.read_back(sent, fields, "lora_strength_model") != 0.55:
-            comfy_poc.fail("strength_model 不是 0.55")
-        if sent["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
-            comfy_poc.fail("strength_clip 被改了")
+            comfy_poc.fail("strength_01 不是 0.55")
+        if sent["17"]["inputs"]["lora_01"] != "lora-a.safetensors" or sent["17"]["inputs"]["lora_02"] != "None":
+            comfy_poc.fail(f"单条 LoRA 没有写进 stack：{sent['17']['inputs']}")
         if template_fill.read_back(sent, fields, "unet_name") != "unet-a.safetensors":
             comfy_poc.fail("unet 没有按 /object_info 里的名字写入")
         off = dict(generation, lora={"mode": "off"}, model={"mode": "inherit"}, seed=3, steps=None)
@@ -464,12 +470,46 @@ def _check_keyframe_workflow() -> None:
         if len(captured) != 1:
             comfy_poc.fail("关闭 LoRA 没有提交")
         closed = captured[0]
-        if template_fill.read_back(closed, fields, "lora_strength_model") != 0:
-            comfy_poc.fail("lora.mode=off 没有把 strength_model 写成 0")
-        if template_fill.read_back(closed, fields, "lora_name") != template_fill.read_back(template, fields, "lora_name"):
-            comfy_poc.fail("lora.mode=off 改了 lora_name")
-        if closed["12"]["inputs"]["strength_clip"] != template["12"]["inputs"]["strength_clip"]:
-            comfy_poc.fail("lora.mode=off 改了 strength_clip")
+        if closed["17"]["inputs"]["lora_01"] != "None" or closed["17"]["inputs"]["lora_02"] != "None":
+            comfy_poc.fail(f"lora.mode=off 没有关掉 stack 槽：{closed['17']['inputs']}")
+        inherit = dict(generation, lora={"mode": "inherit"}, model={"mode": "inherit"}, seed=3, steps=None)
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": inherit})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != template["17"]["inputs"]["lora_01"]:
+            comfy_poc.fail("lora.mode=inherit 改了模板 LoRA")
+        stacked = dict(generation, lora={"mode": "inherit"}, lora_stack=[
+            {"name": "lora-a.safetensors", "strength": 0.4, "enabled": True},
+            {"name": "chars/hero.safetensors", "strength": 0.8, "enabled": True},
+            {"name": "lora-a.safetensors", "strength": 1, "enabled": False},
+        ])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": stacked})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "lora-a.safetensors" \
+                or captured[0]["17"]["inputs"]["strength_01"] != 0.4 \
+                or captured[0]["17"]["inputs"]["lora_02"] != "chars\\hero.safetensors" \
+                or captured[0]["17"]["inputs"]["lora_03"] != "None":
+            comfy_poc.fail(f"多条 lora_stack 没有写进 stack：{captured}")
+        ten = dict(generation, lora={"mode": "inherit"}, lora_stack=[
+            {"name": "lora-a.safetensors", "strength": 1, "enabled": True} for _ in range(10)
+        ])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": ten})
+        if len(captured) != 1:
+            comfy_poc.fail("10 条 lora_stack 没有提交")
+        filled = [
+            node["inputs"].get(f"lora_{index:02d}")
+            for node in captured[0].values()
+            if isinstance(node, dict) and node.get("class_type") == "Lora Loader Stack (rgthree)"
+            for index in range(1, 5)
+            if node["inputs"].get(f"lora_{index:02d}") not in (None, "None")
+        ]
+        if len(filled) != 10:
+            comfy_poc.fail(f"10 条 LoRA 没有全部写入：{filled}")
+        empty = dict(generation, lora={"mode": "inherit"}, lora_stack=[])
+        captured.clear()
+        call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": empty})
+        if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "None":
+            comfy_poc.fail("0 条 lora_stack 没有关掉模板 LoRA")
         captured.clear()
         too_big = dict(generation, seed=2**53)
         blocked = call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "generation": too_big})
@@ -484,7 +524,7 @@ def _check_keyframe_workflow() -> None:
         for stored in ("chars/hero.safetensors", "chars\\hero.safetensors"):
             nested = dict(generation, lora={"mode": "set", "name": stored, "strength": 0.55})
             call_tool("generate_image", {"prompt": "a red teapot", "aspect_ratio": "1:1", "seed": 1, "generation": nested})
-            if len(captured) != 1 or template_fill.read_back(captured[0], fields, "lora_name") != "chars\\hero.safetensors":
+            if len(captured) != 1 or captured[0]["17"]["inputs"]["lora_01"] != "chars\\hero.safetensors":
                 comfy_poc.fail(f"列表是反斜杠时没有提交原始名：{stored} {captured}")
             captured.clear()
         slash_only = {

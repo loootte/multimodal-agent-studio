@@ -107,22 +107,33 @@ def _apply_generation(tool: str, workflow: dict, fields: dict, generation: dict,
             info = _object_info(config)
         except comfy_poc.ComfyFailure:
             return _generation_error(tool, "连不上本机 ComfyUI。", "comfy_unreachable", "comfyui_error")
-    if isinstance(lora_stack, list) and (stack_on_workflow or len([
-        item for item in lora_stack if isinstance(item, dict) and item.get("enabled") is not False
-    ]) > 1):
+    stack_request = None
+    if stack_on_workflow:
+        if isinstance(lora_stack, list):
+            stack_request = lora_stack
+        elif lora["mode"] == "off":
+            stack_request = []
+        elif lora["mode"] == "set":
+            stack_request = [{"name": lora.get("name"), "strength": lora.get("strength"), "enabled": True}]
+    if stack_request is not None:
         from services.tools.lora_stack import apply_lora_stack
         from services.tools.video_host import VideoError
 
         try:
+            for item in stack_request:
+                if not isinstance(item, dict) or item.get("enabled") is False:
+                    continue
+                stored = item.get("name") if isinstance(item.get("name"), str) else ""
+                if not comfy_client.lora_workflow_name(info or {}, stored):
+                    return _generation_error(tool, "LoRA 不在本机列表里。", "lora_not_listed", "comfyui_error")
             injected = apply_lora_stack(
-                workflow, lora_stack,
+                workflow, stack_request,
                 workflow_name=lambda stored: comfy_client.lora_workflow_name(info or {}, stored),
-                allow_chain=False,
+                allow_chain=True,
             )
         except VideoError as exc:
-            reason = exc.code if exc.code in ("lora_not_listed", "lora_slot_missing") else "template_rejected"
-            code = "comfyui_error" if reason == "lora_not_listed" else "template_error"
-            return _generation_error(tool, exc.message, reason, code)
+            reason = "lora_slot_missing" if "槽" in exc.message else "template_rejected"
+            return _generation_error(tool, exc.message, reason, "template_error")
         workflow.clear()
         workflow.update(injected)
         flags["lora"] = 1
@@ -140,24 +151,6 @@ def _apply_generation(tool: str, workflow: dict, fields: dict, generation: dict,
         comfy_poc.set_inputs(workflow, fields["lora_name"], lora_name)
         comfy_poc.set_inputs(workflow, fields["lora_strength_model"], lora["strength"])
         flags["lora"] = 1
-    elif isinstance(lora_stack, list):
-        enabled = [item for item in lora_stack if isinstance(item, dict) and item.get("enabled") is not False]
-        if not enabled:
-            if "lora_strength_model" not in fields:
-                return _generation_error(tool, "当前工作流没有 LoRA 槽。", "lora_slot_missing")
-            comfy_poc.set_inputs(workflow, fields["lora_strength_model"], 0)
-            flags["lora"] = 1
-        elif len(enabled) == 1:
-            if "lora_name" not in fields or "lora_strength_model" not in fields:
-                return _generation_error(tool, "当前工作流没有 LoRA 槽。", "lora_slot_missing")
-            lora_name = comfy_client.lora_workflow_name(
-                info or {}, enabled[0].get("name") if isinstance(enabled[0].get("name"), str) else "",
-            )
-            if not lora_name:
-                return _generation_error(tool, "LoRA 不在本机列表里。", "lora_not_listed", "comfyui_error")
-            comfy_poc.set_inputs(workflow, fields["lora_name"], lora_name)
-            comfy_poc.set_inputs(workflow, fields["lora_strength_model"], enabled[0]["strength"])
-            flags["lora"] = 1
     if model["mode"] == "set":
         slot = "unet" if "unet_name" in fields else "checkpoint" if "ckpt_name" in fields else ""
         if model["kind"] == "unet" and slot != "unet":

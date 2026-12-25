@@ -125,7 +125,7 @@ def apply_lora_stack(graph, stack, *, workflow_name=None, allow_chain: bool = Tr
     职责：按已有节点顺序填 ``lora_XX`` / ``strength_XX``。未用槽写成 ``None``。
     单个节点默认 4 槽；启用项更多时继续写后续已有节点。仍不够时，在最后
     一个 stack 节点后面串接新节点，并改接原来吃它输出的节点。
-    没有启用项时原样返回副本，不改图。
+    没有启用项时把已有槽写成 ``None``，关掉模板里原来的 LoRA。
     参数：``graph`` 是 API 图；``stack`` 是规范化列表；``workflow_name`` 可把库存名换成 Comfy 原文。
     返回值：新的图。
     副作用：不修改 ``graph``。没有 stack 节点、槽位无法放下或名字不合格时抛 ``VideoError``。
@@ -134,11 +134,13 @@ def apply_lora_stack(graph, stack, *, workflow_name=None, allow_chain: bool = Tr
     if not isinstance(graph, dict):
         raise VideoError("request_invalid", "API 图必须是节点映射。")
     edited = copy.deepcopy(graph)
-    if not enabled:
-        return edited
     nodes = _stack_nodes(edited)
     if not nodes:
         raise VideoError("lora_slot_missing", "当前工作流没有 Lora Loader Stack (rgthree) 节点。")
+    if not enabled:
+        for node_id, slot in _collect_slots(edited, nodes):
+            edited[node_id]["inputs"][f"lora_{slot:02d}"] = "None"
+        return edited
     names = []
     for item in enabled:
         raw = item["name"]

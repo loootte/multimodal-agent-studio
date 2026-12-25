@@ -3766,6 +3766,15 @@ class ComfyHandler(BaseHTTPRequestHandler):
                     "unet.safetensors",
                     "sub/unet.safetensors",
                 ], {}]}}}
+            if "Lora Loader Stack (rgthree)" in info:
+                info["Lora Loader Stack (rgthree)"] = {"input": {"required": {"lora_01": [[
+                    "kf-lora.safetensors",
+                    "chars\\hero.safetensors",
+                    "C:/abs.safetensors",
+                    "../nope.safetensors",
+                    "/root.safetensors",
+                    "a//b.safetensors",
+                ], {}]}}}
             self._json(info)
             return
         if parsed.path == "/view":
@@ -7095,11 +7104,15 @@ def _sandbox_cases() -> None:
     script = open(os.path.join(WEB_DIR, "static", "app.js"), encoding="utf-8").read()
     page = open(os.path.join(WEB_DIR, "static", "index.html"), encoding="utf-8").read()
     for needle in ("showToolPackReview", "toolpack-perm", "accept_permissions: accepted", 'toolpack: "工具包"',
-                   "permission_denied", "在沙箱子进程"):
+                   "permission_denied", "在沙箱子进程", "agreeAllToolPackPermissions", "toolpack-review-all"):
         if needle not in script:
             fail(f"页面缺少工具包权限审阅的部分：{needle}")
-    if 'id="toolpack-review"' not in page or "toolpack-review-accept" not in page:
-        fail("页面没有工具包权限审阅区")
+    if 'id="toolpack-review"' not in page or "toolpack-review-accept" not in page \
+            or 'id="toolpack-review-all"' not in page or "同意所有" not in page:
+        fail("页面没有工具包权限审阅区或同意所有按钮")
+    if "agreeAllToolPackPermissions" not in script or "box.checked = true" not in script \
+            or "syncToolPackReview()" not in script:
+        fail("同意所有没有勾选权限并刷新安装按钮状态")
     print("sandbox ok")
 
 

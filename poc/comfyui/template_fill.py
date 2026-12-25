@@ -95,8 +95,17 @@ def set_reference_name(workflow: dict, fields: dict, uploaded_name: str) -> None
 def assert_template_edit(template: dict, filled: dict, fields: dict) -> None:
     if not isinstance(filled, dict):
         raise TemplateError("拒绝提交非模板 JSON。")
-    if set(template) != set(filled):
+    extra = set(filled) - set(template)
+    if set(template) - set(filled):
         raise TemplateError("拒绝提交非模板 JSON：节点集合不一致。")
+    stack_ids = {
+        str(node_id) for node_id, node in list(template.items()) + [(key, filled.get(key)) for key in extra]
+        if isinstance(node, dict) and node.get("class_type") == "Lora Loader Stack (rgthree)"
+    }
+    for node_id in extra:
+        node = filled.get(node_id)
+        if not isinstance(node, dict) or node.get("class_type") != "Lora Loader Stack (rgthree)":
+            raise TemplateError("拒绝提交非模板 JSON：节点集合不一致。")
     allowed = slots(fields)
     for node_id, original in template.items():
         current = filled.get(node_id)
@@ -114,7 +123,14 @@ def assert_template_edit(template: dict, filled: dict, fields: dict) -> None:
                 continue
             if stack_node and isinstance(key, str) and (key.startswith("lora_") or key.startswith("strength_")):
                 continue
-            if current_inputs.get(key) != value:
+            current_value = current_inputs.get(key)
+            if (
+                key in ("model", "clip")
+                and isinstance(value, list) and value and str(value[0]) in stack_ids
+                and isinstance(current_value, list) and current_value and str(current_value[0]) in stack_ids
+            ):
+                continue
+            if current_value != value:
                 raise TemplateError(f"拒绝提交非模板 JSON：节点 {node_id} 的输入 {key} 不在白名单里。")
 
 
