@@ -2325,12 +2325,20 @@ def _library_call(pack, app, op: str, body: dict, revision=None) -> dict:
     if revision is not None:
         payload["revision"] = revision
     ctx = module_tools._ctx(pack, _tool_config(app, pack.name))
+    started = time.perf_counter()
+    sandboxed = not pack.builtin
     if pack.builtin:
         result = _builtin_library(pack, payload, ctx)
     else:
         from services.tools import sandbox
 
         result = sandbox.run(pack, payload, ctx, pack.effective(), function="library")
+    try:
+        from services.tools import protocol as host_protocol
+
+        host_protocol.note_sandbox_ms((time.perf_counter() - started) * 1000, sandboxed=sandboxed)
+    except Exception:
+        pass
     return result if isinstance(result, dict) else {}
 
 

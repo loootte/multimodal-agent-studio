@@ -127,8 +127,8 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 | 操作 | 调用方沙箱看见的结果 |
 | --- | --- |
-| `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。没有像素，没有 blob |
-| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。没有 `referable_image_preview` 授权时，面板只有句柄和元数据。有这项授权时，面板响应带宿主预览 `data_url`，不放宽 CSP，面板自己不拉取 |
+| `list_referable_images` | 句柄、`picture_name`、`rating`（现有图为 `general`）、`ready`、尺寸和所属 id。只含该关键帧的激活版本。沙箱没有像素，没有 blob。调用方有 `referable_image_preview` 时，宿主在面板响应的每一行贴 `preview: "thumb"`、`host_preview: true` 和不超过 32 KiB 的缩略图 `data_url`。没有小图的行不贴预览，面板可以再调 `get_referable_image` |
+| `get_referable_image` | 同上，并带同一个 `picture_name`。宿主另用 `host_resolution`（`blob` 与 `sha256`）读取 PNG。没有 `referable_image_preview` 授权时，面板只有句柄和元数据。有这项授权时，面板响应仍带全图宿主预览 `data_url`（`preview: "full"`），不放宽 CSP，面板自己不拉取 |
 | `list_video_copy_scenes` | 按场景、再按段。每段有句柄、`rating`、`has_text`，以及宿主派生的展示标签 `label`。没有正文，没有六节标志 |
 | `get_scene_video_copy` | 没有 `scene_video_copy_text` 授权时只有句柄、分级和是否有字。有这项授权时，面板响应带这段 `text` |
 | `set_scene_video_copy` | 把一段或多段写回关键帧场景的 `video_segments`。要同时勾选这项调用和 `scene_video_copy_write`。空段和只有小节头的段丢掉。每场最多 32 段，每段最多 8000 字。分级只能是 `general` / `adult`。返回值不带正文 |
@@ -149,7 +149,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 跑视频用的是用户选定的 DaSiWa MiniMaxH3 Director **参考包**，不是 Comfy 工作流。身份是顶层标记 `dasiwa_minimax_h3_reference_pack`、`schema_version` 为 1、`model_mode` 为 `REF2VA`，并且没有 `nodes` / `links`。空的 `nodes` / `links` 也不补。不把参考包 POST 到 Comfy `/prompt`。
 
-场景视频提交用的是 Comfy API 图，不是 Save/Load 参考包。选文件时顶层必须是节点映射，且只有一个 `MiniMaxH3Director`；参考包身份直接拒绝。`enqueue` 只改状态。确认执行后，后台一次只跑一条：轮到时标成 `running`，把图外层包成 `{"prompt": ...}`，经本机 Comfy 提交，并和出图共用队列。进度写回任务。宿主页面轮询任务状态，再按条 `postMessage` `{mas: "panel-event", event: "video_task", task}`。面板不自己拉取，也不连接 Comfy。拷进授权目录成功后标成 `done`。失败标成 `failed`，不退回草稿。`run_director_pack` 仍不提交参考包。`VERIFIED_INJECT_FIELDS` 保持为空，不作为这条执行的开关。
+场景视频提交用的是 Comfy API 图，不是 Save/Load 参考包。选文件时顶层必须是节点映射，且只有一个 `MiniMaxH3Director`；参考包身份直接拒绝。`enqueue` 只改状态。确认执行后，后台一次只跑一条：轮到时标成 `running`，把图外层包成 `{"prompt": ...}`，经本机 Comfy 提交，并和出图共用队列。进度写回任务。宿主页面每秒轮询一次任务状态，再向面板送一条 `{type: "video_tasks", tasks}`，`tasks` 是这一次的全部公开任务视图。面板不自己拉取，也不连接 Comfy。拷进授权目录成功后标成 `done`。失败标成 `failed`，不退回草稿。`run_director_pack` 仍不提交参考包。`VERIFIED_INJECT_FIELDS` 保持为空，不作为这条执行的开关。
 
 API 图按 `class_type` 写入，不写死节点号。`inputs.timeline_data` 与 `inputs.builder_state` 一样是 JSON 字符串：先解析，改完再写回字符串。进来若已是对象，写回同样是 JSON 字符串。短边锁定 768，另一边按第一张参考图的像素比例计算，长边收到 8 的倍数。时长、帧率和提示词写入 `inputs`，并同步已锁定的副本。图片条目按任务句柄增删，新条目带 `type` 为 `image`、长度是 1，并写入该 PNG 的实际像素；非图片条目保留，不改成图片。参考图经已有的 `/upload/image` 上传，不猜 Comfy 的磁盘目录。每次入队给 `DaSiWa_SeedControl` 写一个非 0 的种子。不改 `filename_prefix`。跑完后若 history 能列出成品，就按展示名去掉 Windows 非法字符后的文件名拷到 `od_` 目录，扩展名跟成品。同名已存在时改用 `_02`、`_03` 这种两位序号，不覆盖、不删除已有文件。宿主记下实际文件名，预览按这个名字找成片。history 列不出文件时失败，不猜路径。确认后的 `cancel` 会打断当前 Comfy 或 tela 渲染，调度线程继续跑后面的任务。
 
@@ -300,7 +300,7 @@ def preview(fields, ctx):
 | `GET /api/tools/<name>/catalog` | 表单目录（已过守卫）+ 上面的简介 |
 | `POST /api/tools/<name>/preview` | `{fields}` → `{prompt, summary, fields, used_defaults, rating}`；拒绝时 400 + `code` |
 | `GET/POST /api/sessions/<id>/tools/<name>/drafts/<c_…>`、`POST …/generate` | 内置 `local_draft` 面板的草稿读 / 存 / 出图（#101），只认这个工具登记的有效句柄 |
-| `POST /api/tools/<name>/library` | `{op, body}`。给有 `ui`、且授权记录里有库操作的工具；不因没有 `write_files` 而 404。往工具数据目录写仍要 `write_files`。没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，这条路由不存在。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
+| `POST /api/tools/<name>/library` | `{op, body}`。给有 `ui`、且授权记录里有库操作的工具；不因没有 `write_files` 而 404。往工具数据目录写仍要 `write_files`。没有库声明的内置工具仍是 404。授权里的 `host_ops` 为 400 `host_only`。`panel_ops` 之外的操作是 400 `invalid_parameter`。授权记录没有库名单时，这条路由不存在。`assets` 在 `panel_ops` 里才由宿主直答。先丢掉沙箱 `data_url`，再按 `preview` 为 `full` / `thumb` 的 blob 标记贴图。协议列表上的宿主缩略图同样算宿主预览。没有宿主预览时响应 1 MiB；12 MiB 只在宿主实际贴了预览时使用。请求 256 KiB |
 | `POST /api/tools/<name>/protocol` | 本机 JSON-RPC（`tools/list`、`tools/call`）。白名单只读该工具授权记录的 `protocol.call`。不因此声明 `network`。像素不进响应 |
 | `POST /api/host/grants/directory`、`POST /api/host/grants/pack` | 宿主记下用户选定的目录或参考包文件，响应只有句柄，没有路径 |
 | `POST /api/sessions/<id>/tools/<name>/run` | `{fields, count, aspect_ratio, seed?, backend, privacy, confirmed?}`，返回和发消息相同的事件流。`local_resource` 时强制本机、一张，见上 |
