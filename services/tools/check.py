@@ -5459,6 +5459,71 @@ def _check_issue_189() -> None:
             comfy_poc.fail("tela 接受了穿越 LoRA 目录的名字")
         except VideoError:
             pass
+        nested_root = os.path.join(root, "models")
+        nested_ckpt = os.path.join(nested_root, "diffusion_models", "DaSiWa", "model.safetensors")
+        nested_loras = os.path.join(nested_root, "loras", "minimaxh3")
+        os.makedirs(os.path.dirname(nested_ckpt))
+        os.makedirs(nested_loras)
+        with open(nested_ckpt, "wb") as handle:
+            handle.write(b"ckpt")
+        with open(os.path.join(nested_loras, "foo.safetensors"), "wb") as handle:
+            handle.write(b"lora")
+        os.environ.pop("MAS_LORA_DIR", None)
+        found = tela_run.lora_directory({
+            "checkpoint": nested_ckpt,
+            "executable": os.path.join(root, "tela"),
+            "text_encoder": os.path.join(root, "text"),
+            "ffmpeg": os.path.join(root, "ffmpeg"),
+        })
+        if found != os.path.realpath(os.path.join(nested_root, "loras")):
+            comfy_poc.fail(f"嵌套 checkpoint 没有向上找到 models/loras：{found}")
+        nested_argv = tela_run.build_argv(
+            {
+                "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                "lora_stack": [{"name": "minimaxh3/foo.safetensors", "strength": 0.8, "enabled": True}],
+            },
+            {
+                "executable": os.path.join(root, "tela"),
+                "checkpoint": nested_ckpt,
+                "text_encoder": os.path.join(root, "text"),
+                "ffmpeg": os.path.join(root, "ffmpeg"),
+            },
+            prompt_file=os.path.join(root, "prompt.txt"),
+            ref_files=[],
+            output_path=os.path.join(out, "clip.mp4"),
+        )
+        nested_flag = nested_argv[nested_argv.index("--lora") + 1]
+        if not nested_flag.endswith("foo.safetensors:0.8") or "minimaxh3" not in nested_flag.replace("\\", "/"):
+            comfy_poc.fail(f"带子目录的 LoRA 没有解析进 tela 参数：{nested_argv}")
+        missing_root = os.path.join(root, "no-loras")
+        missing_ckpt = os.path.join(missing_root, "diffusion_models", "DaSiWa", "model.safetensors")
+        os.makedirs(os.path.dirname(missing_ckpt))
+        with open(missing_ckpt, "wb") as handle:
+            handle.write(b"ckpt")
+        try:
+            tela_run.build_argv(
+                {
+                    "size": "672x992", "frame_count": 192, "steps": 20, "seed": 7,
+                    "lora_stack": [{"name": "minimaxh3/foo.safetensors", "strength": 1, "enabled": True}],
+                },
+                {
+                    "executable": os.path.join(root, "tela"),
+                    "checkpoint": missing_ckpt,
+                    "text_encoder": os.path.join(root, "text"),
+                    "ffmpeg": os.path.join(root, "ffmpeg"),
+                },
+                prompt_file=os.path.join(root, "prompt.txt"),
+                ref_files=[],
+                output_path=os.path.join(out, "clip.mp4"),
+            )
+            comfy_poc.fail("缺少 LoRA 目录时仍拼出了 tela 参数")
+        except VideoError as exc:
+            if exc.code != "lora_not_listed":
+                comfy_poc.fail(f"缺少 LoRA 目录时错误码被收成了 {exc.code}")
+        kept = VideoError("lora_not_listed", "宿主还没有配置 LoRA 目录。")
+        if kept.code != "lora_not_listed":
+            comfy_poc.fail(f"VideoError 吞掉了 lora_not_listed：{kept.code}")
+        os.environ["MAS_LORA_DIR"] = loras
 
         graph_path = os.path.join(root, "graph.json")
         with open(graph_path, "w", encoding="utf-8") as handle:
@@ -5548,6 +5613,9 @@ def _check_issue_189() -> None:
             def effective(self):
                 return {"ui"}
 
+        from services import telemetry
+
+        saved_telemetry = telemetry.path()
         app = server.App(data, timeout_sec=5)
         httpd = server.make_httpd(app, port=0)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -5581,6 +5649,7 @@ def _check_issue_189() -> None:
             protocol._has_resource = saved_has
             httpd.shutdown()
             httpd.server_close()
+            telemetry.configure(saved_telemetry)
     finally:
         os.environ.pop("MAS_LORA_DIR", None)
         tela_run.reset_for_tests()

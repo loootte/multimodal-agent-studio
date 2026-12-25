@@ -150,7 +150,7 @@ def build_argv(spec: dict, places: dict, *, prompt_file: str, ref_files: list[st
     ]
     for ref in ref_files:
         argv.extend(["--ref", ref])
-    for flag in _lora_flags(spec):
+    for flag in _lora_flags(spec, places):
         argv.extend(["--lora", flag])
     argv.extend(["-o", output_path])
     if "serve" in argv:
@@ -498,7 +498,7 @@ def lora_directory(places: dict | None = None) -> str | None:
     """宿主配置的 LoRA 目录。
 
     职责：优先 ``MAS_LORA_DIR``，其次 ``tela.json`` 的 ``lora_dir``，再次
-    checkpoint 所在模型根下的 ``loras``。不猜测 ``D:\\tela`` 一类安装目录。
+    从 checkpoint 所在目录向上最多 4 层查找已有的 ``loras``。不猜测 ``D:\\tela`` 一类安装目录。
     参数：``places`` 是已经解析的 tela 路径，可省略。
     返回值：真实目录。没有时为 None。
     副作用：可能读配置文件。
@@ -519,15 +519,19 @@ def lora_directory(places: dict | None = None) -> str | None:
         except VideoError:
             checkpoint = None
     if isinstance(checkpoint, str) and checkpoint:
-        parent = os.path.dirname(os.path.realpath(checkpoint))
-        root = os.path.dirname(parent) if os.path.basename(parent) == "diffusion_models" else parent
-        candidate = os.path.join(root, "loras")
-        if os.path.isdir(candidate):
-            return os.path.realpath(candidate)
+        current = os.path.dirname(os.path.realpath(checkpoint))
+        for _ in range(5):
+            candidate = os.path.join(current, "loras")
+            if os.path.isdir(candidate):
+                return os.path.realpath(candidate)
+            parent = os.path.dirname(current)
+            if not parent or parent == current:
+                break
+            current = parent
     return None
 
 
-def _lora_flags(spec: dict) -> list[str]:
+def _lora_flags(spec: dict, places: dict | None = None) -> list[str]:
     """把启用的 LoRA 收成 tela ``--lora`` 参数。
 
     职责：每条解析到宿主 LoRA 目录内的文件，格式 ``路径:强度``。
@@ -542,7 +546,7 @@ def _lora_flags(spec: dict) -> list[str]:
     enabled = enabled_entries(stack)
     if not enabled:
         return []
-    directory = lora_directory()
+    directory = lora_directory(places)
     if not directory:
         raise VideoError("lora_not_listed", "宿主还没有配置 LoRA 目录。")
     flags = []

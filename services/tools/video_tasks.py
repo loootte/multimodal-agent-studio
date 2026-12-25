@@ -1903,6 +1903,13 @@ def _dispatch_loop() -> None:
             _dispatch_current = job
         try:
             _run_dispatch_job(job)
+        except VideoError as exc:
+            try:
+                event = job.get("cancel_event")
+                code = _CANCEL_CODE if isinstance(event, threading.Event) and event.is_set() else exc.code
+                mark_status(job.get("owner"), job.get("id"), "failed", error_code=code)
+            except Exception:
+                pass
         except Exception:
             try:
                 event = job.get("cancel_event")
