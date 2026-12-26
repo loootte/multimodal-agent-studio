@@ -89,6 +89,7 @@ VIDEO_COPY_SECTIONS = (
 LIBRARY_SCHEMA = "keyframe_manager.library/1"
 IMAGE_RATING = "general"
 _VERSION_ID = re.compile(r"^ver_[0-9a-f]{32}$")
+_LOCAL_REF_ID = re.compile(r"^ri_[0-9a-f]{32}$")
 _SCENE_ID = re.compile(r"^sc_[0-9a-f]{32}$")
 _SCRIPT_ID = re.compile(r"^sp_[0-9a-f]{32}$")
 _SEGMENT_ID = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
@@ -297,11 +298,21 @@ def host_segment_text(provider: str, handle: str) -> str | None:
 def load_referable_png(handle: str) -> tuple[bytes, int, int]:
     """按句柄读取一张可引用图的字节和实际像素。
 
-    职责：从提供方的 blob 读 PNG，并用文件头里的宽高。不交给沙箱。
-    参数：``handle`` 是 ``ver_`` 句柄。
+    职责：``ver_`` 从提供方的 blob 读 PNG。``ri_`` 从宿主本地参考图库读取并核对 sha256。
+    不交给沙箱。找不到或坏了都走 ``images_not_ready``。
+    参数：``handle`` 是 ``ver_`` 或 ``ri_`` 句柄。
     返回值：``(字节, 宽, 高)`` 三个独立的值。宽和高不是再套一层元组。
-    副作用：读提供方数据目录。读不到时抛 ``VideoError``。
+    副作用：读提供方数据目录或本地参考图库。读不到时抛 ``VideoError``。
     """
+    if isinstance(handle, str) and _LOCAL_REF_ID.fullmatch(handle):
+        from services.tools import local_refs
+
+        try:
+            return local_refs.load_png(handle)
+        except VideoError as exc:
+            if exc.code == "images_not_ready":
+                raise
+            raise VideoError("images_not_ready", "所选图片尚未全部就绪。") from exc
     pack = _provider("get_referable_image")
     root, library = _load_library(pack)
     for _scene, _frame, version, row in _iter_images(library, None):
@@ -390,7 +401,11 @@ def sandbox_result(op: str, result: dict) -> dict:
         result = {}
     if op == "list_referable_images":
         rows = result.get("images") if isinstance(result.get("images"), list) else []
-        return {"images": [_sandbox_image(row) for row in rows if isinstance(row, dict)]}
+        viewed = {"images": [_sandbox_image(row) for row in rows if isinstance(row, dict)]}
+        local_rows = result.get("local_images") if isinstance(result.get("local_images"), list) else None
+        if local_rows is not None:
+            viewed["local_images"] = [_sandbox_local_image(row) for row in local_rows if isinstance(row, dict)]
+        return viewed
     if op == "get_referable_image":
         return _sandbox_image(result)
     if op == "list_video_copy_scenes":
@@ -468,11 +483,12 @@ def _fulfill_host_request(
     """完成一次宿主选择。
 
     职责：输出目录回 ``output_grant``。API 图回 ``graph_grant``（``ag_``）和 ``display_name``。
-    ``read_task_prefs`` 回上次的四个字段，不选文件。不回路径，也不回图正文。
-    参数：``request`` 是沙箱的 ``host_request``；选目录或 API 图时 ``confirm`` 必须已确认；
+    本地参考图回 ``ri_`` 句柄、无路径文件名和缩略图。``read_task_prefs`` 回上次的四个字段，不选文件。
+    不回路径，也不回图正文。
+    参数：``request`` 是沙箱的 ``host_request``；选目录、API 图或参考图时 ``confirm`` 必须已确认；
     ``host_path`` 或 ``host_choice`` 是宿主页面已经拿到的选择，不来自沙箱。读偏好不用这两项。
-    返回值：句柄和显示名。没有路径。
-    副作用：确认通过后的选择会写入授权记录并审计。读偏好不写授权。选择号用过即丢。
+    返回值：句柄和显示名，或参考图列表。没有路径。
+    副作用：确认通过后的选择会写入授权记录或本地参考图库并审计。读偏好不写授权。选择号用过即丢。
     """
     from services.tools import host_choice as choices
 
@@ -487,6 +503,10 @@ def _fulfill_host_request(
             "graph_grant": prefs.get("graph_grant"),
             "graph_display_name": prefs.get("graph_display_name"),
         }
+    if kind == "pick_reference_images":
+        return _fulfill_reference_images(
+            confirm=confirm, host_path=host_path, host_choice=host_choice,
+        )
     if kind not in ("pick_output_directory", "pick_comfy_api_graph"):
         return {"error": {"code": "request_invalid", "message": "未知的宿主请求。"}}
     path = choices.take(host_choice) if host_choice else None
@@ -528,6 +548,62 @@ def _fulfill_host_request(
         output_grant.audit("output.grant", op=str(kind), ok=False, error_code=exc.code)
         return {"error": {"code": exc.code, "message": exc.message}}
     return {"graph_grant": grant, "display_name": name}
+
+
+def _fulfill_reference_images(*, confirm, host_path, host_choice) -> dict:
+    """确认后导入本地参考图。
+
+    职责：路径只从一次性选择号或测试用的宿主路径取出。返回句柄、文件名和缩略图。
+    参数：``confirm`` 必须为真；``host_choice`` 或 ``host_path`` 由宿主页面提交。
+    返回值：``images`` 和可选 ``skipped``。没有路径。
+    副作用：写入本地参考图库。审计不记路径。
+    """
+    from services.tools import host_choice as choices
+    from services.tools import local_refs
+
+    paths = choices.take_many(host_choice) if host_choice else None
+    if not paths and isinstance(host_path, str) and host_path.strip():
+        paths = [host_path.strip()]
+    if confirm is not True:
+        output_grant.audit("output.grant", op="pick_reference_images", ok=False, error_code="confirm_required")
+        return {"error": {"code": "confirm_required", "message": "这次选择需要确认。"}}
+    if not paths:
+        output_grant.audit("output.grant", op="pick_reference_images", ok=False, error_code="request_invalid")
+        return {"error": {"code": "request_invalid", "message": "还没有选择。"}}
+    try:
+        imported = local_refs.import_paths(paths)
+    except VideoError as exc:
+        output_grant.audit("output.grant", op="pick_reference_images", ok=False, error_code=exc.code)
+        return {"error": {"code": exc.code, "message": exc.message}}
+    images = []
+    for row in imported.get("images") or []:
+        if not isinstance(row, dict):
+            continue
+        item = _panel_local_image(row)
+        images.append(item)
+        handle = item.get("handle")
+        size = 0
+        if isinstance(handle, str):
+            try:
+                raw, _width, _height = local_refs.load_png(handle)
+                size = len(raw)
+            except VideoError:
+                size = 0
+        output_grant.audit(
+            "output.grant", op="pick_reference_images", ok=True,
+            handle_kind=handle if isinstance(handle, str) else None,
+            bytes=size,
+        )
+    if not images:
+        output_grant.audit("output.grant", op="pick_reference_images", ok=False, error_code="request_invalid")
+    result = {"images": images}
+    skipped = imported.get("skipped")
+    if isinstance(skipped, list) and skipped:
+        result["skipped"] = [
+            {"display_name": item.get("display_name"), "reason": item.get("reason")}
+            for item in skipped if isinstance(item, dict)
+        ]
+    return result
 
 
 def segment_display_labels() -> dict[str, str]:
@@ -870,8 +946,11 @@ def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
     """
     if not isinstance(parsed, dict) or isinstance(parsed.get("error"), dict):
         return parsed
-    if op == "list_referable_images" and _has_resource(caller, "referable_image_preview"):
-        return _attach_list_thumbs(parsed)
+    if op == "list_referable_images":
+        viewed = _attach_local_images(parsed)
+        if _has_resource(caller, "referable_image_preview"):
+            return _attach_list_thumbs(viewed)
+        return viewed
     if op == "get_referable_image" and _has_resource(caller, "referable_image_preview"):
         provider = _provider(op, required=False)
         raw = host_pixels(provider.name, parsed.get("handle")) if provider is not None else None
@@ -1493,7 +1572,9 @@ def _provider_op(pack, name: str, arguments: dict) -> dict:
         if scene_id is not None and (not isinstance(scene_id, str) or _SCENE_ID.fullmatch(scene_id) is None):
             raise VideoError("handle_invalid", "场景句柄不正确。")
         images = [row for _scene, _frame, _version, row in _iter_images(library, scene_id)]
-        return {"images": images}
+        from services.tools import local_refs
+
+        return {"images": images, "local_images": local_refs.list_meta()}
     if name == "get_referable_image":
         handle_id = arguments.get("handle")
         if not isinstance(handle_id, str) or _VERSION_ID.fullmatch(handle_id) is None:
@@ -1696,6 +1777,60 @@ def _read_blob(root: str, blob, digest) -> bytes:
     with _cache_lock:
         _blob_cache[cache_key] = {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "payload": payload}
     return payload
+
+
+def _sandbox_local_image(row: dict) -> dict:
+    """沙箱可以留下的本地参考图元数据。
+
+    职责：留下句柄、无路径文件名、分级和尺寸。不留缩略图和像素。
+    参数：``row`` 是宿主侧的一行。
+    返回值：新的 dict。
+    副作用：无。
+    """
+    rating = known_rating(row.get("rating")) or IMAGE_RATING
+    name = row.get("display_name")
+    if not isinstance(name, str) or not name.strip() or "/" in name or "\\" in name or ".." in name:
+        name = "image.png"
+    handle = row.get("handle")
+    return {
+        "handle": handle if isinstance(handle, str) else "",
+        "display_name": name.strip()[:80],
+        "rating": rating,
+        "width": row.get("width"),
+        "height": row.get("height"),
+    }
+
+
+def _panel_local_image(row: dict) -> dict:
+    """面板可以留下的本地参考图。
+
+    职责：在沙箱字段上加上宿主缩略图标记。没有路径。
+    参数：``row`` 是导入或列表里的一行。
+    返回值：新的 dict。
+    副作用：无。
+    """
+    item = _sandbox_local_image(row)
+    url = row.get("data_url")
+    if isinstance(url, str) and url.startswith("data:image/png;base64,"):
+        item["preview"] = "thumb"
+        item["host_preview"] = True
+        item["data_url"] = url
+    return item
+
+
+def _attach_local_images(parsed: dict) -> dict:
+    """给面板的参考图列表补上已保存的本地图和缩略图。
+
+    职责：不改原来的 ``images`` 数组。缩略图走缓存，不在每次列表时重编码全图。
+    参数：``parsed`` 是已经剥过的列表对象。
+    返回值：带 ``local_images`` 的新对象。
+    副作用：可能读本地参考图库的缩略图缓存。
+    """
+    from services.tools import local_refs
+
+    viewed = dict(parsed)
+    viewed["local_images"] = [_panel_local_image(row) for row in local_refs.list_panel()]
+    return viewed
 
 
 def _sandbox_image(row: dict) -> dict:

@@ -1412,7 +1412,7 @@ def _without_data_urls(value, *, keep_host_preview: bool = False):
 def _host_choose_route(handler: BaseHTTPRequestHandler) -> None:
     """宿主页面弹出系统文件选择，只回选择号和显示名。
 
-    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框。路径留在宿主进程。
+    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框，本地参考图用多选图片对话框。路径留在宿主进程。
     参数：``handler`` 是 HTTP 请求，正文只有 ``kind``。
     返回值：无。
     副作用：可能弹出系统对话框，并暂存路径。响应里没有路径。

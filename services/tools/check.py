@@ -166,6 +166,7 @@ def self_check() -> None:
     _check_library_route_without_write()
     _check_library_protocol_fulfillment()
     _check_issue_184()
+    _check_issue_192()
     _check_scene_video_task_poll()
     _check_referable_png_tuple()
     _check_video_tasks_survive_reload()
@@ -2646,6 +2647,357 @@ def _check_issue_184() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("issue 184 host preview ok")
+
+
+def _check_issue_192() -> None:
+    """本地参考图：系统多选、确认导入、ri_ 句柄、列表恢复和任务引用。"""
+    import hashlib
+    import io
+    import shutil
+    import struct
+    import tempfile
+    import zlib
+
+    from services.tools import host_choice, local_refs, output_grant, packs, protocol, sandbox, video_tasks
+
+    def tiny_png(width: int, height: int, seed: int = 0) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        rows = bytearray()
+        for y in range(height):
+            rows.append(0)
+            for x in range(width):
+                rows.extend(((x + seed) & 255, (y * 3 + seed) & 255, (x + y + seed) & 255))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+
+    def write_bytes(path: str, raw: bytes) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(raw)
+
+    root = tempfile.mkdtemp(prefix="mas-issue-192-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        protocol.clear_pixels()
+        local_refs.reset_for_tests()
+        host_choice.reset_for_tests()
+        video_tasks.reset_for_tests()
+        output_grant.clear_audit()
+        provider_src = os.path.join(root, "provider")
+        caller_src = os.path.join(root, "caller")
+        os.makedirs(os.path.join(provider_src, "ui"))
+        os.makedirs(os.path.join(caller_src, "ui"))
+        ops = list(protocol.PROVIDER_OPS)
+        provider = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.1.0", "description": "提供方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": True, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "关键帧", "panel": {"script": "ui/panel.js", "title": "关键帧", "mount": "dialog"}},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"panel_ops": ["list_scenes"], "host_ops": ["commit_version"], "protocol_ops": ops},
+        }
+        caller = {
+            "schema": packs.SCHEMA, "name": "sv_panel", "version": "0.1.0", "description": "调用方夹具。",
+            "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {"ui": True, "network": False, "write_files": False, "read_local_content": False,
+                            "send_local_to_model": False},
+            "ui": {"title": "场景视频", "panel": {"script": "ui/panel.js", "title": "场景视频", "mount": "dialog"}},
+            "protocol": {"role": "consumer", "transport": "in_process", "network": False,
+                         "provider": "keyframe_manager", "calls": ops,
+                         "resources": ["referable_image_preview", "video_task_pack"]},
+            "library": {"panel_ops": ["protocol_request", "host_request", "resource_request"], "host_ops": []},
+        }
+        for folder, manifest in ((provider_src, provider), (caller_src, caller)):
+            with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+                handle.write("MASPanels.define(function(){});\n")
+        with open(os.path.join(provider_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write("def library(payload, ctx):\n    return {'op': (payload or {}).get('op')}\n")
+        with open(os.path.join(caller_src, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "def library(payload, ctx):\n"
+                "    body = (payload or {}).get('body') or {}\n"
+                "    op = (payload or {}).get('op')\n"
+                "    if op == 'protocol_request':\n"
+                "        return {'protocol': {'transport': 'in_process', 'network': False,\n"
+                "            'provider': 'keyframe_manager', 'op': body.get('op'),\n"
+                "            'body': body.get('body') or {}, 'confirm': True, 'audit': True,\n"
+                "            'grant': 'grant_record_only'}}\n"
+                "    if op == 'host_request':\n"
+                "        return {'host_request': {'kind': body.get('kind'), 'transport': 'in_process',\n"
+                "            'network': False, 'sandbox_receives_path': False}}\n"
+                "    if op == 'resource_request':\n"
+                "        return {'resource': {'transport': 'in_process', 'network': False,\n"
+                "            'kind': body.get('kind'), 'op': body.get('op'), 'body': body.get('body') or {},\n"
+                "            'confirm': False, 'audit': True, 'grant': 'grant_record_only'}}\n"
+                "    return {'op': op}\n"
+            )
+        for folder in (provider_src, caller_src):
+            info = packs.inspect(folder)
+            if info["problems"]:
+                comfy_poc.fail(f"本地参考图夹具不合格：{info['problems']}")
+            packs.install(folder, info["accept"])
+        png = tiny_png(6, 4, 3)
+        digest = hashlib.sha256(png).hexdigest()
+        version_id = "ver_" + "ab" * 16
+        scene_id = "sc_" + "cd" * 16
+        frame_id = "kf_" + "ef" * 16
+        vs_id = "vs_" + "12" * 16
+        data_dir = sandbox.pack_data_dir("keyframe_manager")
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        write_bytes(os.path.join(data_dir, "blobs", digest + ".png"), png)
+        library = {
+            "schema": protocol.LIBRARY_SCHEMA, "revision": 1, "scene_ids": [scene_id],
+            "scenes": {scene_id: {
+                "id": scene_id, "title": "图", "keyframe_ids": [frame_id],
+                "video_segments": [{"id": vs_id, "rating": "general", "text": "一段文案"}],
+            }},
+            "keyframes": {frame_id: {
+                "id": frame_id, "scene_id": scene_id, "picture_name": "Picture 1",
+                "version_ids": [version_id], "active_version_id": version_id,
+            }},
+            "versions": {version_id: {
+                "id": version_id, "keyframe_id": frame_id, "status": "generated",
+                "image": {"blob": f"blobs/{digest}.png", "sha256": digest, "width": 6, "height": 4},
+            }},
+        }
+        with open(os.path.join(data_dir, "library.json"), "w", encoding="utf-8") as handle:
+            json.dump(library, handle)
+
+        picked_dir = os.path.join(root, "picked")
+        png_path = os.path.join(picked_dir, "hero.png")
+        jpeg_path = os.path.join(picked_dir, "shot.jpg")
+        webp_path = os.path.join(picked_dir, "shot.webp")
+        bad_path = os.path.join(picked_dir, "notes.txt")
+        write_bytes(png_path, tiny_png(8, 5, 1))
+        write_bytes(bad_path, b"not-an-image")
+        pillow_ok = local_refs.pillow_available()
+        if pillow_ok:
+            from PIL import Image
+
+            picture = Image.new("RGB", (7, 5), (12, 34, 56))
+            picture.save(jpeg_path, "JPEG")
+            picture.save(webp_path, "WEBP")
+
+        def _open_images(kind):
+            if kind != "pick_reference_images":
+                return None
+            chosen = [png_path, bad_path]
+            if pillow_ok:
+                chosen.extend([jpeg_path, webp_path])
+            return chosen
+
+        host_choice.set_opener(_open_images)
+        picked = host_choice.choose("pick_reference_images")
+        dumped_pick = json.dumps(picked, ensure_ascii=False)
+        names = picked.get("display_names") if isinstance(picked.get("display_names"), list) else []
+        if not str(picked.get("choice") or "").startswith("hc_") or "hero.png" not in names \
+                or "notes.txt" not in names or picked_dir in dumped_pick or "path" in picked \
+                or any("/" in str(item) or "\\" in str(item) for item in names):
+            comfy_poc.fail(f"多选参考图把路径交出去了：{picked}")
+
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server as web_server
+
+        class _Tools:
+            @staticmethod
+            def effective(_name):
+                return {}
+
+        class _App:
+            tools = _Tools()
+
+        class _Handler:
+            def __init__(self, payload: bytes):
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+                self.rfile = io.BytesIO(payload)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        def post(document: dict):
+            raw = json.dumps(document).encode("utf-8")
+            handler = _Handler(raw)
+            web_server._tool_library_route(handler, _App(), "POST", "sv_panel")
+            text = handler.wfile.getvalue().decode("utf-8")
+            return handler.status, json.loads(text), text
+
+        status, denied, raw = post({
+            "op": "host_request", "host_choice": picked["choice"],
+            "body": {"kind": "pick_reference_images"},
+        })
+        if denied.get("code") != "confirm_required" or picked_dir in raw or "hero.png" in raw:
+            comfy_poc.fail(f"未确认的参考图选择不该导入：{status} {raw[:240]}")
+
+        host_choice.set_opener(_open_images)
+        picked = host_choice.choose("pick_reference_images")
+        status, imported, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": picked["choice"],
+            "body": {"kind": "pick_reference_images"},
+        })
+        rows = imported.get("images") if isinstance(imported, dict) else None
+        skipped = imported.get("skipped") if isinstance(imported, dict) else None
+        if status != 200 or not isinstance(rows, list) or not rows:
+            comfy_poc.fail(f"确认后没有导入参考图：{status} {raw[:400]}")
+        if picked_dir in raw or png_path in raw or "path" in imported:
+            comfy_poc.fail(f"导入结果带了路径：{raw[:400]}")
+        first = rows[0]
+        handle = first.get("handle")
+        preview = first.get("data_url")
+        if not isinstance(handle, str) or not handle.startswith("ri_") or len(handle) != 35 \
+                or first.get("display_name") != "hero.png" or first.get("rating") != "general" \
+                or first.get("width") != 8 or first.get("height") != 5 \
+                or not isinstance(preview, str) or not preview.startswith("data:image/png;base64,") \
+                or first.get("host_preview") is not True:
+            comfy_poc.fail(f"导入行形状不对：{first}")
+        if not isinstance(skipped, list) or not any(item.get("display_name") == "notes.txt" for item in skipped):
+            comfy_poc.fail(f"无效文件没有进入 skipped：{imported}")
+        if pillow_ok:
+            got_names = {row.get("display_name") for row in rows}
+            if "shot.jpg" not in got_names or "shot.webp" not in got_names:
+                comfy_poc.fail(f"JPEG/WebP 没有转成参考图：{got_names}")
+        loaded = protocol.load_referable_png(handle)
+        if not isinstance(loaded, tuple) or len(loaded) != 3 or loaded[1] != 8 or loaded[2] != 5 \
+                or not loaded[0].startswith(b"\x89PNG\r\n\x1a\n"):
+            comfy_poc.fail(f"ri_ 句柄没有读出 PNG：{loaded[1:] if isinstance(loaded, tuple) else loaded}")
+
+        host_choice.set_opener(lambda kind: [png_path] if kind == "pick_reference_images" else None)
+        again = host_choice.choose("pick_reference_images")
+        status, reused, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": again["choice"],
+            "body": {"kind": "pick_reference_images"},
+        })
+        reused_rows = reused.get("images") if isinstance(reused, dict) else None
+        if status != 200 or not reused_rows or reused_rows[0].get("handle") != handle:
+            comfy_poc.fail(f"同一张图没有复用 ri_ 句柄：{status} {raw[:240]}")
+
+        audit_text = json.dumps(output_grant.audit_log(), ensure_ascii=False)
+        if picked_dir in audit_text or png_path in audit_text or jpeg_path in audit_text:
+            comfy_poc.fail(f"审计记下了本地路径：{audit_text[:400]}")
+        if not any(item.get("op") == "pick_reference_images" and item.get("ok") is True
+                   and str(item.get("handle_kind") or "").startswith("ri_")
+                   for item in output_grant.audit_log()):
+            comfy_poc.fail(f"导入没有按宿主审计记下句柄：{output_grant.audit_log()}")
+
+        status, listed, raw = post({
+            "op": "protocol_request", "body": {"op": "list_referable_images", "body": {}},
+        })
+        images = listed.get("images") if isinstance(listed, dict) else None
+        local_images = listed.get("local_images") if isinstance(listed, dict) else None
+        if status != 200 or not isinstance(images, list) or len(images) != 1 \
+                or images[0].get("handle") != version_id:
+            comfy_poc.fail(f"关键帧 images 被本地图改掉了：{status} {raw[:300]}")
+        if not isinstance(local_images, list) or not any(row.get("handle") == handle for row in local_images):
+            comfy_poc.fail(f"列表没有带回 local_images：{listed}")
+        local_row = next(row for row in local_images if row.get("handle") == handle)
+        if local_row.get("display_name") != "hero.png" or local_row.get("rating") != "general" \
+                or not str(local_row.get("data_url") or "").startswith("data:image/png;base64,"):
+            comfy_poc.fail(f"local_images 行不完整：{local_row}")
+        if picked_dir in raw or "blobs/" in raw:
+            comfy_poc.fail(f"列表泄漏了路径：{raw[:300]}")
+
+        sandbox_view = protocol.handle("sv_panel", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_referable_images", "arguments": {}},
+        })
+        sandbox_text = json.dumps(sandbox_view, ensure_ascii=False)
+        if "data:image" in sandbox_text or picked_dir in sandbox_text:
+            comfy_poc.fail(f"沙箱列表看到了缩略图或路径：{sandbox_text[:400]}")
+
+        created = video_tasks.create("sv_panel", {
+            "image_handles": [version_id, handle],
+            "segment_handle": vs_id,
+            "fps": 24,
+        })
+        if created.get("image_handles") != [version_id, handle]:
+            comfy_poc.fail(f"任务没有接受混合句柄：{created}")
+        spec = video_tasks._normalize_tela({
+            "image_handles": [handle, version_id],
+            "image_ratings": ["adult", "general"],
+            "segment_handle": vs_id,
+            "segment_rating": "general",
+            "output_grant": "od_" + "ab" * 16,
+            "duration_sec": 1,
+            "size": "32x32",
+            "steps": 4,
+            "seed": 1,
+        }, task=False)
+        if spec.get("image_handles") != [handle, version_id] or spec.get("image_ratings") != ["adult", "general"] \
+                or spec.get("rating") != "adult":
+            comfy_poc.fail(f"tela 没有接受 ri_ 分级：{spec}")
+        if handle not in video_tasks.referenced_image_handles(prefix="ri_"):
+            comfy_poc.fail("任务引用的 ri_ 句柄没有被登记")
+        if local_refs.delete_if_unreferenced(handle):
+            comfy_poc.fail("仍被任务引用的本地图被删掉了")
+
+        local_refs.reset_for_tests()
+        restored = protocol.load_referable_png(handle)
+        if restored[0] != loaded[0] or restored[1] != 8:
+            comfy_poc.fail("重启后本地参考图读不出来")
+        missing = "ri_" + "00" * 16
+        try:
+            protocol.load_referable_png(missing)
+            comfy_poc.fail("缺失的 ri_ 句柄没有失败")
+        except Exception as exc:
+            if getattr(exc, "code", None) != "images_not_ready":
+                comfy_poc.fail(f"缺失的 ri_ 句柄错误码不对：{exc}")
+        index_path = os.path.join(sandbox.DATA_DIR, "local_refs", "index.json")
+        with open(index_path, encoding="utf-8") as handle_io:
+            stored = json.load(handle_io)
+        digest_local = next(
+            item.get("sha256") for item in stored.get("images") or []
+            if isinstance(item, dict) and item.get("handle") == handle
+        )
+        with open(os.path.join(sandbox.DATA_DIR, "local_refs", "blobs", digest_local + ".png"), "wb") as handle_io:
+            handle_io.write(b"corrupt")
+        local_refs.reset_for_tests()
+        try:
+            protocol.load_referable_png(handle)
+            comfy_poc.fail("损坏的本地图没有失败")
+        except Exception as exc:
+            if getattr(exc, "code", None) != "images_not_ready":
+                comfy_poc.fail(f"损坏的本地图错误码不对：{exc}")
+
+        panels_js = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "static", "panels.js"), encoding="utf-8").read()
+        if "pick_reference_images" not in panels_js or "display_names" not in panels_js \
+                or "确认由宿主导入这些参考图" not in panels_js:
+            comfy_poc.fail("宿主页面没有接上本地参考图多选确认")
+        frame_csp = open(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web", "tool_panels.py"), encoding="utf-8").read()
+        if "sandbox allow-scripts; default-src 'none'" not in frame_csp:
+            comfy_poc.fail("iframe 沙箱或 CSP 被放宽了")
+    finally:
+        host_choice.reset_for_tests()
+        local_refs.reset_for_tests()
+        video_tasks.reset_for_tests()
+        protocol.clear_pixels()
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("issue 192 local reference images ok")
 
 
 def _check_scene_video_task_poll() -> None:
