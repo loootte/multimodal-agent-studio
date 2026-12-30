@@ -55,7 +55,7 @@ _TELA_ONLY = (
     "image_ratings", "segment_rating", "frame_count", "size", "steps", "seed", "handoff", "rating",
 )
 _ID = "vt_"
-_IMAGE = re.compile(r"^ver_[0-9a-f]{32}$")
+_IMAGE = re.compile(r"^(?:ver|ri)_[0-9a-f]{32}$")
 _SEGMENT = re.compile(r"^(?:vs|sg|sc)_[0-9a-f]{32}$")
 _GRANT = re.compile(r"^od_[0-9a-f]{32}$")
 _GRAPH = re.compile(r"^ag_[0-9a-f]{32}$")
@@ -1316,6 +1316,30 @@ def stored_backend(owner: str, task_id) -> str | None:
             return None
         backend = task.get("backend")
     return backend if backend in (_COMFY, _TELA) else None
+
+
+def referenced_image_handles(*, prefix: str | None = None) -> set[str]:
+    """当前任务表里出现过的参考图句柄。
+
+    职责：给本地参考图清理核对引用。不改任务。
+    参数：``prefix`` 为 ``ri_`` 或 ``ver_`` 时只收这类句柄。
+    返回值：句柄集合。
+    副作用：可能读任务文件。
+    """
+    found = set()
+    with _lock:
+        _load()
+        for task in _tasks.values():
+            handles = task.get("image_handles")
+            if not isinstance(handles, list):
+                continue
+            for handle in handles:
+                if not isinstance(handle, str) or _IMAGE.fullmatch(handle) is None:
+                    continue
+                if prefix and not handle.startswith(prefix):
+                    continue
+                found.add(handle)
+    return found
 
 
 def contains(owner: str, task_id) -> bool:

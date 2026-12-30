@@ -83,14 +83,20 @@
 
   function choiceError(kind, message, code) {
     const error = new Error(message);
-    error.code = code || (kind === "pick_comfy_api_graph" ? "pack_not_director" : "output_dir_not_granted");
+    const fallback = kind === "pick_comfy_api_graph" ? "pack_not_director"
+      : kind === "pick_reference_images" ? "request_invalid" : "output_dir_not_granted";
+    error.code = code || fallback;
     return error;
   }
 
-  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph"]);
+  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph", "pick_reference_images"]);
+
+  function pathlessName(value) {
+    return typeof value === "string" && value && !/[\\/]/.test(value) && !value.includes("..");
+  }
 
   async function chooseHostGrant(kind, posted, base) {
-    // 只有选目录和选 API 图才走系统选择。读偏好不弹窗。路径只留在宿主进程。
+    // 只有选目录、选 API 图和选本地参考图才走系统选择。读偏好不弹窗。路径只留在宿主进程。
     // 已记住的输出目录直接复用。只有 body.replace === true 才再弹系统文件夹框。
     if (!HOST_PICK_KINDS.has(kind)) {
       throw choiceError(kind, "未知的宿主请求。", "request_invalid");
@@ -110,11 +116,16 @@
     const which = kind;
     const chosen = await call("POST", "/api/host/choose", { kind: which, replace });
     const name = chosen && typeof chosen.display_name === "string" ? chosen.display_name : "";
-    if (!chosen || typeof chosen.choice !== "string" || !name || /[\\/]/.test(name) || name.includes("..")
+    const listed = chosen && Array.isArray(chosen.display_names) ? chosen.display_names : [name];
+    if (!chosen || typeof chosen.choice !== "string" || !pathlessName(name)
+        || listed.some((item) => !pathlessName(item))
         || chosen.path || chosen.host_path) {
       throw choiceError(which, "还没有选择。");
     }
-    if (!window.confirm("确认由宿主保存这项授权。路径不会进入面板。")) {
+    const confirmText = which === "pick_reference_images"
+      ? ("确认由宿主导入这些参考图。路径不会进入面板。\n" + listed.join("\n"))
+      : "确认由宿主保存这项授权。路径不会进入面板。";
+    if (!window.confirm(confirmText)) {
       await call("POST", "/api/host/choose/cancel", { choice: chosen.choice }).catch(() => {});
       throw choiceError(which, "这次选择需要确认。", "confirm_required");
     }
