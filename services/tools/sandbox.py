@@ -50,6 +50,9 @@ VIOLATION_TEXT = {
 
 # 由网页宿主设置（apps/web/server.py）：数据目录。没设置时用仓库下的 data/ 兜底，一样不许读。
 DATA_DIR: str | None = None
+_MIGRATE_LOCK = threading.Lock()
+_LEGACY_LIBRARY = "keyframe_manager"
+_MERGED_LIBRARY = "scene_video"
 
 
 def data_dirs() -> list[str]:
@@ -70,7 +73,72 @@ def pack_data_dir(name: str) -> str | None:
     base = DATA_DIR or os.environ.get("MAS_DATA_DIR")
     if not base:
         return None
+    path = os.path.join(os.path.realpath(base), "toolpack_data", name)
+    if name == _MERGED_LIBRARY:
+        _migrate_legacy_keyframe_library(path)
+    return path
+
+
+def _toolpack_root(name: str) -> str | None:
+    """不触发迁移的数据目录路径。迁移自己用，避免递归。"""
+    base = DATA_DIR or os.environ.get("MAS_DATA_DIR")
+    if not base:
+        return None
     return os.path.join(os.path.realpath(base), "toolpack_data", name)
+
+
+def _copy_file_atomic(source: str, dest: str) -> None:
+    """把一个文件复制到 dest。先写同目录临时文件再替换，避免半写。"""
+    folder = os.path.dirname(dest)
+    os.makedirs(folder, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".migrate-", suffix=".part", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as outgoing:
+            with open(source, "rb") as incoming:
+                shutil.copyfileobj(incoming, outgoing)
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+        os.replace(temporary, dest)
+        temporary = ""
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def _migrate_legacy_keyframe_library(dest_root: str) -> None:
+    """把旧关键帧库非破坏性复制到 scene_video 数据目录。
+
+    职责：仅当 ``scene_video/library.json`` 还不存在、且 ``keyframe_manager/library.json`` 存在时复制
+    ``library.json`` 和 ``blobs/``。不删除、不修改原目录。先复制 blob，最后原子写入 library.json。
+    参数：``dest_root`` 是 scene_video 的数据目录。
+    返回值：无。
+    副作用：可能新建 dest 目录和文件。已有 library.json 时立即返回，不扫盘。
+    """
+    dest_library = os.path.join(dest_root, "library.json")
+    if os.path.isfile(dest_library):
+        return
+    source_root = _toolpack_root(_LEGACY_LIBRARY)
+    if not source_root:
+        return
+    source_library = os.path.join(source_root, "library.json")
+    if not os.path.isfile(source_library):
+        return
+    with _MIGRATE_LOCK:
+        if os.path.isfile(dest_library):
+            return
+        if not os.path.isfile(source_library):
+            return
+        os.makedirs(dest_root, exist_ok=True)
+        source_blobs = os.path.join(source_root, "blobs")
+        dest_blobs = os.path.join(dest_root, "blobs")
+        if os.path.isdir(source_blobs):
+            os.makedirs(dest_blobs, exist_ok=True)
+            for name in os.listdir(source_blobs):
+                source_blob = os.path.join(source_blobs, name)
+                if not os.path.isfile(source_blob) or name.startswith("."):
+                    continue
+                _copy_file_atomic(source_blob, os.path.join(dest_blobs, name))
+        _copy_file_atomic(source_library, dest_library)
 
 
 def _site_paths() -> list[str]:

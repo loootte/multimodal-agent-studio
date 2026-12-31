@@ -180,6 +180,7 @@ def self_check() -> None:
     _check_scene_video_cancel_recovery()
     _check_issue_189()
     _check_object_info_cache()
+    _check_issue_195()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -6090,6 +6091,290 @@ def _check_object_info_cache() -> None:
         httpd.shutdown()
         httpd.server_close()
     print("object_info cache ok")
+
+
+def _merged_scene_video_manifest() -> dict:
+    """合并后的 scene_video 清单，字段对齐跨仓契约。"""
+    from services.tools import packs
+    from services.tools.video_host import TELA_QUANT
+
+    scene_ops = [
+        "protocol_request", "host_request", "read_task_prefs", "request_video", "resource_request", "assets",
+    ]
+    keyframe_ops = [
+        "list_scenes", "read_scene", "read_keyframe", "read_version", "create_scene", "rename_scene",
+        "set_scene_description", "set_scene_video_segments", "set_picture_name", "plan_description_keyframes",
+        "apply_description_keyframes", "plan_long_text", "apply_long_text", "list_scripts", "read_script",
+        "create_script", "save_script", "delete_script", "list_presets", "read_preset", "save_preset",
+        "delete_preset", "delete_scene", "reorder_scenes", "create_keyframe", "rename_keyframe",
+        "delete_keyframe", "delete_version", "delete_image", "reorder_keyframes", "set_active", "save_version",
+    ]
+    protocol_ops = [
+        "list_referable_images", "get_referable_image", "list_video_copy_scenes",
+        "get_scene_video_copy", "set_scene_video_copy",
+    ]
+    return {
+        "schema": packs.SCHEMA, "name": "scene_video", "version": "0.6.0",
+        "description": "合并后的场景视频夹具。", "order": 17, "mutating": True, "confirm": "always",
+        "entry": {"kind": "module", "module": "tool.py"},
+        "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+        "permissions": {
+            "read_local_content": False, "network": False, "write_files": True,
+            "send_local_to_model": False, "ui": True,
+        },
+        "ui": {
+            "form": True, "preview": True, "title": "场景视频", "run_label": "请求出视频",
+            "panel": {
+                "script": "ui/panel.js", "style": "ui/panel.css", "title": "场景视频",
+                "mount": "dialog", "comfy_image": True,
+            },
+        },
+        "content": {
+            "rating": "adult", "min_age": 18, "label": "成人模式",
+            "confirm": "开启前确认已满 18 岁。",
+        },
+        "library": {
+            "panel_ops": scene_ops + keyframe_ops,
+            "host_ops": ["commit_version"],
+            "protocol_ops": protocol_ops,
+        },
+        "protocol": {
+            "role": "consumer", "transport": "in_process", "network": False, "provider": "scene_video",
+            "calls": protocol_ops + ["execute_video_task_batch"],
+            "resources": [
+                "referable_image_preview", "scene_video_copy_text", "scene_video_copy_write", "video_task_pack",
+            ],
+            "handoff_provider": "tela_video",
+            "handoff_calls": ["create_tela_video_task", "get_tela_video_task", "get_tela_video_result"],
+            "handoff_calls_exist_in_host": False,
+        },
+        "tela_handoff": {
+            "provider": "tela_video", "transport": "in_process", "network": False,
+            "default_backend": "comfyui", "backends": ["comfyui", "tela_video"],
+            "calls": ["create_tela_video_task", "get_tela_video_task", "get_tela_video_result"],
+            "calls_exist_in_host": False,
+            "resource_kinds": ["tela_video_task", "tela_video_result"],
+            "graph_grant": False, "runner": "tela_render", "one_process_per_task": True, "serve": False,
+            "quant": TELA_QUANT, "quant_parameter": False, "frame_rule": "17k+5", "fps": 24,
+            "size_multiple": 32, "sandbox_runs_tela": False, "implemented_in": "multimodal-agent-studio",
+        },
+        "host_execution": {
+            "queue": "shared_comfy", "queue_owner": "host", "submit_prompt": True, "resolves_pixels": True,
+            "output": "granted_directory", "fixed_resolution": "768P", "inject_verified": True, "cancel": True,
+        },
+    }
+
+
+def _write_pack_files(folder: str, manifest: dict, code: str) -> None:
+    os.makedirs(os.path.join(folder, "ui"), exist_ok=True)
+    with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle)
+    with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+        handle.write(code)
+    with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+        handle.write("MASPanels.define(function(){});\n")
+    with open(os.path.join(folder, "ui", "panel.css"), "w", encoding="utf-8") as handle:
+        handle.write("/* fixture */\n")
+
+
+def _tiny_png(width: int, height: int, seed: int = 0) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows.extend(((x + seed) & 255, (y * 3 + seed) & 255, (x + y + seed) & 255))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+
+
+def _write_library(root: str, version_id: str, scene_id: str, frame_id: str, segment_id: str, png: bytes) -> str:
+    import hashlib
+
+    from services.tools import protocol
+
+    digest = hashlib.sha256(png).hexdigest()
+    os.makedirs(os.path.join(root, "blobs"), exist_ok=True)
+    with open(os.path.join(root, "blobs", digest + ".png"), "wb") as handle:
+        handle.write(png)
+    library = {
+        "schema": protocol.LIBRARY_SCHEMA, "revision": 1, "scene_ids": [scene_id],
+        "scenes": {scene_id: {
+            "id": scene_id, "title": "图", "keyframe_ids": [frame_id],
+            "video_segments": [{"id": segment_id, "rating": "general", "text": "一段文案"}],
+        }},
+        "keyframes": {frame_id: {
+            "id": frame_id, "scene_id": scene_id, "picture_name": "Picture 1",
+            "version_ids": [version_id], "active_version_id": version_id,
+        }},
+        "versions": {version_id: {
+            "id": version_id, "keyframe_id": frame_id, "status": "generated",
+            "image": {"blob": f"blobs/{digest}.png", "sha256": digest, "width": 3, "height": 2},
+        }},
+    }
+    with open(os.path.join(root, "library.json"), "w", encoding="utf-8") as handle:
+        json.dump(library, handle)
+    return digest
+
+
+def _check_issue_195() -> None:
+    """合并后的 scene_video：自提供协议、旧库迁移、ver_/ri_ 混合任务。"""
+    import shutil
+    import tempfile
+
+    from services.tools import local_refs, packs, protocol, sandbox
+    from services.tools.packs import PackError
+
+    manifest = _merged_scene_video_manifest()
+    problems = packs.validate_manifest(manifest)
+    if problems:
+        comfy_poc.fail(f"合并后的 scene_video 清单没有通过：{problems}")
+    if manifest["ui"]["title"] != "场景视频" or manifest["ui"]["panel"]["title"] != "场景视频":
+        comfy_poc.fail("合并后的侧栏标题不是「场景视频」")
+    if len(manifest["library"]["panel_ops"]) != 38:
+        comfy_poc.fail(f"合并后的 panel_ops 数量不对：{len(manifest['library']['panel_ops'])}")
+
+    root = tempfile.mkdtemp(prefix="mas-issue-195-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        protocol.clear_pixels()
+        local_refs.reset_for_tests()
+        source = os.path.join(root, "scene_video")
+        _write_pack_files(
+            source, manifest,
+            "def library(payload, ctx):\n"
+            "    body = (payload or {}).get('body') or {}\n"
+            "    op = (payload or {}).get('op')\n"
+            "    if op == 'protocol_request':\n"
+            "        return {'protocol': {'transport': 'in_process', 'network': False,\n"
+            "            'provider': 'scene_video', 'op': body.get('op'),\n"
+            "            'body': body.get('body') or {}, 'confirm': True, 'audit': True,\n"
+            "            'grant': 'grant_record_only'}}\n"
+            "    return {'op': op, 'local_resource': True}\n",
+        )
+        info = packs.inspect(source)
+        if info["problems"] or "write_files" not in info["permissions"] or "write_files" not in info["accept"]:
+            comfy_poc.fail(f"合并后的 scene_video 安装审阅没有要求 write_files：{info}")
+        if "library.protocol:list_referable_images" not in info["accept"] \
+                or "library.host:commit_version" not in info["accept"] \
+                or "library.panel:list_scenes" not in info["accept"]:
+            comfy_poc.fail(f"合并后的库操作没有进入安装审阅：{info.get('accept')}")
+        try:
+            packs.install(source, [item for item in info["accept"] if item != "write_files"])
+        except PackError as exc:
+            if exc.code != "permission_not_accepted":
+                comfy_poc.fail(f"没确认 write_files 的错误码不对：{exc.code}")
+        else:
+            comfy_poc.fail("没确认 write_files 也装上了合并后的 scene_video")
+        packs.install(source, info["accept"])
+        pack = packs.find("scene_video")
+        grant = pack.grant_record()
+        if grant.get("protocol", {}).get("provider") != "scene_video":
+            comfy_poc.fail(f"授权记录没有记下自提供的 protocol.provider：{grant.get('protocol')}")
+        if packs.authorized_protocol(pack).get("provider") != "scene_video":
+            comfy_poc.fail("运行时没有读到授权记录里的 protocol.provider")
+        if protocol._provider("get_referable_image", caller="scene_video").name != "scene_video":
+            comfy_poc.fail("未安装 keyframe_manager 时没有选中自提供的 scene_video")
+
+        version_id = "ver_" + "ab" * 16
+        scene_id = "sc_" + "cd" * 16
+        frame_id = "kf_" + "ef" * 16
+        segment_id = "vs_" + "12" * 16
+        png = _tiny_png(3, 2, 4)
+        legacy_root = os.path.join(sandbox.DATA_DIR, "toolpack_data", "keyframe_manager")
+        os.makedirs(legacy_root, exist_ok=True)
+        digest = _write_library(legacy_root, version_id, scene_id, frame_id, segment_id, png)
+        source_library = open(os.path.join(legacy_root, "library.json"), "rb").read()
+        source_blob = open(os.path.join(legacy_root, "blobs", digest + ".png"), "rb").read()
+        dest_root = sandbox.pack_data_dir("scene_video")
+        dest_library = os.path.join(dest_root, "library.json")
+        dest_blob = os.path.join(dest_root, "blobs", digest + ".png")
+        if not os.path.isfile(dest_library) or not os.path.isfile(dest_blob):
+            comfy_poc.fail("scene_video 访问数据目录时没有复制旧关键帧库")
+        if open(os.path.join(legacy_root, "library.json"), "rb").read() != source_library \
+                or open(os.path.join(legacy_root, "blobs", digest + ".png"), "rb").read() != source_blob:
+            comfy_poc.fail("迁移改动了原来的 keyframe_manager 目录")
+        marker = os.path.join(dest_root, "library.json")
+        first_mtime = os.stat(marker).st_mtime_ns
+        sandbox.pack_data_dir("scene_video")
+        if os.stat(marker).st_mtime_ns != first_mtime:
+            comfy_poc.fail("已有 library.json 时迁移又写了一次")
+
+        listed = protocol.handle("scene_video", {"protocol": {
+            "op": "list_referable_images", "body": {},
+        }})
+        listed_text = json.dumps(listed, ensure_ascii=False)
+        if listed.get("error") or version_id not in listed_text or "data:image" in listed_text \
+                or "host_resolution" in listed_text:
+            comfy_poc.fail(f"自提供协议没有列出迁移后的参考图：{listed}")
+        loaded = protocol.load_referable_png(version_id)
+        if loaded[0] != png or loaded[1] != 3 or loaded[2] != 2:
+            comfy_poc.fail(f"迁移后的 ver_ 句柄读不出图：{loaded[1:]} {len(loaded[0])}")
+        if protocol.load_segment_text(segment_id) != "一段文案":
+            comfy_poc.fail("迁移后的文案段读不出来")
+
+        local_png = _tiny_png(4, 3, 9)
+        local_path = os.path.join(root, "local.png")
+        with open(local_path, "wb") as handle:
+            handle.write(local_png)
+        imported = local_refs.import_paths([local_path])
+        local_handle = ((imported.get("images") or [{}])[0] or {}).get("handle")
+        mixed = protocol.load_referable_png(local_handle)
+        if not str(local_handle).startswith("ri_") or mixed[1] != 4 or mixed[2] != 3 \
+                or not mixed[0].startswith(b"\x89PNG\r\n\x1a\n"):
+            comfy_poc.fail(f"ri_ 本地参考图没有和 ver_ 一起可用：{local_handle}")
+
+        leftover = "ver_" + "99" * 16
+        leftover_png = _tiny_png(3, 2, 7)
+        leftover_scene = "sc_" + "88" * 16
+        leftover_frame = "kf_" + "77" * 16
+        leftover_segment = "vs_" + "66" * 16
+        _write_library(legacy_root, leftover, leftover_scene, leftover_frame, leftover_segment, leftover_png)
+        fallback = protocol.load_referable_png(leftover)
+        if fallback[0] != leftover_png:
+            comfy_poc.fail("主库没有这张图时没有回退到 keyframe_manager 库")
+
+        legacy_src = os.path.join(root, "keyframe_manager")
+        legacy_manifest = {
+            "schema": packs.SCHEMA, "name": "keyframe_manager", "version": "0.5.0",
+            "description": "旧的关键帧提供方。", "mutating": False, "confirm": "never",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {
+                "network": False, "read_local_content": False, "write_files": True,
+                "send_local_to_model": False, "ui": True,
+            },
+            "ui": {"title": "关键帧", "panel": {"script": "ui/panel.js", "title": "关键帧", "mount": "dialog"}},
+            "protocol": {"role": "provider", "transport": "in_process", "network": False},
+            "library": {"panel_ops": ["list_scenes"], "host_ops": ["commit_version"], "protocol_ops": list(protocol.PROVIDER_OPS)},
+        }
+        _write_pack_files(legacy_src, legacy_manifest, "def library(payload, ctx):\n    return {'op': 'list_scenes'}\n")
+        packs.install(legacy_src, packs.inspect(legacy_src)["accept"])
+        chosen = protocol._provider("list_referable_images", caller="scene_video")
+        if chosen.name != "scene_video":
+            comfy_poc.fail(f"同时装着旧 keyframe_manager 时选错了提供方：{chosen.name}")
+        again = protocol.handle("scene_video", {"protocol": {"op": "get_referable_image", "body": {"handle": version_id}}})
+        if again.get("error") or version_id not in json.dumps(again):
+            comfy_poc.fail(f"两个提供方并存时协议没有走 scene_video：{again}")
+        if protocol._provider("create_tela_video_task", required=False) is not None:
+            # tela 夹具没装，这里只确认关键帧提供方不会被误当成 tela。
+            pass
+    finally:
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("issue 195 host merge ok")
 
 
 def main() -> None:

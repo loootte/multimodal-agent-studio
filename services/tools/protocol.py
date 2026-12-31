@@ -1,6 +1,7 @@
 """本机跨工具协议。形状由已安装包声明，传输只在宿主进程内。
 
-职责：关键帧工具经 ``library.protocol_ops`` 提供四项能力。场景视频工具经 ``protocol.calls`` 调用。
+职责：提供方经 ``library.protocol_ops`` 提供四项能力。调用方经 ``protocol.calls`` 调用。
+合并后的 ``scene_video`` 可以自己提供这些能力（``protocol.provider`` 等于自己的名字）。
 ``tela_video`` 经 ``library.protocol_ops`` 提供三个生成调用。场景视频经授权记录里的 ``handoff_calls`` 交给宿主，
 由宿主在本进程转给 tela，沙箱之间不直接调用。
 运行时白名单只读授权记录。``get_referable_image`` 的 ``host_resolution`` 只给宿主定位 PNG。
@@ -271,6 +272,12 @@ def host_pixels(provider: str, handle: str) -> bytes | None:
         if not root:
             return raw
         path = os.path.join(root, "blobs", digest + ".png")
+        if not os.path.isfile(path):
+            _pixels.pop(key, None)
+            _pixel_meta.pop(key, None)
+            if provider != "keyframe_manager":
+                return host_pixels("keyframe_manager", handle)
+            return None
         stat = os.stat(path)
         if stat.st_mtime_ns != mtime_ns or stat.st_size != size:
             _pixels.pop(key, None)
@@ -279,6 +286,8 @@ def host_pixels(provider: str, handle: str) -> bytes | None:
     except OSError:
         _pixels.pop(key, None)
         _pixel_meta.pop(key, None)
+        if provider != "keyframe_manager":
+            return host_pixels("keyframe_manager", handle)
         return None
     return raw
 
@@ -314,7 +323,28 @@ def load_referable_png(handle: str) -> tuple[bytes, int, int]:
                 raise
             raise VideoError("images_not_ready", "所选图片尚未全部就绪。") from exc
     pack = _provider("get_referable_image")
-    root, library = _load_library(pack)
+    loaded = _png_from_library(pack.name, handle)
+    if loaded is not None:
+        return loaded
+    if pack.name != "keyframe_manager":
+        loaded = _png_from_library("keyframe_manager", handle)
+        if loaded is not None:
+            return loaded
+    raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+
+
+def _png_from_library(name: str, handle: str) -> tuple[bytes, int, int] | None:
+    """从指定工具的库里按 ``ver_`` 句柄读 PNG。
+
+    职责：库不存在或句柄不在这份库里时返回 None，不抛错，留给回退。
+    参数：``name`` 是工具数据目录名；``handle`` 是版本句柄。
+    返回值：``(字节, 宽, 高)``，或 None。
+    副作用：可能读该目录的 library.json 和 blob。
+    """
+    try:
+        root, library = _load_library_named(name)
+    except VideoError:
+        return None
     for _scene, _frame, version, row in _iter_images(library, None):
         if row.get("handle") != handle or not isinstance(version, dict):
             continue
@@ -322,7 +352,7 @@ def load_referable_png(handle: str) -> tuple[bytes, int, int]:
         raw = _read_blob(root, image.get("blob"), image.get("sha256"))
         width, height = _png_size(raw)
         return raw, width, height
-    raise VideoError("images_not_ready", "所选图片尚未全部就绪。")
+    return None
 
 
 def _png_size(raw: bytes) -> tuple[int, int]:
@@ -351,11 +381,26 @@ def load_segment_text(handle: str) -> str:
     副作用：读提供方库。不改库。
     """
     pack = _provider("get_scene_video_copy")
-    _root, library = _load_library(pack)
+    text = _segment_from_library(pack.name, handle)
+    if text is not None:
+        return text
+    if pack.name != "keyframe_manager":
+        text = _segment_from_library("keyframe_manager", handle)
+        if text is not None:
+            return text
+    raise VideoError("request_invalid", "没有可用的视频文案。")
+
+
+def _segment_from_library(name: str, handle: str) -> str | None:
+    """从指定工具的库里按段句柄读正文。找不到返回 None。"""
+    try:
+        _root, library = _load_library_named(name)
+    except VideoError:
+        return None
     for row in _segments(library, with_text=True):
         if row.get("handle") == handle and isinstance(row.get("text"), str) and row["text"].strip():
             return row["text"]
-    raise VideoError("request_invalid", "没有可用的视频文案。")
+    return None
 
 
 def whole_segment_prompt(text: str) -> str:
@@ -882,7 +927,7 @@ def _listed(caller: str) -> list[dict]:
             continue
         elif name == "set_scene_video_copy" and "scene_video_copy_write" not in resources:
             continue
-        if name in PROVIDER_OPS and _provider(name, required=False) is None:
+        if name in PROVIDER_OPS and _provider(name, required=False, caller=caller) is None:
             continue
         out.append({
             "name": name,
@@ -899,7 +944,7 @@ def _listed(caller: str) -> list[dict]:
     for name in TELA_OPS:
         if name not in allowed and name not in handoff:
             continue
-        if _provider(name, required=False) is None:
+        if _provider(name, required=False, caller=caller) is None:
             continue
         out.append({
             "name": name,
@@ -952,8 +997,10 @@ def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
             return _attach_list_thumbs(viewed)
         return viewed
     if op == "get_referable_image" and _has_resource(caller, "referable_image_preview"):
-        provider = _provider(op, required=False)
+        provider = _provider(op, required=False, caller=caller)
         raw = host_pixels(provider.name, parsed.get("handle")) if provider is not None else None
+        if not raw and provider is not None and provider.name != "keyframe_manager":
+            raw = host_pixels("keyframe_manager", parsed.get("handle"))
         if raw:
             viewed = dict(parsed)
             viewed["preview"] = "full"
@@ -962,8 +1009,10 @@ def _apply_resource_view(caller: str, op: str, parsed: dict) -> dict:
             _note_add("preview_count", 1)
             return viewed
     if op == "get_scene_video_copy" and _has_resource(caller, "scene_video_copy_text"):
-        provider = _provider(op, required=False)
+        provider = _provider(op, required=False, caller=caller)
         text = host_segment_text(provider.name, parsed.get("handle")) if provider is not None else None
+        if not isinstance(text, str) and provider is not None and provider.name != "keyframe_manager":
+            text = host_segment_text("keyframe_manager", parsed.get("handle"))
         if isinstance(text, str):
             viewed = dict(parsed)
             viewed["text"] = text
@@ -1020,7 +1069,7 @@ def require_tela_grant(caller: str, op: str, kind: str) -> None:
         raise VideoError("request_invalid", "资源种类不正确。")
     if op not in set(_call_names(caller)) | set(_handoff_names(caller)):
         raise VideoError("protocol_not_granted", "这项协议能力没有授权。重新安装并勾选之后才会生效。")
-    provider = _provider(op)
+    provider = _provider(op, caller=caller)
     wanted = _handoff_provider_name(caller)
     if wanted and provider.name != wanted:
         raise VideoError("provider_unavailable", "交接的提供方没有这项能力。")
@@ -1179,20 +1228,66 @@ def _tela_status_view(caller: str, view: dict, *, result: bool) -> dict:
     return out
 
 
-def _provider(op: str, required: bool = True):
+def _declared_provider(pack) -> str | None:
+    """调用方授权记录里声明的 protocol.provider。
+
+    职责：只读授权记录。没有这条就返回 None，不回读 tool.json。
+    参数：``pack`` 是工具包。
+    返回值：工具名，或 None。
+    副作用：可能读授权记录。
+    """
+    from services.tools import packs
+
+    if pack is None:
+        return None
+    provider = packs.authorized_protocol(pack).get("provider")
+    return provider if isinstance(provider, str) and provider else None
+
+
+def _consumer_providers(discovered) -> list[str]:
+    """已安装调用方声明的 protocol.provider，去重并保持发现顺序。"""
+    names = []
+    for pack in discovered:
+        provider = _declared_provider(pack)
+        if provider and provider not in names:
+            names.append(provider)
+    return names
+
+
+def _provider(op: str, required: bool = True, caller: str | None = None):
     """哪个已安装工具的授权记录提供这项能力。
 
-    职责：只看 ``library.protocol_ops``。名为 keyframe_manager 的提供方优先。
-    参数：``op`` 是操作名；``required`` 为假时找不到就返回 None。
+    职责：只看 ``library.protocol_ops``。优先调用方声明的 ``protocol.provider``，
+    包括 ``protocol.provider == pack.name`` 的自提供。声明的提供方没有这项操作时
+    （例如 tela 调用），再按其余提供方选择。旧的 keyframe_manager 仍可作为回退。
+    参数：``op`` 是操作名；``required`` 为假时找不到就返回 None；``caller`` 是调用方工具名。
     返回值：工具包，或 None。
     副作用：可能读授权记录。找不到且 ``required`` 时抛 ``VideoError``。
     """
     from services.tools import packs
 
+    discovered = packs.discover()
     found = []
-    for pack in packs.discover():
+    for pack in discovered:
         if op in packs.authorized_library(pack)["protocol_ops"]:
             found.append(pack)
+    by_name = {pack.name: pack for pack in found}
+    if isinstance(caller, str) and caller:
+        caller_pack = next((pack for pack in discovered if pack.name == caller), None)
+        wanted = _declared_provider(caller_pack)
+        if wanted and wanted in by_name:
+            return by_name[wanted]
+    declared = [by_name[name] for name in _consumer_providers(discovered) if name in by_name]
+    if len(declared) == 1:
+        return declared[0]
+    if len(declared) > 1:
+        scene = [pack for pack in declared if pack.name == "scene_video"]
+        if scene:
+            return scene[0]
+        return declared[0]
+    scene = [pack for pack in found if pack.name == "scene_video"]
+    if scene:
+        return scene[0]
     named = [pack for pack in found if pack.name == "keyframe_manager"]
     if named:
         return named[0]
@@ -1241,9 +1336,9 @@ def _dispatch(caller: str, name: str, arguments: dict, grants_root: str | None):
     副作用：见各项。
     """
     if name in PROVIDER_OPS:
-        return _provider_op(_provider(name), name, arguments)
+        return _provider_op(_provider(name, caller=caller), name, arguments)
     if name == "set_scene_video_copy":
-        return _write_scene_segments(_provider("get_scene_video_copy"), arguments)
+        return _write_scene_segments(_provider("get_scene_video_copy", caller=caller), arguments)
     if name in TASK_OPS:
         return _video_task(caller, name, arguments)
     if name == "run_director_pack":
@@ -1406,9 +1501,14 @@ def _load_library(pack) -> tuple[str, dict]:
     返回值：数据目录和库对象。
     副作用：读文件。不写回。
     """
+    return _load_library_named(pack.name)
+
+
+def _load_library_named(name: str) -> tuple[str, dict]:
+    """按工具名读取 library.json。scene_video 会先做旧库非破坏性复制。"""
     from services.tools import sandbox
 
-    root = sandbox.pack_data_dir(pack.name)
+    root = sandbox.pack_data_dir(name)
     if not root:
         raise VideoError("library_unreadable", "提供方的库读不出来。")
     path = os.path.join(root, "library.json")
@@ -1452,7 +1552,7 @@ def _load_library(pack) -> tuple[str, dict]:
             "data": data,
         }
     if previous is not None:
-        _drop_provider_media(pack.name)
+        _drop_provider_media(name)
     return root, data
 
 
@@ -1589,6 +1689,23 @@ def _provider_op(pack, name: str, arguments: dict) -> dict:
             _store_pixels(pack.name, handle_id, root, digest, payload)
             row["host_resolution"] = {"blob": blob, "sha256": digest}
             return row
+        if pack.name != "keyframe_manager":
+            try:
+                legacy_root, legacy_library = _load_library_named("keyframe_manager")
+            except VideoError:
+                legacy_root, legacy_library = None, None
+            if isinstance(legacy_library, dict) and isinstance(legacy_root, str):
+                for _scene, _frame, version, row in _iter_images(legacy_library, None):
+                    if row["handle"] != handle_id:
+                        continue
+                    image = version.get("image") if isinstance(version.get("image"), dict) else {}
+                    digest = image.get("sha256")
+                    blob = image.get("blob")
+                    payload = _read_blob(legacy_root, blob, digest)
+                    _store_pixels("keyframe_manager", handle_id, legacy_root, digest, payload)
+                    _store_pixels(pack.name, handle_id, legacy_root, digest, payload)
+                    row["host_resolution"] = {"blob": blob, "sha256": digest}
+                    return row
         raise VideoError("handle_invalid", "这张图还不能引用。")
     if name == "list_video_copy_scenes":
         return {"segments": _segments(library, with_text=False)}
@@ -1602,6 +1719,20 @@ def _provider_op(pack, name: str, arguments: dict) -> dict:
         if isinstance(text, str):
             _copies[(pack.name, handle_id)] = text
         return row
+    if pack.name != "keyframe_manager":
+        try:
+            _legacy_root, legacy_library = _load_library_named("keyframe_manager")
+        except VideoError:
+            legacy_library = None
+        if isinstance(legacy_library, dict):
+            for row in _segments(legacy_library, with_text=True):
+                if row.get("handle") != handle_id:
+                    continue
+                text = row.get("text")
+                if isinstance(text, str):
+                    _copies[("keyframe_manager", handle_id)] = text
+                    _copies[(pack.name, handle_id)] = text
+                return row
     raise VideoError("handle_invalid", "没有这段视频文案。")
 
 
