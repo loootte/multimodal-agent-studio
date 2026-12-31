@@ -9267,6 +9267,31 @@ def _keyframe_import_case(base: str) -> None:
         )
         if status != 400 or json.loads(raw).get("code") != "confirm_required" or picked in raw:
             fail(f"未确认的关键帧导入不该执行：{status} {raw[:240]}")
+        overflow_paths = []
+        for index in range(17):
+            path = os.path.join(picked, f"overflow-{index:02d}.png")
+            with open(path, "wb") as handle:
+                handle.write(plain)
+            overflow_paths.append(path)
+        host_choice.set_opener(lambda kind: overflow_paths if kind == "pick_keyframe_images" else None)
+        chosen = json.loads(request("POST", base + "/api/host/choose", {"kind": "pick_keyframe_images"})[1])
+        imports_path = os.path.join(sandbox.pack_data_dir("scene_video") or "", "imports.json")
+        stored_before = open(imports_path, encoding="utf-8").read() if os.path.isfile(imports_path) else None
+        status, raw = request(
+            "POST", base + "/api/tools/scene_video/library",
+            {"op": "host_request", "confirmed": True, "host_choice": chosen["choice"],
+             "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 1}},
+        )
+        overflow = json.loads(raw)
+        overflow_message = str(overflow.get("message") or "")
+        if status != 400 or overflow.get("code") != "request_invalid" \
+                or "16" not in overflow_message or "17" not in overflow_message \
+                or "分批导入" not in overflow_message \
+                or picked in raw or any(path in raw for path in overflow_paths):
+            fail(f"超过 16 张关键帧不该静默截断：{status} {raw[:400]}")
+        stored_after = open(imports_path, encoding="utf-8").read() if os.path.isfile(imports_path) else None
+        if stored_after != stored_before:
+            fail("超过 16 张关键帧时工具包 import_keyframe 不该被调用")
         host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
         chosen = json.loads(request("POST", base + "/api/host/choose", {"kind": "pick_keyframe_images"})[1])
         status, raw = request(

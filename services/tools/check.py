@@ -6559,6 +6559,33 @@ def _check_keyframe_import() -> None:
         if denied.get("code") != "confirm_required" or picked_dir in raw:
             comfy_poc.fail(f"未确认的关键帧导入不该执行：{status} {raw[:240]}")
 
+        overflow_paths = []
+        for index in range(17):
+            path = os.path.join(picked_dir, f"overflow-{index:02d}.png")
+            with open(path, "wb") as handle:
+                handle.write(plain)
+            overflow_paths.append(path)
+        host_choice.set_opener(lambda kind: overflow_paths if kind == "pick_keyframe_images" else None)
+        chosen = host_choice.choose("pick_keyframe_images")
+        status, overflow, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": chosen["choice"],
+            "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 3},
+        })
+        imports_path = os.path.join(sandbox.pack_data_dir("scene_video"), "imports.json")
+        overflow_message = str(overflow.get("message") or "")
+        if status != 400 or overflow.get("code") != "request_invalid" \
+                or "16" not in overflow_message or "17" not in overflow_message \
+                or "分批导入" not in overflow_message \
+                or picked_dir in raw or any(path in raw for path in overflow_paths) \
+                or os.path.isfile(imports_path):
+            comfy_poc.fail(f"超过 16 张关键帧不该静默截断：{status} {raw[:400]}")
+        if not any(
+            item.get("op") == "pick_keyframe_images" and item.get("ok") is False
+            and item.get("error_code") == "request_invalid"
+            for item in output_grant.audit_log()
+        ):
+            comfy_poc.fail("超过 16 张关键帧没有记失败审计")
+
         host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
         chosen = host_choice.choose("pick_keyframe_images")
         status, imported, raw = post({

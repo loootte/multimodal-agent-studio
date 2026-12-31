@@ -23,6 +23,7 @@ def fulfill(pack, app, request: dict, *, confirm, host_path, host_choice, reques
     """完成一次关键帧图片导入。
 
     职责：必须已确认，且授权 ``host_ops`` 含 ``import_keyframe``。多张图按顺序导入并串联 revision。
+    超过 ``_MAX_BATCH`` 张时整批拒绝，一张都不写入。
     参数：``pack`` / ``app`` 是当前工具和宿主；``request`` 是沙箱信封；``request_body`` 是面板原文。
     返回值：``revision`` 和 ``imported``。没有路径。
     副作用：取走一次性选择号，读图片，调用工具包。
@@ -51,10 +52,13 @@ def fulfill(pack, app, request: dict, *, confirm, host_path, host_choice, reques
     if not paths:
         output_grant.audit("output.grant", op="pick_keyframe_images", ok=False, error_code="request_invalid")
         return {"error": {"code": "request_invalid", "message": "还没有选择。"}}
+    if len(paths) > _MAX_BATCH:
+        output_grant.audit("output.grant", op="pick_keyframe_images", ok=False, error_code="request_invalid")
+        return {"error": {"code": "request_invalid", "message": f"单次最多导入 {_MAX_BATCH} 张关键帧图片，你选择了 {len(paths)} 张，请分批导入。"}}
     imported = []
     latest = revision if isinstance(revision, int) and not isinstance(revision, bool) else None
     try:
-        for path in paths[:_MAX_BATCH]:
+        for path in paths:
             item, latest = _import_one(pack, app, path, scene_id, latest)
             imported.append(item)
     except VideoError as exc:
