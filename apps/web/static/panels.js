@@ -84,12 +84,12 @@
   function choiceError(kind, message, code) {
     const error = new Error(message);
     const fallback = kind === "pick_comfy_api_graph" ? "pack_not_director"
-      : kind === "pick_reference_images" ? "request_invalid" : "output_dir_not_granted";
+      : (kind === "pick_reference_images" || kind === "pick_keyframe_images") ? "request_invalid" : "output_dir_not_granted";
     error.code = code || fallback;
     return error;
   }
 
-  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph", "pick_reference_images"]);
+  const HOST_PICK_KINDS = new Set(["pick_output_directory", "pick_comfy_api_graph", "pick_reference_images", "pick_keyframe_images"]);
 
   function pathlessName(value) {
     return typeof value === "string" && value && !/[\\/]/.test(value) && !value.includes("..");
@@ -122,7 +122,9 @@
         || chosen.path || chosen.host_path) {
       throw choiceError(which, "还没有选择。");
     }
-    const confirmText = which === "pick_reference_images"
+    const confirmText = which === "pick_keyframe_images"
+      ? ("确认由宿主导入这些关键帧图片并读取其中的提示词和 workflow 参数。路径不会进入面板。\n" + listed.join("\n"))
+      : which === "pick_reference_images"
       ? ("确认由宿主导入这些参考图。路径不会进入面板。\n" + listed.join("\n"))
       : "确认由宿主保存这项授权。路径不会进入面板。";
     if (!window.confirm(confirmText)) {

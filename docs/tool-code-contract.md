@@ -110,7 +110,7 @@ Key Frame Manager 要在自己的读结果里把全图标在版本图片对象�
 
 ### 跨工具协议（`protocol`）
 
-出视频工具和关键帧工具不互相读库文件。宿主提供本机协议：消息形状对齐 MCP 的 `tools/list` 和 `tools/call`，传输只在宿主进程内。已安装工具的沙箱不是网络 MCP 客户端，`network` 保持 false，也不能连接本机 Comfy。
+出视频工具和关键帧工具不互相读库文件。合并后的 `scene_video` 可以自己提供 `library.protocol_ops`，`protocol.role` 仍是 `consumer`，`protocol.provider` 等于 `scene_video`。宿主提供本机协议：消息形状对齐 MCP 的 `tools/list` 和 `tools/call`，传输只在宿主进程内。已安装工具的沙箱不是网络 MCP 客户端，`network` 保持 false，也不能连接本机 Comfy。运行时优先选调用方授权记录里的 `protocol.provider`；即使同时还装着旧的 `keyframe_manager`，也不因两个提供方冲突。`scene_video` 访问自己的数据目录时，若还没有 `library.json` 而旧的 `keyframe_manager` 库存在，宿主把 `library.json` 和 `blobs/` 非破坏性复制过来。`ver_` 句柄先查主提供方，找不到再回退旧库。
 
 `tool.json` 可以多一个对象 `protocol`。调用方用 `calls` 列出能调用的操作，用 `resources` 列出授权的资源种类。提供方能力写在 `library.protocol_ops`。
 

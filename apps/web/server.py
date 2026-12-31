@@ -1412,7 +1412,7 @@ def _without_data_urls(value, *, keep_host_preview: bool = False):
 def _host_choose_route(handler: BaseHTTPRequestHandler) -> None:
     """宿主页面弹出系统文件选择，只回选择号和显示名。
 
-    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框，本地参考图用多选图片对话框。路径留在宿主进程。
+    职责：目录用文件夹对话框，Director 包用单个 JSON 文件对话框，本地参考图和关键帧图片用多选图片对话框。路径留在宿主进程。
     参数：``handler`` 是 HTTP 请求，正文只有 ``kind``。
     返回值：无。
     副作用：可能弹出系统对话框，并暂存路径。响应里没有路径。
@@ -1698,12 +1698,24 @@ def _tool_library_route(handler: BaseHTTPRequestHandler, app, method: str, name:
         )
         if envelope:
             result = _without_data_urls(result)
-            result = host_protocol.fulfill_library_result(
-                pack.name, result,
-                confirm=True if body.get("confirmed") is True else None,
-                host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
-                host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
-            )
+            host_req = result.get("host_request") if isinstance(result, dict) else None
+            if isinstance(host_req, dict) and host_req.get("kind") == "pick_keyframe_images":
+                from services.tools import keyframe_import
+
+                result = keyframe_import.fulfill(
+                    pack, app, host_req,
+                    confirm=True if body.get("confirmed") is True else None,
+                    host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
+                    host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
+                    request_body=raw_body,
+                )
+            else:
+                result = host_protocol.fulfill_library_result(
+                    pack.name, result,
+                    confirm=True if body.get("confirmed") is True else None,
+                    host_path=body.get("host_path") if isinstance(body.get("host_path"), str) else None,
+                    host_choice=body.get("host_choice") if isinstance(body.get("host_choice"), str) else None,
+                )
             if isinstance(result, dict):
                 result = _without_data_urls(result, keep_host_preview=True)
         elif isinstance(result, dict):

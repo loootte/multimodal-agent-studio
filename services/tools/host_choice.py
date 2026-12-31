@@ -17,7 +17,8 @@ import uuid
 from services.tools.video_host import VideoError
 
 _CHOICE = "hc_"
-_KINDS = ("pick_output_directory", "pick_comfy_api_graph", "pick_reference_images")
+_KINDS = ("pick_output_directory", "pick_comfy_api_graph", "pick_reference_images", "pick_keyframe_images")
+_IMAGE_KINDS = ("pick_reference_images", "pick_keyframe_images")
 _IMAGE_TYPES = (
     ("Images", "*.png *.jpg *.jpeg *.webp"),
     ("PNG", "*.png"),
@@ -78,7 +79,7 @@ def choose(kind: str, *, reuse: bool = False) -> dict:
 
     职责：目录必须已存在。包必须是一个已存在的 ``.json`` 文件。参考图必须是已存在的图片文件。
     取消时不暂存。``reuse`` 为真且已经有仍存在的输出目录授权时，不再弹文件夹框，沿用那次授权。
-    参数：``kind`` 是 ``pick_output_directory``、``pick_comfy_api_graph`` 或 ``pick_reference_images``。
+    参数：``kind`` 是 ``pick_output_directory``、``pick_comfy_api_graph``、``pick_reference_images`` 或 ``pick_keyframe_images``。
     返回值：``choice`` 和 ``display_name``。多选时另有 ``display_names``。没有路径。
     副作用：可能弹出系统对话框，并在内存里记下路径。复用时不弹窗。
     """
@@ -92,8 +93,8 @@ def choose(kind: str, *, reuse: bool = False) -> dict:
             with _lock:
                 _pending[token] = path
             return {"choice": token, "display_name": name}
-    if kind == "pick_reference_images":
-        return _choose_images()
+    if kind in _IMAGE_KINDS:
+        return _choose_images(kind)
     path = _open(kind)
     if not isinstance(path, str) or not path.strip():
         code = "output_dir_not_granted" if kind == "pick_output_directory" else "pack_not_director"
@@ -203,15 +204,15 @@ def _open(kind: str):
         raise VideoError("request_invalid", "系统选择没有打开。") from exc
 
 
-def _choose_images() -> dict:
+def _choose_images(kind: str = "pick_reference_images") -> dict:
     """弹出多选图片对话框并暂存路径。
 
     职责：只接受已经存在的文件。显示名只有文件名。
-    参数：无。
+    参数：``kind`` 是 ``pick_reference_images`` 或 ``pick_keyframe_images``。
     返回值：``choice``、``display_name`` 和 ``display_names``。
     副作用：可能弹窗，并在内存里记下路径。
     """
-    raw = _open("pick_reference_images")
+    raw = _open(kind)
     paths = _as_paths(raw)
     if not paths:
         raise VideoError("request_invalid", "还没有选择。")
@@ -268,9 +269,9 @@ def _system_open(kind: str):
     try:
         if kind == "pick_output_directory":
             chosen = filedialog.askdirectory(title="选择输出目录")
-        elif kind == "pick_reference_images":
+        elif kind in _IMAGE_KINDS:
             chosen = filedialog.askopenfilenames(
-                title="选择本地参考图",
+                title="选择关键帧图片" if kind == "pick_keyframe_images" else "选择本地参考图",
                 filetypes=list(_IMAGE_TYPES),
             )
         else:

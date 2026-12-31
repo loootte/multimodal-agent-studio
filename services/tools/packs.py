@@ -714,6 +714,9 @@ def protocol_declaration(data: dict) -> dict | None:
         declared["handoff_calls"] = list(protocol.get("handoff_calls") or [])
     if isinstance(protocol.get("handoff_provider"), str):
         declared["handoff_provider"] = protocol["handoff_provider"]
+    provider = protocol.get("provider")
+    if isinstance(provider, str) and _NAME.fullmatch(provider):
+        declared["provider"] = provider
     return declared
 
 
@@ -740,9 +743,12 @@ def authorized_protocol(pack: "Pack") -> dict:
     found = {"calls": _names_from_grant(protocol.get("calls")), "resources": resources}
     if "handoff_calls" in protocol:
         found["handoff_calls"] = _names_from_grant(protocol.get("handoff_calls"))
-    provider = protocol.get("handoff_provider")
+    handoff_provider = protocol.get("handoff_provider")
+    if isinstance(handoff_provider, str) and _NAME.fullmatch(handoff_provider):
+        found["handoff_provider"] = handoff_provider
+    provider = protocol.get("provider")
     if isinstance(provider, str) and _NAME.fullmatch(provider):
-        found["handoff_provider"] = provider
+        found["provider"] = provider
     return found
 
 
@@ -1530,7 +1536,9 @@ def install(source: str, accept_permissions) -> dict:
                 stored_library["protocol_ops"] = list(declared["protocol_ops"])
             record["library"] = stored_library
         protocol = protocol_declaration(staged_manifest) if isinstance(staged_manifest, dict) else None
-        if protocol and (protocol["calls"] or protocol["resources"] or protocol.get("handoff_calls")):
+        if protocol and (
+            protocol["calls"] or protocol["resources"] or protocol.get("handoff_calls") or protocol.get("provider")
+        ):
             stored_protocol = {}
             if protocol["calls"]:
                 stored_protocol["calls"] = list(protocol["calls"])
@@ -1540,6 +1548,8 @@ def install(source: str, accept_permissions) -> dict:
                 stored_protocol["handoff_calls"] = list(protocol["handoff_calls"])
             if protocol.get("handoff_provider"):
                 stored_protocol["handoff_provider"] = protocol["handoff_provider"]
+            if protocol.get("provider"):
+                stored_protocol["provider"] = protocol["provider"]
             record["protocol"] = stored_protocol
         tool_policy.audit(summary["name"])
         with open(os.path.join(staging, GRANTS), "w", encoding="utf-8") as handle:
