@@ -181,6 +181,7 @@ def self_check() -> None:
     _check_issue_189()
     _check_object_info_cache()
     _check_issue_195()
+    _check_keyframe_import()
 
 
 def _check_mcp(specs: list[dict]) -> None:
@@ -6375,6 +6376,220 @@ def _check_issue_195() -> None:
             os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
         shutil.rmtree(root, ignore_errors=True)
     print("issue 195 host merge ok")
+
+
+def _png_with_text(png: bytes, entries: dict[str, str]) -> bytes:
+    """把 tEXt 块插到 IEND 之前。"""
+    import struct
+    import zlib
+
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not png")
+    chunks = []
+    pos = 8
+    while pos + 8 <= len(png):
+        size = struct.unpack(">I", png[pos:pos + 4])[0]
+        tag = png[pos + 4:pos + 8]
+        payload = png[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if tag == b"IEND":
+            break
+        chunks.append((tag, payload))
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    for tag, payload in chunks:
+        out.extend(struct.pack(">I", len(payload)) + tag + payload)
+        out.extend(struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+    for key, value in entries.items():
+        payload = key.encode("latin-1") + b"\x00" + value.encode("latin-1")
+        out.extend(struct.pack(">I", len(payload)) + b"tEXt" + payload)
+        out.extend(struct.pack(">I", zlib.crc32(b"tEXt" + payload) & 0xFFFFFFFF))
+    out.extend(struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF))
+    return bytes(out)
+
+
+def _check_keyframe_import() -> None:
+    """导入关键帧：选图确认、Comfy/A1111 元数据、无路径返回。"""
+    import io
+    import shutil
+    import tempfile
+
+    from services.tools import host_choice, image_meta, output_grant, packs, sandbox
+
+    comfy_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a quiet lake", "clip": ["1", 1]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry", "clip": ["1", 1]}},
+        "4": {"class_type": "Power Lora Loader (rgthree)", "inputs": {
+            "model": ["1", 0],
+            "lora_1": {"on": True, "lora": "detail.safetensors", "strength": 0.8},
+            "lora_2": {"on": False, "lora": "skip.safetensors", "strength": 1},
+        }},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 768, "batch_size": 1}},
+        "6": {"class_type": "KSampler", "inputs": {
+            "seed": 123456, "steps": 20, "cfg": 7, "sampler_name": "euler", "scheduler": "normal",
+            "denoise": 1, "model": ["4", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["5", 0],
+        }},
+    }
+    plain = _tiny_png(8, 6, 1)
+    comfy_png = _png_with_text(plain, {"prompt": json.dumps(comfy_graph)})
+    a1111_png = _png_with_text(plain, {"parameters": (
+        "a red teapot\nNegative prompt: blurry\nSteps: 18, Seed: 99, Size: 512x768, Model: tea.safetensors, <lora:cup:0.6>"
+    )})
+    extracted = image_meta.extract_generation(comfy_png, width=8, height=6)
+    if extracted.get("prompt") != "a quiet lake" or extracted.get("steps") != 20 or extracted.get("seed") != 123456 \
+            or extracted.get("model") != {"mode": "override", "name": "base.safetensors"} \
+            or extracted.get("lora_stack") != [{"name": "detail.safetensors", "strength_model": 0.8, "strength_clip": 0.8}] \
+            or extracted.get("latent") != {"width": 1024, "height": 768} or extracted.get("metadata_found") is not True:
+        comfy_poc.fail(f"Comfy 元数据没有抽全：{extracted}")
+    a1111 = image_meta.extract_generation(a1111_png, width=8, height=6)
+    if a1111.get("prompt") != "a red teapot" or a1111.get("steps") != 18 or a1111.get("seed") != 99 \
+            or a1111.get("model") != {"mode": "override", "name": "tea.safetensors"} \
+            or a1111.get("latent") != {"width": 512, "height": 768} \
+            or a1111.get("lora", {}).get("name") != "cup":
+        comfy_poc.fail(f"A1111 元数据没有抽全：{a1111}")
+    bare = image_meta.extract_generation(plain, width=8, height=6)
+    if bare.get("metadata_found") is not False or bare.get("prompt") or bare.get("model") != {"mode": "inherit"}:
+        comfy_poc.fail(f"无元数据图片没有降级：{bare}")
+
+    root = tempfile.mkdtemp(prefix="mas-kf-import-")
+    saved_packs = os.environ.get("MAS_TOOLPACKS_DIR")
+    saved_data = sandbox.DATA_DIR
+    try:
+        os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+        sandbox.DATA_DIR = os.path.join(root, "data")
+        host_choice.reset_for_tests()
+        output_grant.clear_audit()
+        source = os.path.join(root, "scene_video")
+        manifest = _merged_scene_video_manifest()
+        manifest["library"]["host_ops"] = ["commit_version", "import_keyframe"]
+        _write_pack_files(
+            source, manifest,
+            "import json, os\n"
+            "def library(payload, ctx):\n"
+            "    op = (payload or {}).get('op')\n"
+            "    body = (payload or {}).get('body') or {}\n"
+            "    if op == 'host_request':\n"
+            "        return {'local_resource': True, 'host_request': {\n"
+            "            'kind': body.get('kind'), 'scene_id': body.get('scene_id'),\n"
+            "            'revision': body.get('revision'), 'transport': 'in_process',\n"
+            "            'network': False, 'sandbox_receives_path': False}}\n"
+            "    if op == 'import_keyframe':\n"
+            "        root = os.environ.get('MAS_TOOLPACK_DATA')\n"
+            "        path = os.path.join(root, 'imports.json') if root else ''\n"
+            "        rows = json.load(open(path, encoding='utf-8')) if path and os.path.isfile(path) else []\n"
+            "        rows.append({k: body.get(k) for k in (\n"
+            "            'title', 'prompt', 'model', 'lora', 'lora_stack', 'steps', 'latent', 'seed',\n"
+            "            'metadata_found', 'image_width', 'image_height', 'thumb_width', 'thumb_height')})\n"
+            "        if path:\n"
+            "            json.dump(rows, open(path, 'w', encoding='utf-8'))\n"
+            "        rev = body.get('revision') if isinstance(body.get('revision'), int) else 0\n"
+            "        n = len(rows)\n"
+            "        return {'revision': rev + 1, 'keyframe': {'id': 'kf_' + ('0' * 31) + str(n), 'title': body.get('title')},\n"
+            "                'version': {'id': 'ver_' + ('0' * 31) + str(n), 'prompt': body.get('prompt'),\n"
+            "                            'metadata_found': body.get('metadata_found') is True}}\n"
+            "    return {'op': op}\n",
+        )
+        info = packs.inspect(source)
+        if info["problems"] or "library.host:import_keyframe" not in info["accept"]:
+            comfy_poc.fail(f"导入关键帧夹具不合格：{info['problems']} {info.get('accept')}")
+        packs.install(source, info["accept"])
+
+        picked_dir = os.path.join(root, "picked")
+        os.makedirs(picked_dir)
+        files = {
+            "comfy.png": comfy_png,
+            "a1111.png": a1111_png,
+            "plain.png": plain,
+        }
+        paths = []
+        for name, raw in files.items():
+            path = os.path.join(picked_dir, name)
+            with open(path, "wb") as handle:
+                handle.write(raw)
+            paths.append(path)
+
+        host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
+        chosen = host_choice.choose("pick_keyframe_images")
+        dumped_choice = json.dumps(chosen, ensure_ascii=False)
+        if chosen.get("display_names") != ["comfy.png", "a1111.png", "plain.png"] \
+                or picked_dir in dumped_choice or "path" in chosen:
+            comfy_poc.fail(f"关键帧选图把路径交出去了：{chosen}")
+
+        web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "web"))
+        if web_dir not in sys.path:
+            sys.path.insert(0, web_dir)
+        import server as web_server
+
+        class _Tools:
+            @staticmethod
+            def effective(_name):
+                return {}
+
+        class _App:
+            tools = _Tools()
+
+        class _Handler:
+            def __init__(self, payload: bytes):
+                self.headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+                self.rfile = io.BytesIO(payload)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, *_args):
+                return None
+
+            def end_headers(self):
+                return None
+
+        def post(document: dict):
+            raw = json.dumps(document).encode("utf-8")
+            handler = _Handler(raw)
+            web_server._tool_library_route(handler, _App(), "POST", "scene_video")
+            text = handler.wfile.getvalue().decode("utf-8")
+            return handler.status, json.loads(text), text
+
+        scene_id = "sc_" + "ab" * 16
+        status, denied, raw = post({
+            "op": "host_request", "host_choice": chosen["choice"],
+            "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 3},
+        })
+        if denied.get("code") != "confirm_required" or picked_dir in raw:
+            comfy_poc.fail(f"未确认的关键帧导入不该执行：{status} {raw[:240]}")
+
+        host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
+        chosen = host_choice.choose("pick_keyframe_images")
+        status, imported, raw = post({
+            "op": "host_request", "confirmed": True, "host_choice": chosen["choice"],
+            "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 3},
+        })
+        rows = imported.get("imported") if isinstance(imported, dict) else None
+        if status != 200 or not isinstance(rows, list) or len(rows) != 3 or imported.get("revision") != 6 \
+                or [item.get("metadata_found") for item in rows] != [True, True, False] \
+                or picked_dir in raw or "image_b64" in raw or "thumb_b64" in raw \
+                or any("/" in json.dumps(item) or "\\" in json.dumps(item) for item in rows):
+            comfy_poc.fail(f"关键帧导入结果不对：{status} {raw[:400]}")
+        stored = json.load(open(os.path.join(sandbox.pack_data_dir("scene_video"), "imports.json"), encoding="utf-8"))
+        if stored[0].get("prompt") != "a quiet lake" or stored[1].get("prompt") != "a red teapot" \
+                or stored[2].get("metadata_found") is not False or stored[0].get("title") != "comfy":
+            comfy_poc.fail(f"工具包没有收到抽出的参数：{stored}")
+        if not any(item.get("op") == "pick_keyframe_images" and item.get("ok") is True for item in output_grant.audit_log()):
+            comfy_poc.fail("关键帧导入没有记审计")
+        panels_js = open(os.path.join(web_dir, "static", "panels.js"), encoding="utf-8").read()
+        if "pick_keyframe_images" not in panels_js \
+                or "确认由宿主导入这些关键帧图片并读取其中的提示词和 workflow 参数。路径不会进入面板。" not in panels_js:
+            comfy_poc.fail("宿主页面没有接上关键帧导入确认")
+    finally:
+        host_choice.reset_for_tests()
+        sandbox.DATA_DIR = saved_data
+        if saved_packs is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved_packs
+        shutil.rmtree(root, ignore_errors=True)
+    print("keyframe import ok")
 
 
 def main() -> None:

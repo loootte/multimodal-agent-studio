@@ -9144,6 +9144,160 @@ def _merged_scene_video(base: str) -> None:
     print("merged scene_video ok")
 
 
+def _png_insert_text(png: bytes, entries: dict) -> bytes:
+    chunks = []
+    pos = 8
+    while pos + 8 <= len(png):
+        size = struct.unpack(">I", png[pos:pos + 4])[0]
+        tag = png[pos + 4:pos + 8]
+        payload = png[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if tag == b"IEND":
+            break
+        chunks.append((tag, payload))
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    for tag, payload in chunks:
+        out.extend(_chunk(tag, payload))
+    for key, value in entries.items():
+        out.extend(_chunk(b"tEXt", key.encode("latin-1") + b"\x00" + value.encode("latin-1")))
+    out.extend(_chunk(b"IEND", b""))
+    return bytes(out)
+
+
+def _keyframe_import_case(base: str) -> None:
+    """网页宿主导入关键帧：确认、元数据和无路径返回。"""
+    from services.tools import host_choice, packs, sandbox
+
+    panels_js = open(os.path.join(WEB_DIR, "static", "panels.js"), encoding="utf-8").read()
+    if "pick_keyframe_images" not in panels_js \
+            or "确认由宿主导入这些关键帧图片并读取其中的提示词和 workflow 参数。路径不会进入面板。" not in panels_js:
+        fail("面板桥没有接上关键帧导入确认")
+    frame_csp = open(os.path.join(WEB_DIR, "tool_panels.py"), encoding="utf-8").read()
+    if "sandbox allow-scripts; default-src 'none'" not in frame_csp:
+        fail("导入关键帧后 iframe 沙箱或 CSP 被放宽了")
+
+    root = tempfile.mkdtemp(prefix="mas-kf-import-web-")
+    saved = os.environ.get("MAS_TOOLPACKS_DIR")
+    os.environ["MAS_TOOLPACKS_DIR"] = os.path.join(root, "installed")
+    try:
+        folder = os.path.join(root, "scene_video")
+        os.makedirs(os.path.join(folder, "ui"))
+        manifest = {
+            "schema": packs.SCHEMA, "name": "scene_video", "version": "0.6.0",
+            "description": "导入关键帧夹具。", "mutating": True, "confirm": "always",
+            "entry": {"kind": "module", "module": "tool.py"},
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
+            "permissions": {
+                "read_local_content": False, "network": False, "write_files": True,
+                "send_local_to_model": False, "ui": True,
+            },
+            "ui": {"form": True, "preview": True, "title": "场景视频",
+                   "panel": {"script": "ui/panel.js", "title": "场景视频", "mount": "dialog"}},
+            "content": {"rating": "adult", "min_age": 18, "label": "成人模式", "confirm": "开启前确认已满 18 岁。"},
+            "library": {"panel_ops": ["host_request"], "host_ops": ["import_keyframe"]},
+        }
+        with open(os.path.join(folder, "tool.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        with open(os.path.join(folder, "tool.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "import json, os\n"
+                "def library(payload, ctx):\n"
+                "    op = (payload or {}).get('op')\n"
+                "    body = (payload or {}).get('body') or {}\n"
+                "    if op == 'host_request':\n"
+                "        return {'local_resource': True, 'host_request': {\n"
+                "            'kind': body.get('kind'), 'scene_id': body.get('scene_id'),\n"
+                "            'revision': body.get('revision'), 'sandbox_receives_path': False}}\n"
+                "    if op == 'import_keyframe':\n"
+                "        root = os.environ.get('MAS_TOOLPACK_DATA')\n"
+                "        path = os.path.join(root, 'imports.json')\n"
+                "        rows = json.load(open(path, encoding='utf-8')) if os.path.isfile(path) else []\n"
+                "        rows.append({'title': body.get('title'), 'prompt': body.get('prompt'),\n"
+                "                     'metadata_found': body.get('metadata_found') is True,\n"
+                "                     'model': body.get('model'), 'steps': body.get('steps')})\n"
+                "        json.dump(rows, open(path, 'w', encoding='utf-8'))\n"
+                "        rev = body.get('revision') if isinstance(body.get('revision'), int) else 0\n"
+                "        return {'revision': rev + 1,\n"
+                "                'keyframe': {'id': 'kf_' + '11'*16, 'title': body.get('title')},\n"
+                "                'version': {'id': 'ver_' + '22'*16, 'metadata_found': body.get('metadata_found') is True}}\n"
+                "    return {'op': op}\n"
+            )
+        with open(os.path.join(folder, "ui", "panel.js"), "w", encoding="utf-8") as handle:
+            handle.write("MASPanels.define(function(){});\n")
+        info = packs.inspect(folder)
+        if info["problems"]:
+            fail(f"导入关键帧夹具不合格：{info['problems']}")
+        packs.install(folder, info["accept"])
+
+        plain = _png(8, 6)
+        comfy = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a quiet lake", "clip": ["1", 1]}},
+            "3": {"class_type": "Power Lora Loader (rgthree)", "inputs": {
+                "lora_1": {"on": True, "lora": "detail.safetensors", "strength": 0.8},
+            }},
+            "4": {"class_type": "KSampler", "inputs": {
+                "seed": 7, "steps": 12, "positive": ["2", 0], "model": ["3", 0],
+            }},
+        }
+        files = {
+            "comfy.png": _png_insert_text(plain, {"prompt": json.dumps(comfy)}),
+            "a1111.png": _png_insert_text(plain, {"parameters": "misty hill\nSteps: 9, Seed: 3, Size: 640x480, Model: hill.safetensors"}),
+            "plain.png": plain,
+        }
+        picked = os.path.join(root, "picked")
+        os.makedirs(picked)
+        paths = []
+        for name, raw in files.items():
+            path = os.path.join(picked, name)
+            with open(path, "wb") as handle:
+                handle.write(raw)
+            paths.append(path)
+        host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
+        status, raw = request("POST", base + "/api/host/choose", {"kind": "pick_keyframe_images"})
+        chosen = json.loads(raw)
+        if status != 200 or chosen.get("display_names") != ["comfy.png", "a1111.png", "plain.png"] \
+                or picked in raw or "path" in chosen:
+            fail(f"关键帧选图接口把路径交出去了：{status} {raw[:240]}")
+        scene_id = "sc_" + "cd" * 16
+        status, raw = request(
+            "POST", base + "/api/tools/scene_video/library",
+            {"op": "host_request", "host_choice": chosen["choice"],
+             "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 1}},
+        )
+        if status != 400 or json.loads(raw).get("code") != "confirm_required" or picked in raw:
+            fail(f"未确认的关键帧导入不该执行：{status} {raw[:240]}")
+        host_choice.set_opener(lambda kind: paths if kind == "pick_keyframe_images" else None)
+        chosen = json.loads(request("POST", base + "/api/host/choose", {"kind": "pick_keyframe_images"})[1])
+        status, raw = request(
+            "POST", base + "/api/tools/scene_video/library",
+            {"op": "host_request", "confirmed": True, "host_choice": chosen["choice"],
+             "body": {"kind": "pick_keyframe_images", "scene_id": scene_id, "revision": 1}},
+        )
+        imported = json.loads(raw)
+        rows = imported.get("imported") if isinstance(imported, dict) else None
+        if status != 200 or not isinstance(rows, list) or len(rows) != 3 or imported.get("revision") != 4 \
+                or [item.get("metadata_found") for item in rows] != [True, True, False] \
+                or picked in raw or "image_b64" in raw or "/tmp/" in raw:
+            fail(f"网页关键帧导入结果不对：{status} {raw[:400]}")
+        stored = json.load(open(os.path.join(sandbox.pack_data_dir("scene_video"), "imports.json"), encoding="utf-8"))
+        if stored[0].get("prompt") != "a quiet lake" or stored[1].get("prompt") != "misty hill" \
+                or stored[2].get("metadata_found") is not False:
+            fail(f"网页导入没有把抽出的参数交给工具包：{stored}")
+        status, headers, _frame = _raw_get(base, "/api/tools/scene_video/ui/frame")
+        csp = headers.get("content-security-policy", "")
+        if status != 200 or "sandbox allow-scripts" not in csp or "allow-same-origin" in csp:
+            fail(f"导入关键帧后面板 CSP 被放宽了：{status} {csp}")
+    finally:
+        host_choice.reset_for_tests()
+        if saved is None:
+            os.environ.pop("MAS_TOOLPACKS_DIR", None)
+        else:
+            os.environ["MAS_TOOLPACKS_DIR"] = saved
+        shutil.rmtree(root, ignore_errors=True)
+    print("keyframe import web ok")
+
+
 def _tool_ui_cases(base: str, case: str | None = None, box=None) -> None:
     cases = {
         "path_escape": lambda: _panel_path_escape(base),
@@ -9153,6 +9307,7 @@ def _tool_ui_cases(base: str, case: str | None = None, box=None) -> None:
         "panel_catalog": lambda: _panel_catalog(base),
         "library_bridge": lambda: _library_bridge(base, box),
         "merged_scene_video": lambda: _merged_scene_video(base),
+        "keyframe_import": lambda: _keyframe_import_case(base),
     }
     if case is not None:
         cases[case]()
